@@ -1,4 +1,4 @@
-import Editor from "@monaco-editor/react";
+import { MonacoEditor } from "./MonacoEditor";
 import { useSyncExternalStore } from "react";
 
 const MOBILE_MQ = "(max-width: 768px)";
@@ -54,7 +54,7 @@ type PlaybookYamlEditorProps = {
 export function PlaybookYamlEditor({ value, onChange, height }: PlaybookYamlEditorProps) {
   const isMobile = useIsMobileViewport();
   return (
-    <Editor
+    <MonacoEditor
       height={height}
       defaultLanguage="yaml"
       theme="vs-dark"

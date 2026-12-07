@@ -12,7 +12,9 @@ from app.core.roles import require_operate, require_remediation
 from app.core.database import get_db
 from app.models import Job, JobScope, NetworkDeviceConfig, NetworkRemediationConfig, RemediationJob, RemediationRun, UserRole
 from app.schemas import NetworkDeviceConfigRead, NetworkRemediationConfigGenerate, NetworkRemediationConfigRead
-from app.services.object_rbac import assert_can_access
+from app.services.object_rbac import assert_can_access, assert_job_access
+from app.core.config import settings
+from app.core.secrets import encrypt_secret
 from secaudit_core.enums import NetworkVendor
 from secaudit_core.network_config import generate_remediation_config
 from secaudit_core.network_scope import infer_vendor_from_filename
@@ -29,7 +31,7 @@ async def list_network_configs(
     job = await db.get(Job, job_id)
     if not job or job.scope != JobScope.NETWORK:
         raise HTTPException(status_code=404, detail="Network job not found")
-    assert_can_access(user, job.owner_sub)
+    await assert_job_access(db, user, job.id)
     result = await db.execute(
         select(NetworkDeviceConfig)
         .where(NetworkDeviceConfig.job_id == job_id)
@@ -50,7 +52,7 @@ async def upload_network_config(
     job = await db.get(Job, job_id)
     if not job or job.scope != JobScope.NETWORK:
         raise HTTPException(status_code=404, detail="Network job not found")
-    assert_can_access(user, job.owner_sub)
+    await assert_job_access(db, user, job.id)
 
     raw = await file.read()
     if len(raw) > 5 * 1024 * 1024:
@@ -67,7 +69,7 @@ async def upload_network_config(
         host_id=host_id,
         vendor=resolved_vendor,
         filename=filename,
-        content=content,
+        content=encrypt_secret(content, settings),
         owner_sub=user.sub,
     )
     db.add(row)

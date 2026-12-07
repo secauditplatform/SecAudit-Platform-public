@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
@@ -16,10 +16,10 @@ from secaudit_core.notifications import enqueue_run_notification, events_for_ter
 from secaudit_core.run_cancel import set_run_cancel_flag
 
 from app.core.auth import AuthUser
-from app.core.roles import require_jobs_run, require_reports
+from app.core.roles import require_admin, require_jobs_run, require_reports
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import Host, Job, JobHost, JobRun, JobScope, JobStatus, Profile, ProfileVersion
+from app.models import CheckResult, Host, Job, JobHost, JobRun, JobScope, JobStatus, Profile, ProfileVersion, ReportArtifact
 from app.pagination import paginate_scalars, pagination_params
 from app.schemas import (
     CheckResultRead,
@@ -44,8 +44,9 @@ from app.services.preflight import enqueue_job_preflight, read_job_preflight
 from app.services.object_rbac import (
     apply_job_scope,
     apply_owner_scope,
-    assert_can_access,
     assert_hosts_accessible,
+    assert_job_access,
+    assert_job_run_access,
     assign_host_target_scope,
     assign_owner,
 )
@@ -54,7 +55,9 @@ router = APIRouter()
 
 
 def _revoke_celery_task(task_id: str, *, terminate: bool = False) -> None:
-    revoke_task(task_id, broker_url=settings.celery_broker_url, terminate=terminate)
+    # job_runs.celery_task_id holds comma-separated ids (run task + chord shards).
+    for single_id in [tid for tid in task_id.split(",") if tid]:
+        revoke_task(single_id, broker_url=settings.celery_broker_url, terminate=terminate)
 
 
 async def _validate_profile_version(
@@ -171,7 +174,7 @@ async def update_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    assert_can_access(user, job.owner_sub, detail="Job not found")
+    await assert_job_access(db, user, job.id)
 
     updates = data.model_dump(exclude_unset=True)
     host_ids = updates.pop("host_ids", None)
@@ -239,10 +242,13 @@ async def list_job_runs(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_reports),
     page: tuple[int, int] = Depends(pagination_params),
+    job_id: int | None = None,
 ) -> PaginatedResponse[JobRunRead]:
     offset, limit = page
     stmt = select(JobRun).join(Job, Job.id == JobRun.job_id)
     stmt = apply_job_scope(apply_owner_scope(stmt, Job.owner_sub, user), user)
+    if job_id is not None:
+        stmt = stmt.where(JobRun.job_id == job_id)
     stmt = stmt.order_by(JobRun.created_at.desc())
     runs, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
     return PaginatedResponse(
@@ -264,7 +270,7 @@ async def preflight_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    assert_can_access(user, job.owner_sub, detail="Job not found")
+    await assert_job_access(db, user, job.id)
     await assert_demo_exec_job(db, job)
     task_id = enqueue_job_preflight(job.id)
     return JobPreflightStatus(task_id=task_id, status="pending")
@@ -289,65 +295,10 @@ async def run_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    assert_can_access(user, job.owner_sub, detail="Job not found")
-    await assert_demo_exec_job(db, job)
+    await assert_job_access(db, user, job.id)
+    from app.services.run_start import start_job_run
 
-    job_run = JobRun(job_id=job.id, status=JobStatus.PENDING)
-    db.add(job_run)
-    await db.flush()
-
-    outbox = await enqueue_run_dispatch(
-        db,
-        task_name="app.tasks.run_compliance_job",
-        args=[job_run.id],
-        queue="compliance",
-        callback_kind="job_run",
-        callback_ref_id=job_run.id,
-        correlation=correlation_from_request(request, run_kind="job", run_id=job_run.id),
-    )
-    await commit_and_try_dispatch(db, outbox_id=outbox.id, pending_entity=job_run)
-
-    if job_run.status == JobStatus.FAILED:
-        exc = RuntimeError(job_run.error_message or "Failed to dispatch Celery task")
-        await log_audit_event(
-            db,
-            request,
-            user,
-            action="job.run",
-            resource_type="job",
-            resource_id=job.id,
-            resource_name=job.name,
-            outcome="failed",
-            metadata={"run_id": job_run.id, "error": str(exc)},
-        )
-        await db.commit()
-        enqueue_run_notification(
-            broker_url=settings.celery_broker_url,
-            settings=settings,
-            trigger_events=events_for_terminal_status(JobStatus.FAILED, source="dispatch"),
-            run_kind="job",
-            run_id=job_run.id,
-            job_id=job.id,
-            job_name=job.name,
-            status=JobStatus.FAILED.value,
-            error_message=str(exc),
-            owner_sub=job.owner_sub,
-        )
-        await db.refresh(job_run)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-    await db.flush()
-    await db.refresh(job_run)
-    await log_audit_event(
-        db,
-        request,
-        user,
-        action="job.run",
-        resource_type="job",
-        resource_id=job.id,
-        resource_name=job.name,
-        metadata={"run_id": job_run.id},
-    )
+    job_run = await start_job_run(db, request, user, job)
     return JobRunRead.model_validate(job_run)
 
 
@@ -478,7 +429,7 @@ async def get_job_run(
     job_run = result.scalar_one_or_none()
     if not job_run:
         raise HTTPException(status_code=404, detail="Job run not found")
-    assert_can_access(user, job_run.job.owner_sub if job_run.job else None, detail="Job run not found")
+    await assert_job_run_access(db, user, run_id)
 
     if not include_raw:
         for check in job_run.check_results or []:
@@ -549,8 +500,7 @@ async def stop_job_run(
     if not job_run:
         raise HTTPException(status_code=404, detail="Job run not found")
 
-    job = await db.get(Job, job_run.job_id)
-    assert_can_access(user, job.owner_sub if job else None, detail="Job run not found")
+    await assert_job_run_access(db, user, run_id)
 
     # Flag first: worker ansible watcher polls Redis and killpg in its PID ns.
     # API-side os.kill is a no-op across Docker PID namespaces.
@@ -590,27 +540,50 @@ async def stop_job_run(
 @router.delete("/runs/{run_id}", status_code=204)
 async def delete_job_run(
     run_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    user: AuthUser = Depends(require_jobs_run),
+    user: AuthUser = Depends(require_admin),
 ) -> None:
-    result = await db.execute(
-        select(JobRun).options(selectinload(JobRun.check_results)).where(JobRun.id == run_id)
-    )
+    result = await db.execute(select(JobRun).where(JobRun.id == run_id))
     job_run = result.scalar_one_or_none()
     if not job_run:
         raise HTTPException(status_code=404, detail="Job run not found")
 
-    job = await db.get(Job, job_run.job_id)
-    assert_can_access(user, job.owner_sub if job else None, detail="Job run not found")
+    await assert_job_run_access(db, user, run_id)
 
     if job_run.status in (JobStatus.PENDING, JobStatus.RUNNING):
         if job_run.celery_task_id:
             _revoke_celery_task(job_run.celery_task_id)
         raise HTTPException(status_code=409, detail="Stop the run before deleting it")
 
-    for check in list(job_run.check_results):
-        await db.delete(check)
+    job_id = job_run.job_id
+    # Rows cascade with the run; their ZIP files would otherwise stay on disk.
+    artifact_paths = (
+        (
+            await db.execute(
+                select(ReportArtifact.file_path).where(
+                    ReportArtifact.job_run_id == run_id,
+                    ReportArtifact.file_path.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await db.execute(delete(CheckResult).where(CheckResult.job_run_id == run_id))
     await db.delete(job_run)
+    from secaudit_core.retention import unlink_files
+
+    unlink_files(artifact_paths)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="job.run_delete",
+        resource_type="job_run",
+        resource_id=run_id,
+        metadata={"job_id": job_id},
+    )
 
 
 @router.delete("/{job_id}", status_code=204)
@@ -631,7 +604,7 @@ async def delete_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    assert_can_access(user, job.owner_sub, detail="Job not found")
+    await assert_job_access(db, user, job.id)
 
     for job_run in list(job.runs):
         if job_run.status in (JobStatus.PENDING, JobStatus.RUNNING):

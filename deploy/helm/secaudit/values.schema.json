@@ -35,6 +35,18 @@
         "resultDb": { "type": ["integer", "string"] }
       }
     },
+    "backup": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "schedule": { "type": "string" },
+        "keepDays": { "type": "integer", "minimum": 0 },
+        "passphrase": { "type": "string" },
+        "existingSecret": { "type": "string" },
+        "pitr": { "type": "boolean" },
+        "postgresImage": { "type": "string" }
+      }
+    },
     "config": {
       "type": "object",
       "required": ["keycloakUrl", "keycloakIssuer", "corsOrigins", "frontendBaseUrl"],

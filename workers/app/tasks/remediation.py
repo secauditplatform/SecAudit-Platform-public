@@ -14,8 +14,12 @@ from secaudit_core.beat_lock import acquire_beat_lock, release_beat_lock
 from secaudit_core.celery_reliability import TASK_RETRY_KWARGS
 from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.profile_packages import rule_identity_keys
-from secaudit_core.script_subset import materialize_subset_script, normalize_allowed_ids
-from secaudit_core.transient import reraise_if_transient
+from secaudit_core.script_subset import (
+    materialize_subset_script,
+    normalize_allowed_ids,
+    script_file_isolates_rules,
+)
+from secaudit_core.transient import is_transient_error, reraise_if_transient
 from secaudit_core.models import (
     CheckResult,
     CheckScript,
@@ -27,6 +31,7 @@ from secaudit_core.models import (
     JobStatus,
     MaintenanceWindow,
     NetworkRemediationConfig,
+    RemediationApproval,
     RemediationJob,
     RemediationResult,
     RemediationRun,
@@ -35,7 +40,13 @@ from secaudit_core.models import (
     Profile,
 )
 from secaudit_core.maintenance_windows import remediation_blocked_by_windows
+from secaudit_core.remediation_approval import (
+    APPROVAL_APPROVED,
+    pending_approval_exists,
+    remediation_needs_approval,
+)
 from secaudit_core.remediation_backup import ticket_envs
+from secaudit_core.demo_exec_guard import DemoExecTargetError
 from secaudit_core.job_run_subset import classify_host_outcomes, resolve_subset_host_ids
 from secaudit_core.enums import JobScope
 from secaudit_core.network_vendor_registry import resolve_host_vendor
@@ -45,10 +56,16 @@ from app.host_parallel import run_hosts_parallel
 from app.logging_pub import publish_remediation_log
 from app.notify import emit_run_notification
 from secaudit_core.hosts import load_active_hosts, resolve_remediation_host_ids
-from secaudit_core.run_state import claim_pending_run, current_run_status, transition_running_run
+from secaudit_core.run_state import (
+    claim_pending_run,
+    current_run_status,
+    release_running_run_for_retry,
+    transition_running_run,
+)
 from secaudit_core.interpreter import parse_jsonl_remediation_lines
 from secaudit_core.profile_packages import package_supports_check_mode
 from secaudit_core.result_upsert import upsert_remediation_result
+from secaudit_core.profile_variables import variable_env_for
 from secaudit_core.script_selection import select_active_scripts
 from secaudit_core.task_outbox import enqueue_outbox_row
 from secaudit_core.tracing import set_current_span_attributes
@@ -224,6 +241,7 @@ def _execute_remediation(
     execution_type: ExecutionType,
     remediation_run_id: int,
     *,
+    profile: Profile | None = None,
     rule_tech_names: list[str] | None = None,
     check_mode: bool = False,
     extra_env: dict[str, str] | None = None,
@@ -237,7 +255,10 @@ def _execute_remediation(
     secret = _credential_secret(cred)
     username = cred.username or "root"
     password, private_key, key_passphrase = ssh_auth_from_credential(cred, secret, settings)
+    # Profile variables must reach remediation the same way they reach audit,
+    # so one SECAUDIT_VAR_* value changes both halves of the workflow.
     merged_env = dict(_remediation_extra_env(rule_tech_names, check_mode=check_mode) or {})
+    merged_env.update(variable_env_for(profile) if profile is not None else {})
     if extra_env:
         merged_env.update({str(k): str(v) for k, v in extra_env.items() if v is not None})
     extra_env = merged_env or None
@@ -277,6 +298,7 @@ def _execute_remediation(
             check_mode=check_mode,
             tags=tags,
             known_hosts_entry=known_hosts_entry,
+            remediation_run_id=remediation_run_id,
         )
     finally:
         if run_script_path != script_path:
@@ -343,6 +365,20 @@ def _enqueue_failed_host_recheck(db: Session, remediation_job: RemediationJob) -
     return job_run.id
 
 
+def _scripts_without_rule_scope(
+    package_dir: Path, scripts: list[CheckScript], rule_tech_names: list[str]
+) -> list[str]:
+    """SECAUDIT_REMEDIATE_RULES only reaches a rule through its own gate: a script without
+    gates applies every rule while reporting only the selected ones."""
+    return [
+        script.name
+        for script in scripts
+        if not script_file_isolates_rules(
+            resolve_script_under_package(package_dir, script.script_file), rule_tech_names
+        )
+    ]
+
+
 def _run_remediation_job(
     db: Session,
     job: RemediationJob,
@@ -378,6 +414,15 @@ def _run_remediation_job(
             "check_mode is not supported for this package/execution type; "
             "set supports_check_mode in description.json (Ansible always allowed)"
         )
+    if rule_tech_names and execution_type != ExecutionType.ANSIBLE:
+        # Refuse before any host contact; Ansible limits the run with --tags.
+        unsupported = _scripts_without_rule_scope(package_dir, scripts, rule_tech_names)
+        if unsupported:
+            raise ValueError(
+                "Remediation script(s) would apply every rule instead of the selected ones: "
+                f"{', '.join(unsupported)}. Add per-rule gates or rule units to the package, "
+                "or run the remediation without rule selection."
+            )
 
     def process_host(host: Host) -> tuple[int, list[str]]:
         with SessionLocal() as host_db:
@@ -389,7 +434,10 @@ def _run_remediation_job(
             run_row = host_db.get(RemediationRun, remediation_run_id)
             if run_row is not None and (run_row.backup_status or "") != "skipped":
                 try:
-                    from app.remediation_backup_ops import collect_host_script_backup
+                    from app.remediation_backup_ops import (
+                        collect_host_script_backup,
+                        collect_network_snapshot,
+                    )
 
                     def _run_backup_script(backup_script: CheckScript) -> str:
                         return _execute_remediation(
@@ -398,19 +446,23 @@ def _run_remediation_job(
                             backup_script,
                             execution_type,
                             remediation_run_id,
+                            profile=profile,
                             rule_tech_names=rule_tech_names,
                             check_mode=False,
                             log_label="backup",
                         )
 
-                    written = collect_host_script_backup(
-                        host_db,
-                        run=run_row,
-                        job=job,
-                        host=host,
-                        package_dir=package_dir,
-                        execute_script=_run_backup_script,
-                    )
+                    if job.scope == JobScope.NETWORK:
+                        written = collect_network_snapshot(host_db, run=run_row, host=host)
+                    else:
+                        written = collect_host_script_backup(
+                            host_db,
+                            run=run_row,
+                            job=job,
+                            host=host,
+                            package_dir=package_dir,
+                            execute_script=_run_backup_script,
+                        )
                     if written:
                         publish_remediation_log(
                             remediation_run_id,
@@ -445,6 +497,7 @@ def _run_remediation_job(
                         script,
                         execution_type,
                         remediation_run_id,
+                        profile=profile,
                         rule_tech_names=rule_tech_names,
                         check_mode=check_mode,
                         ansible_tags=ansible_tags,
@@ -516,14 +569,19 @@ def _commands_from_remediation_script(
     script_path = resolve_script_under_package(package_dir, script.script_file)
     text = script_path.read_text(encoding="utf-8", errors="replace")
     allowed = normalize_allowed_ids(rule_tech_names)
-    rule_header = re.compile(r"^#\s*(?:SECAUDIT_RULE_BEGIN\s+)?(RULE\d+)\b", re.IGNORECASE)
+    # "# RULE12-15" heads a section, not one rule unit.
+    rule_header = re.compile(r"^#\s*(?:SECAUDIT_RULE_BEGIN\s+)?(RULE\d+)\b(?!\s*-\d)", re.IGNORECASE)
+    range_header = re.compile(r"^#\s*RULE\d+\s*-\d", re.IGNORECASE)
     has_markers = any(rule_header.match(line.strip()) for line in text.splitlines())
-    if allowed is None or not has_markers:
+    if allowed is None:
         return [
             line.strip()
             for line in text.splitlines()
             if line.strip() and not line.strip().startswith("#")
         ]
+    if not has_markers:
+        # Without units every command lands in the config, selected or not.
+        raise ValueError("no '# RULEn' markers to limit the config to the selected rules")
     commands: list[str] = []
     current_ok = False
     for line in text.splitlines():
@@ -534,6 +592,8 @@ def _commands_from_remediation_script(
             current_ok = rid in allowed or any(k in allowed for k in rule_identity_keys(rid))
             continue
         if not stripped or stripped.startswith("#"):
+            if range_header.match(stripped):
+                current_ok = False
             continue
         if current_ok:
             commands.append(stripped)
@@ -556,6 +616,11 @@ def _run_network_remediation_job(
         scripts = [script for script in scripts if script.id == job.remediation_script_id]
     else:
         scripts = select_active_scripts(scripts)
+
+    # A Python remediation collects the config and changes the device itself: it runs on the
+    # worker like an audit script, not as a list of device commands.
+    if scripts and all(script.script_file.lower().endswith(".py") for script in scripts):
+        return _run_remediation_job(db, job, remediation_run, profile, hosts)
 
     package_dir = Path(profile.package_path) if profile.package_path else Path(settings.profiles_path)
     remediation_run_id = remediation_run.id
@@ -703,13 +768,26 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
         return {"error": "remediation_run not found"}
 
     with SessionLocal() as db:
-        if not claim_pending_run(db, RemediationRun, remediation_run_id):
-            status = current_run_status(db, RemediationRun, remediation_run_id)
-            return {
-                "remediation_run_id": remediation_run_id,
-                "status": status.value if status else "not_found",
-                "claimed": False,
-            }
+        if not claim_pending_run(db, RemediationRun, remediation_run_id, celery_task_id=self.request.id):
+            run_row = db.get(RemediationRun, remediation_run_id)
+            if not (
+                self.request.id
+                and run_row
+                and run_row.celery_task_id == self.request.id
+                and run_row.status == JobStatus.RUNNING
+            ):
+                # Another live task owns the run, or it is already terminal.
+                status = current_run_status(db, RemediationRun, remediation_run_id)
+                return {
+                    "remediation_run_id": remediation_run_id,
+                    "status": status.value if status else "not_found",
+                    "claimed": False,
+                }
+            # acks_late redelivery of the task that claimed the run before its
+            # worker died — continue the run instead of abandoning it.
+            publish_remediation_log(
+                remediation_run_id, "Worker restarted mid-run; continuing remediation run"
+            )
         remediation_run = db.get(RemediationRun, remediation_run_id)
         if not remediation_run:
             return {"error": "remediation_run not found"}
@@ -779,6 +857,14 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
                 )
                 return {"error": "change_ticket", "message": msg}
 
+        if remediation_needs_approval(job, hosts, settings) and not _approval_granted(db, remediation_run_id, "run"):
+            msg = "remediation requires approval by another administrator"
+            transition_running_run(
+                db, RemediationRun, remediation_run_id, JobStatus.FAILED, error_message=msg
+            )
+            publish_remediation_log(remediation_run_id, msg, level="error")
+            return {"error": "approval_required", "message": msg}
+
         from app.cancel_context import active_run_scope
         from secaudit_core.run_cancel import clear_run_cancel_state
 
@@ -796,16 +882,20 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
             else:
                 from app.remediation_backup_ops import resolve_backup_restore_scripts
 
-                backup_script, restore_script = resolve_backup_restore_scripts(
+                _backup_script, restore_script = resolve_backup_restore_scripts(
                     db, profile_id=job.profile_id, execution_type=job.execution_type
                 )
-                if backup_script and restore_script:
+                # Catalog restore scripts are self-sufficient: the remediation
+                # script keeps its own journal on the host, so restore alone is
+                # enough. A backup+restore pair additionally captures a platform-
+                # side snapshot via SECAUDIT_BACKUP_B64.
+                if restore_script:
                     remediation_run.backup_status = "ok"
                 else:
                     remediation_run.backup_status = "skipped"
                     publish_remediation_log(
                         remediation_run_id,
-                        "WARNING: no remediation_backup/restore script pair for this "
+                        "WARNING: no remediation_restore script for this "
                         "profile/execution type; continuing without restore flow",
                         level="warning",
                     )
@@ -908,7 +998,12 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
             return {"remediation_run_id": remediation_run_id, "status": JobStatus.CANCELLED.value}
 
         except Exception as exc:
-            reraise_if_transient(exc)
+            if is_transient_error(exc):
+                # Hand the run back to PENDING so the autoretry's fresh task id
+                # can claim it again; then let Celery autoretry see the error.
+                release_running_run_for_retry(db, RemediationRun, remediation_run_id)
+                reraise_if_transient(exc)
+                raise
             publish_remediation_log(remediation_run_id, f"Remediation failed: {exc}", level="error")
             transition_running_run(
                 db,
@@ -932,6 +1027,28 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
         finally:
             active_run_cm.__exit__(None, None, None)
             clear_run_cancel_state(settings.redis_url, "remediation", remediation_run_id)
+
+
+def _approval_granted(db: Session, remediation_run_id: int, kind: str) -> bool:
+    stmt = select(RemediationApproval.id).where(
+        RemediationApproval.remediation_run_id == remediation_run_id,
+        RemediationApproval.kind == kind,
+        RemediationApproval.status == APPROVAL_APPROVED,
+    )
+    return db.execute(stmt).scalar_one_or_none() is not None
+
+
+def _pending_request_exists(db: Session, remediation_job_id: int) -> bool:
+    stmt = (
+        select(RemediationRun.id)
+        .where(
+            RemediationRun.remediation_job_id == remediation_job_id,
+            RemediationRun.status == JobStatus.PENDING,
+            pending_approval_exists(),
+        )
+        .limit(1)
+    )
+    return db.execute(stmt).scalar_one_or_none() is not None
 
 
 @celery_app.task(name="app.tasks.remediation.run_scheduled_remediation_jobs")
@@ -982,25 +1099,41 @@ def _run_scheduled_remediation_jobs_locked() -> dict:
             if job.last_scheduled_at and prev_run <= job.last_scheduled_at.replace(tzinfo=UTC):
                 continue
 
+            try:
+                needs_approval = remediation_needs_approval(
+                    job, _resolve_remediation_hosts(db, job), settings
+                )
+            except DemoExecTargetError:
+                # The run task raises the same allowlist error itself.
+                needs_approval = False
+            if needs_approval and _pending_request_exists(db, job.id):
+                # One waiting request per job; the next due time retries once it is decided.
+                job.last_scheduled_at = now
+                continue
+
             remediation_run = RemediationRun(
                 remediation_job_id=job.id,
                 status=JobStatus.PENDING,
             )
             db.add(remediation_run)
             db.flush()
-            enqueue_outbox_row(
-                db,
-                task_name="app.tasks.run_remediation_job",
-                args=[remediation_run.id],
-                queue="remediation",
-                callback_kind="remediation_run",
-                callback_ref_id=remediation_run.id,
-                correlation={
-                    "source": "schedule",
-                    "run_kind": "remediation",
-                    "run_id": remediation_run.id,
-                },
-            )
+            if needs_approval:
+                # Nobody is here to approve: the schedule files a request, not a run.
+                db.add(RemediationApproval(remediation_run_id=remediation_run.id, requested_by="schedule"))
+            else:
+                enqueue_outbox_row(
+                    db,
+                    task_name="app.tasks.run_remediation_job",
+                    args=[remediation_run.id],
+                    queue="remediation",
+                    callback_kind="remediation_run",
+                    callback_ref_id=remediation_run.id,
+                    correlation={
+                        "source": "schedule",
+                        "run_kind": "remediation",
+                        "run_id": remediation_run.id,
+                    },
+                )
 
             job.last_scheduled_at = now
             triggered.append(remediation_run.id)
@@ -1038,30 +1171,39 @@ def run_remediation_rollback(self, remediation_run_id: int, host_id: int | None 
         if host_id is not None:
             hosts = [host for host in hosts if host.id == host_id]
         results: list[dict] = []
-        for host in hosts:
-            def _run_restore(restore_script: CheckScript, *, extra_env: dict[str, str] | None = None) -> str:
-                return _execute_remediation(
-                    host,
+
+        def _restore_host(restore_host: Host) -> list[dict]:
+            return restore_host_via_script(
+                db,
+                run=run,
+                host=restore_host,
+                job=job,
+                package_dir=package_dir,
+                execute_script=lambda restore_script, *, extra_env=None: _execute_remediation(
+                    restore_host,
                     package_dir,
                     restore_script,
                     job.execution_type,
                     remediation_run_id,
+                    profile=profile,
                     rule_tech_names=None,
                     check_mode=False,
                     extra_env=extra_env,
                     log_label="restore",
-                )
-
-            results.extend(
-                restore_host_via_script(
-                    db,
-                    run=run,
-                    host=host,
-                    job=job,
-                    package_dir=package_dir,
-                    execute_script=_run_restore,
-                )
+                ),
             )
+
+        # Rollback writes to the host too — take the same cross-run host lock.
+        process_host = wrap_process_host(
+            settings,
+            _restore_host,
+            label=f"remediation_rollback:{remediation_run_id}",
+            on_busy=lambda busy_host: [
+                {"host_id": busy_host.id, "status": "skip", "message": HOST_BUSY_MESSAGE}
+            ],
+        )
+        for host in hosts:
+            results.extend(process_host(host))
             publish_remediation_log(
                 remediation_run_id,
                 f"[{host.name}] Rollback finished for host",

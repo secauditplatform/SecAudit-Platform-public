@@ -55,6 +55,8 @@ const RUN_EVENTS: NotificationEventType[] = [
   "worker_heartbeat_recovered",
   "compliance_regressed",
   "waiver_expiring",
+  "inventory_host_new",
+  "inventory_port_new",
 ];
 
 const SIEM_EVENTS: NotificationEventType[] = [
@@ -63,6 +65,8 @@ const SIEM_EVENTS: NotificationEventType[] = [
   "finding_resolved",
   "audit_event",
   "audit_failed",
+  "inventory_host_new",
+  "inventory_port_new",
 ];
 
 const emptyForm = (): ChannelForm => ({

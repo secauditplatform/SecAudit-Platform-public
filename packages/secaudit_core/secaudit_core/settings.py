@@ -7,7 +7,7 @@ class SecAuditSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_env: str = "development"
-    app_version: str = "2.0.0"
+    app_version: str = "2.1.0"
     secret_key: str = "dev-secret-key"
 
     # Data-at-rest encryption backend: fernet (dev), vault (Transit), aws_kms (BYO-KMS).
@@ -24,6 +24,8 @@ class SecAuditSettings(BaseSettings):
     ssh_known_hosts_path: str | None = None
     ssh_strict_host_key_checking: bool | None = None
     winrm_server_cert_validation: str | None = None
+    # False skips plaintext WinRM (5985) after HTTPS.
+    winrm_allow_http: bool = True
 
     @property
     def ssh_strict_host_key_checking_effective(self) -> bool:
@@ -75,11 +77,24 @@ class SecAuditSettings(BaseSettings):
     # Notify when an approved waiver expires within this many days.
     waiver_expiring_days: int = 7
     job_log_ttl_seconds: int = 86400
+    # Cap on the per-run Redis log list; the UI reads at most 500 entries.
+    job_log_max_entries: int = 500
     # Purge terminal JobRuns older than N days (0 = disabled). Protects baselines / waiver jobs.
-    job_run_retention_days: int = 0
+    job_run_retention_days: int = 365
     # Null check_results.raw_output older than N days (0 = keep). Not a monthly partition:
     # see archive_check_raw_output.
-    check_result_raw_retention_days: int = 0
+    check_result_raw_retention_days: int = 180
+    # Retention for tables the job-run purge never covered (0 = keep forever).
+    # Sent outbox rows are pure bookkeeping; dead letters stay longer for replay.
+    task_outbox_retention_days: int = 7
+    task_dead_letter_retention_days: int = 30
+    # Security evidence — keep a full year by default.
+    audit_log_retention_days: int = 365
+    # Results + encrypted backups of old terminal runs (rollback becomes impossible after this).
+    remediation_artifact_retention_days: int = 90
+    report_artifact_retention_days: int = 90
+    inventory_scan_result_retention_days: int = 30
+    aag_retention_days: int = 90
     # Default computer cap for a directory import when the source has no import_limit.
     directory_max_computers: int = 5000
     raw_output_max_chars: int = 16000
@@ -90,6 +105,8 @@ class SecAuditSettings(BaseSettings):
     report_artifacts_path: str = "/data/profiles/reports"
     remediation_backups_path: str = "/data/profiles/remediation_backups"
     remediation_require_ticket_envs: str = "prod"
+    # Host environments whose remediation (and rollback) waits for a second admin to approve.
+    remediation_require_approval_envs: str = "prod"
     remediation_backup_max_bytes: int = 2 * 1024 * 1024
     evidence_signing_key_path: str = "/data/profiles/reports/evidence_ed25519.pem"
     report_pack_async_threshold: int = 2000
@@ -110,6 +127,10 @@ class SecAuditSettings(BaseSettings):
     demo_exec_allowed_cidrs: str = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
     notifications_enabled: bool = True
+    # Empty: outbound webhooks are not signed. Set to sign the raw JSON body.
+    notification_webhook_hmac_secret: str = ""
+    # Journal rows in notification_deliveries. 0 keeps them forever.
+    notification_delivery_retention_days: int = 30
     # When true, webhook/SIEM URLs may target RFC1918 hosts (still blocks metadata/loopback).
     outbound_webhooks_allow_private: bool = False
     frontend_base_url: str = "http://localhost:5173"

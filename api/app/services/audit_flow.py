@@ -9,6 +9,8 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from secaudit_core.waivers import revoked_fk_clear
+
 from app.core.auth import AuthUser
 from app.core.config import settings
 from app.core.secrets import encrypt_secret
@@ -300,7 +302,9 @@ async def delete_run_artifacts(db: AsyncSession, run: AuditFlowRun) -> None:
         drop_jobs = [job_id for job_id in job_ids if job_id not in leftover]
         if drop_jobs:
             await db.execute(
-                update(ComplianceWaiver).where(ComplianceWaiver.job_id.in_(drop_jobs)).values(job_id=None)
+                update(ComplianceWaiver)
+                .where(ComplianceWaiver.job_id.in_(drop_jobs))
+                .values(**revoked_fk_clear(job_id=None))
             )
             await db.execute(delete(JobHost).where(JobHost.job_id.in_(drop_jobs)))
             await db.execute(delete(Job).where(Job.id.in_(drop_jobs)))
@@ -333,7 +337,9 @@ async def _cleanup_ephemeral_host_refs(db: AsyncSession, host_id: int) -> None:
     await db.execute(delete(JobTemplateHost).where(JobTemplateHost.host_id == host_id))
     await db.execute(delete(HostTagLink).where(HostTagLink.host_id == host_id))
     await db.execute(
-        update(ComplianceWaiver).where(ComplianceWaiver.host_id == host_id).values(host_id=None)
+        update(ComplianceWaiver)
+        .where(ComplianceWaiver.host_id == host_id)
+        .values(**revoked_fk_clear(host_id=None))
     )
     await db.execute(
         update(InventoryScanResult).where(InventoryScanResult.host_id == host_id).values(host_id=None)

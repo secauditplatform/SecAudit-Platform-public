@@ -17,7 +17,9 @@ type RemediationRunLogsProps = {
 
 export function RemediationRunLogs({ runId }: RemediationRunLogsProps) {
   const { t } = useTranslation();
-  const { token, ready } = useAuth();
+  const { token, ready, authenticated } = useAuth();
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
   const authEnabled = import.meta.env.VITE_AUTH_ENABLED !== "false";
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -27,13 +29,13 @@ export function RemediationRunLogs({ runId }: RemediationRunLogsProps) {
   }, [runId]);
 
   useEffect(() => {
-    if (!runId || !ready || (authEnabled && !token)) return;
+    if (!runId || !ready || (authEnabled && !authenticated)) return;
 
     const wsBase = resolveWsBaseUrl();
     const ws = new WebSocket(`${wsBase}/api/v1/ws/remediation-runs/${runId}`);
 
     ws.onopen = () => {
-      authenticateWebSocket(ws, token, authEnabled);
+      authenticateWebSocket(ws, tokenRef.current, authEnabled);
     };
 
     ws.onmessage = (event) => {
@@ -46,7 +48,7 @@ export function RemediationRunLogs({ runId }: RemediationRunLogsProps) {
     };
 
     return () => ws.close();
-  }, [runId, token, ready, authEnabled]);
+  }, [runId, ready, authenticated, authEnabled]);
 
   useEffect(() => {
     const container = containerRef.current;

@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -6,9 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from secaudit_core.celery_dispatch import revoke_task
+from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.profile_packages import package_supports_check_mode
 from secaudit_core.run_cancel import set_run_cancel_flag
 from secaudit_core.notifications import enqueue_run_notification, events_for_terminal_status
+from secaudit_core.script_subset import script_file_isolates_rules
 
 from app.services.dispatch import (
     cancel_active_run,
@@ -23,6 +26,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.models import (
     CheckScript,
+    ExecutionType,
     Job,
     JobRun,
     JobStatus,
@@ -38,8 +42,10 @@ from app.models import (
 from app.pagination import paginate_scalars, pagination_params
 from app.schemas import (
     PaginatedResponse,
+    RemediationApprovalDecision,
     RemediationFromRunRequest,
     RemediationFromRunResponse,
+    RemediationImpactRead,
     RemediationJobCreate,
     RemediationJobRead,
     RemediationJobUpdate,
@@ -49,10 +55,18 @@ from app.schemas import (
     RemediationWorkflowRead,
     RemediationWorkflowReauditUpdate,
 )
-from app.services.remediation_gates import assert_remediation_allowed
+from app.services.remediation_gates import assert_remediation_allowed, load_job_hosts
+from app.services.remediation_approvals import build_impact, has_pending_request, request_approval
+from app.services.waivers import actor_name
+from secaudit_core.remediation_approval import (
+    APPROVAL_APPROVED,
+    APPROVAL_PENDING,
+    APPROVAL_REJECTED,
+    approval_required,
+    remediation_needs_approval,
+)
 from secaudit_core.remediation_backup import load_backup_bytes
 from app.services.audit_log import log_audit_event
-from app.services.demo_exec_targets import assert_demo_exec_remediation_job
 from app.services.job_webhooks import apply_webhook_fields, webhook_read_fields
 from app.services.object_rbac import (
     apply_owner_scope,
@@ -68,7 +82,9 @@ router = APIRouter()
 
 
 def _revoke_celery_task(task_id: str, *, terminate: bool = False) -> None:
-    revoke_task(task_id, broker_url=settings.celery_broker_url, terminate=terminate)
+    # run celery_task_id holds comma-separated ids (run task + chord shards).
+    for single_id in [tid for tid in task_id.split(",") if tid]:
+        revoke_task(single_id, broker_url=settings.celery_broker_url, terminate=terminate)
 
 
 def _remediation_job_to_read(job: RemediationJob) -> RemediationJobRead:
@@ -125,6 +141,40 @@ async def _assert_remediation_check_mode_allowed(
             detail=(
                 "check_mode is not supported for this package/execution type; "
                 "set supports_check_mode in description.json (Ansible always allowed)"
+            ),
+        )
+
+
+async def _assert_remediation_rule_scope_allowed(
+    db: AsyncSession,
+    *,
+    profile_id: int,
+    execution_type,
+    script_id: int | None,
+    rule_tech_names: list[str],
+) -> None:
+    """A selected-rules run needs a script that gates every rule; Ansible limits with --tags."""
+    if not rule_tech_names or script_id is None or execution_type == ExecutionType.ANSIBLE:
+        return
+    profile = await db.get(Profile, profile_id)
+    script = await db.get(CheckScript, script_id)
+    if not profile or not script:
+        return
+    package_dir = Path(profile.package_path) if profile.package_path else Path(settings.profiles_path)
+    try:
+        isolated = script_file_isolates_rules(
+            resolve_script_under_package(package_dir, script.script_file), rule_tech_names
+        )
+    except (OSError, ValueError):
+        # Unreadable or unsafe path: the worker fails the run before touching a host.
+        return
+    if not isolated:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Remediation script '{script.name}' would apply every rule instead of the selected "
+                "ones. Add per-rule gates or rule units to the package, or run the remediation "
+                "without rule selection."
             ),
         )
 
@@ -237,6 +287,13 @@ async def create_remediation_from_run(
         execution_type=suggestion["default_execution_type"],
         check_mode=bool(data.check_mode),
     )
+    await _assert_remediation_rule_scope_allowed(
+        db,
+        profile_id=suggestion["profile_id"],
+        execution_type=suggestion["default_execution_type"],
+        script_id=script_id,
+        rule_tech_names=selected_rules,
+    )
 
     baseline_run_id: int | None = None
     if data.set_baseline:
@@ -276,8 +333,9 @@ async def create_remediation_from_run(
         db.add(RemediationJobHost(remediation_job_id=job.id, host_id=host_id))
 
     remediation_run_id: int | None = None
+    approval_pending = False
     if data.run_remediation:
-        await assert_remediation_allowed(db, job, change_ticket=data.change_ticket)
+        needs_approval = await assert_remediation_allowed(db, job, change_ticket=data.change_ticket)
         remediation_run = RemediationRun(
             remediation_job_id=job.id,
             status=JobStatus.PENDING,
@@ -286,27 +344,22 @@ async def create_remediation_from_run(
         db.add(remediation_run)
         await db.flush()
 
-        outbox = await enqueue_run_dispatch(
-            db,
-            task_name="app.tasks.run_remediation_job",
-            args=[remediation_run.id],
-            queue="remediation",
-            callback_kind="remediation_run",
-            callback_ref_id=remediation_run.id,
-            correlation=correlation_from_request(
-                request, run_kind="remediation", run_id=remediation_run.id
-            ),
-        )
-        await commit_and_try_dispatch(db, outbox_id=outbox.id, pending_entity=remediation_run)
+        if needs_approval:
+            await request_approval(db, request, user, job, remediation_run, change_ticket=data.change_ticket)
+            approval_pending = True
+        else:
+            from app.services.run_start import start_remediation_run
 
-        if remediation_run.status == JobStatus.FAILED:
-            raise HTTPException(
-                status_code=503,
-                detail=remediation_run.error_message or "Failed to dispatch Celery task",
+            remediation_run = await start_remediation_run(
+                db,
+                request,
+                user,
+                job,
+                remediation_run,
+                audit_action="remediation.run",
+                audit_metadata={"source_run_id": data.source_run_id, "from_run": True},
             )
-
         remediation_run_id = remediation_run.id
-        await db.flush()
     else:
         await db.flush()
 
@@ -325,6 +378,7 @@ async def create_remediation_from_run(
             "rule_tech_names": selected_rules,
             "check_mode": bool(data.check_mode),
             "auto_recheck_failed": bool(data.auto_recheck_failed),
+            "approval_pending": approval_pending,
         },
     )
     await db.commit()
@@ -335,6 +389,7 @@ async def create_remediation_from_run(
         baseline_run_id=baseline_run_id,
         source_run_id=data.source_run_id,
         source_job_id=suggestion["source_job_id"],
+        approval_pending=approval_pending,
     )
 
 
@@ -500,8 +555,10 @@ async def list_remediation_runs(
     page: tuple[int, int] = Depends(pagination_params),
 ) -> PaginatedResponse[RemediationRunRead]:
     offset, limit = page
-    stmt = select(RemediationRun).join(
-        RemediationJob, RemediationJob.id == RemediationRun.remediation_job_id
+    stmt = (
+        select(RemediationRun)
+        .options(selectinload(RemediationRun.approvals))
+        .join(RemediationJob, RemediationJob.id == RemediationRun.remediation_job_id)
     )
     stmt = apply_owner_scope(stmt, RemediationJob.owner_sub, user)
     stmt = stmt.order_by(RemediationRun.created_at.desc())
@@ -527,7 +584,6 @@ async def run_remediation_job(
     if not job:
         raise HTTPException(status_code=404, detail="Remediation job not found")
     assert_can_access(user, job.owner_sub, detail="Remediation job not found")
-    await assert_demo_exec_remediation_job(db, job)
     await _assert_remediation_check_mode_allowed(
         db,
         profile_id=job.profile_id,
@@ -535,7 +591,11 @@ async def run_remediation_job(
         check_mode=bool(job.check_mode),
     )
     ticket = (body.change_ticket if body else None) or None
-    await assert_remediation_allowed(db, job, change_ticket=ticket)
+    needs_approval = await assert_remediation_allowed(db, job, change_ticket=ticket)
+    if needs_approval and await has_pending_request(db, job.id):
+        raise HTTPException(
+            status_code=409, detail="Remediation job already has a pending approval request"
+        )
 
     remediation_run = RemediationRun(
         remediation_job_id=job.id,
@@ -545,61 +605,42 @@ async def run_remediation_job(
     db.add(remediation_run)
     await db.flush()
 
-    outbox = await enqueue_run_dispatch(
-        db,
-        task_name="app.tasks.run_remediation_job",
-        args=[remediation_run.id],
-        queue="remediation",
-        callback_kind="remediation_run",
-        callback_ref_id=remediation_run.id,
-        correlation=correlation_from_request(
-            request, run_kind="remediation", run_id=remediation_run.id
-        ),
-    )
-    await commit_and_try_dispatch(db, outbox_id=outbox.id, pending_entity=remediation_run)
+    if needs_approval:
+        # Stays PENDING until another admin approves it through the approval endpoint.
+        approval = await request_approval(db, request, user, job, remediation_run, change_ticket=ticket)
+        return RemediationRunRead.model_validate(remediation_run).model_copy(update={"approval": approval})
 
-    if remediation_run.status == JobStatus.FAILED:
-        exc = RuntimeError(remediation_run.error_message or "Failed to dispatch Celery task")
-        await log_audit_event(
-            db,
-            request,
-            user,
-            action="remediation.run",
-            resource_type="remediation",
-            resource_id=job.id,
-            resource_name=job.name,
-            outcome="failed",
-            metadata={"run_id": remediation_run.id, "error": str(exc)},
-        )
-        await db.commit()
-        enqueue_run_notification(
-            broker_url=settings.celery_broker_url,
-            settings=settings,
-            trigger_events=events_for_terminal_status(JobStatus.FAILED, source="dispatch"),
-            run_kind="remediation",
-            run_id=remediation_run.id,
-            job_id=job.id,
-            job_name=job.name,
-            status=JobStatus.FAILED.value,
-            error_message=str(exc),
-            owner_sub=job.owner_sub,
-        )
-        await db.refresh(remediation_run)
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    from app.services.run_start import start_remediation_run
 
-    await db.flush()
-    await db.refresh(remediation_run)
-    await log_audit_event(
-        db,
-        request,
-        user,
-        action="remediation.run",
-        resource_type="remediation",
-        resource_id=job.id,
-        resource_name=job.name,
-        metadata={"run_id": remediation_run.id},
-    )
+    remediation_run = await start_remediation_run(db, request, user, job, remediation_run)
     return RemediationRunRead.model_validate(remediation_run)
+
+
+@router.get("/{job_id}/impact", response_model=RemediationImpactRead)
+async def get_remediation_impact(
+    job_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_remediation),
+) -> RemediationImpactRead:
+    job = await db.get(RemediationJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Remediation job not found")
+    assert_can_access(user, job.owner_sub, detail="Remediation job not found")
+    return await build_impact(db, job)
+
+
+async def _load_run_detail(db: AsyncSession, run_id: int) -> RemediationRun | None:
+    """Run with results, artifacts, and approvals loaded (async sessions cannot lazy-load)."""
+    result = await db.execute(
+        select(RemediationRun)
+        .options(
+            selectinload(RemediationRun.results),
+            selectinload(RemediationRun.backup_artifacts),
+            selectinload(RemediationRun.approvals),
+        )
+        .where(RemediationRun.id == run_id)
+    )
+    return result.scalar_one_or_none()
 
 
 @router.get("/runs/{run_id}", response_model=RemediationRunDetail)
@@ -608,20 +649,94 @@ async def get_remediation_run(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_remediation),
 ) -> RemediationRunDetail:
+    remediation_run = await _load_run_detail(db, run_id)
+    if not remediation_run:
+        raise HTTPException(status_code=404, detail="Remediation run not found")
+    job = await db.get(RemediationJob, remediation_run.remediation_job_id)
+    assert_can_access(user, job.owner_sub if job else None, detail="Remediation run not found")
+    return RemediationRunDetail.model_validate(remediation_run)
+
+
+@router.post("/runs/{run_id}/approval", response_model=RemediationRunDetail)
+async def decide_remediation_approval(
+    run_id: int,
+    data: RemediationApprovalDecision,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
+) -> RemediationRunDetail:
+    # Row lock: two admins deciding at once must not dispatch the run twice.
     result = await db.execute(
         select(RemediationRun)
-        .options(
-            selectinload(RemediationRun.results),
-            selectinload(RemediationRun.backup_artifacts),
-        )
+        .options(selectinload(RemediationRun.approvals))
         .where(RemediationRun.id == run_id)
+        .with_for_update()
     )
     remediation_run = result.scalar_one_or_none()
     if not remediation_run:
         raise HTTPException(status_code=404, detail="Remediation run not found")
     job = await db.get(RemediationJob, remediation_run.remediation_job_id)
     assert_can_access(user, job.owner_sub if job else None, detail="Remediation run not found")
-    return RemediationRunDetail.model_validate(remediation_run)
+    approval = remediation_run.approval
+    if not approval or approval.status != APPROVAL_PENDING:
+        raise HTTPException(status_code=409, detail="No pending approval request for this run")
+    # One-administrator mode (System settings) lets the requester release their own request.
+    if data.approve and approval.requested_by == actor_name(user) and approval_required(settings):
+        raise HTTPException(
+            status_code=400, detail="Requester cannot approve their own remediation request"
+        )
+
+    ticket = (data.change_ticket or "").strip() or remediation_run.change_ticket
+    if data.approve and approval.kind == "run":
+        # Validate before touching anything: a refusal leaves the request pending.
+        if not job:
+            raise HTTPException(status_code=404, detail="Remediation job not found")
+        if remediation_run.status != JobStatus.PENDING:
+            raise HTTPException(status_code=409, detail="Run is not pending")
+        # The request may be hours old: the window and ticket gates apply again.
+        await assert_remediation_allowed(db, job, change_ticket=ticket)
+
+    now = datetime.now(UTC)
+    approval.status = APPROVAL_APPROVED if data.approve else APPROVAL_REJECTED
+    approval.decided_by = actor_name(user)
+    approval.decided_at = now
+    if not data.approve:
+        if approval.kind == "run":
+            remediation_run.status = JobStatus.CANCELLED
+            remediation_run.finished_at = now
+            remediation_run.error_message = "Approval rejected"
+    elif approval.kind == "rollback":
+        outbox = await enqueue_run_dispatch(
+            db,
+            task_name="app.tasks.run_remediation_rollback",
+            args=[remediation_run.id, approval.host_id],
+            queue="remediation",
+            callback_kind="remediation_rollback",
+            callback_ref_id=remediation_run.id,
+            correlation=correlation_from_request(
+                request, run_kind="remediation_rollback", run_id=remediation_run.id
+            ),
+        )
+        await commit_and_try_dispatch(db, outbox_id=outbox.id)
+    else:
+        from app.services.run_start import start_remediation_run
+
+        remediation_run.change_ticket = ticket
+        remediation_run = await start_remediation_run(
+            db, request, user, job, remediation_run, audit_metadata={"approval_id": approval.id}
+        )
+
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="remediation.approval_approved" if data.approve else "remediation.approval_rejected",
+        resource_type="remediation_run",
+        resource_id=remediation_run.id,
+        resource_name=job.name if job else None,
+        metadata={"kind": approval.kind, "host_id": approval.host_id, "requested_by": approval.requested_by},
+    )
+    return RemediationRunDetail.model_validate(await _load_run_detail(db, run_id))
 
 
 @router.post("/runs/{run_id}/rollback", response_model=RemediationRunDetail)
@@ -634,7 +749,7 @@ async def rollback_remediation_run(
 ) -> RemediationRunDetail:
     result = await db.execute(
         select(RemediationRun)
-        .options(selectinload(RemediationRun.backup_artifacts))
+        .options(selectinload(RemediationRun.backup_artifacts), selectinload(RemediationRun.approvals))
         .where(RemediationRun.id == run_id)
     )
     remediation_run = result.scalar_one_or_none()
@@ -644,10 +759,28 @@ async def rollback_remediation_run(
     assert_can_access(user, job.owner_sub if job else None, detail="Remediation run not found")
     if job and job.scope == JobScope.NETWORK:
         raise HTTPException(status_code=422, detail="Network snapshot download only; device rollback is not available")
-    if remediation_run.backup_status != "ok" or not remediation_run.backup_artifacts:
-        raise HTTPException(status_code=409, detail="No backup available for rollback")
+    # backup_status=ok means a restore script exists; catalog restore scripts read
+    # their journal from the host itself, so stored artifacts are optional.
+    if remediation_run.backup_status != "ok":
+        raise HTTPException(status_code=409, detail="No restore script available for rollback")
     if remediation_run.status not in (JobStatus.COMPLETED, JobStatus.FAILED):
         raise HTTPException(status_code=409, detail="Rollback is only available after the run finishes")
+
+    if job and remediation_needs_approval(job, await load_job_hosts(db, job), settings):
+        # Rolling back is a change too: it waits for a second admin like the run did.
+        if any(item.kind == "rollback" and item.status == APPROVAL_PENDING for item in remediation_run.approvals):
+            raise HTTPException(status_code=409, detail="Rollback approval request is already pending")
+        await request_approval(
+            db,
+            request,
+            user,
+            job,
+            remediation_run,
+            kind="rollback",
+            change_ticket=remediation_run.change_ticket,
+            host_id=host_id,
+        )
+        return RemediationRunDetail.model_validate(await _load_run_detail(db, run_id))
 
     outbox = await enqueue_run_dispatch(
         db,
@@ -671,15 +804,7 @@ async def rollback_remediation_run(
         metadata={"host_id": host_id},
     )
     await db.refresh(remediation_run)
-    detail = await db.execute(
-        select(RemediationRun)
-        .options(
-            selectinload(RemediationRun.results),
-            selectinload(RemediationRun.backup_artifacts),
-        )
-        .where(RemediationRun.id == run_id)
-    )
-    return RemediationRunDetail.model_validate(detail.scalar_one())
+    return RemediationRunDetail.model_validate(await _load_run_detail(db, run_id))
 
 
 @router.get("/runs/{run_id}/backups/{artifact_id}/download")
@@ -720,13 +845,24 @@ async def stop_remediation_run(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
 ) -> RemediationRunRead:
-    result = await db.execute(select(RemediationRun).where(RemediationRun.id == run_id))
+    result = await db.execute(
+        select(RemediationRun)
+        .options(selectinload(RemediationRun.approvals))
+        .where(RemediationRun.id == run_id)
+    )
     remediation_run = result.scalar_one_or_none()
     if not remediation_run:
         raise HTTPException(status_code=404, detail="Remediation run not found")
 
     job = await db.get(RemediationJob, remediation_run.remediation_job_id)
     assert_can_access(user, job.owner_sub if job else None, detail="Remediation run not found")
+
+    approval = remediation_run.approval
+    if approval and approval.kind == "run" and approval.status == APPROVAL_PENDING:
+        # Stopping a waiting run withdraws its request.
+        approval.status = APPROVAL_REJECTED
+        approval.decided_by = actor_name(user)
+        approval.decided_at = datetime.now(UTC)
 
     set_run_cancel_flag(settings.redis_url, "remediation", run_id)
     await db.refresh(remediation_run)
@@ -786,9 +922,25 @@ async def delete_remediation_run(
             _revoke_celery_task(remediation_run.celery_task_id)
         raise HTTPException(status_code=409, detail="Stop the run before deleting it")
 
+    # Rows cascade with the run; encrypted backup files would otherwise stay on disk.
+    backup_refs = (
+        (
+            await db.execute(
+                select(RemediationBackupArtifact.storage_ref).where(
+                    RemediationBackupArtifact.remediation_run_id == run_id,
+                    RemediationBackupArtifact.storage_ref.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
     for item in list(remediation_run.results):
         await db.delete(item)
     await db.delete(remediation_run)
+    from secaudit_core.retention import unlink_files
+
+    unlink_files(backup_refs)
 
 
 @router.delete("/{job_id}", status_code=204)
@@ -816,9 +968,29 @@ async def delete_remediation_job(
             raise HTTPException(
                 status_code=409, detail="Stop all active runs before deleting the remediation job"
             )
+
+    # Rows cascade with the runs; encrypted backup files would otherwise stay on disk.
+    backup_refs = (
+        (
+            await db.execute(
+                select(RemediationBackupArtifact.storage_ref).where(
+                    RemediationBackupArtifact.remediation_run_id.in_(
+                        [run.id for run in job.runs]
+                    ),
+                    RemediationBackupArtifact.storage_ref.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for remediation_run in list(job.runs):
         for item in list(remediation_run.results):
             await db.delete(item)
         await db.delete(remediation_run)
+    from secaudit_core.retention import unlink_files
+
+    unlink_files(backup_refs)
 
     for jh in list(job.job_hosts):
         await db.delete(jh)

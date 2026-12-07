@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +29,7 @@ from app.schemas import (
     DirectorySourceUpdate,
     DirectorySyncRead,
 )
+from app.services.audit_log import log_audit_event
 from app.services.dispatch import commit_and_try_dispatch, enqueue_run_dispatch
 from app.services.object_rbac import apply_owner_scope, assert_can_access, assign_owner
 
@@ -57,6 +58,26 @@ def _validated_endpoint(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+async def _audit_source(
+    db: AsyncSession,
+    request: Request,
+    user: AuthUser,
+    action: str,
+    source: DirectorySource,
+    **metadata: object,
+) -> None:
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action=action,
+        resource_type="directory_source",
+        resource_id=source.id,
+        resource_name=source.name,
+        metadata=metadata or None,
+    )
+
+
 def _password_or_422(password: str | None) -> str:
     if password is None or not password.strip():
         raise HTTPException(status_code=422, detail="Bind password is required")
@@ -79,6 +100,7 @@ async def list_directory_sources(
 @router.post("/sources", response_model=DirectorySourceRead, status_code=201)
 async def create_directory_source(
     data: DirectorySourceCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_inventory_scan),
 ) -> DirectorySource:
@@ -113,6 +135,8 @@ async def create_directory_source(
     )
     assign_owner(source, user)
     db.add(source)
+    await db.flush()
+    await _audit_source(db, request, user, "directory.source_create", source, server=source.server)
     await db.commit()
     await db.refresh(source)
     return source
@@ -122,6 +146,7 @@ async def create_directory_source(
 async def update_directory_source(
     source_id: int,
     data: DirectorySourceUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_inventory_scan),
 ) -> DirectorySource:
@@ -175,6 +200,7 @@ async def update_directory_source(
         source.cron_expression = cron if is_scheduled else None
     if password is not None and password.strip():
         source.encrypted_bind_password = encrypt_secret(_password_or_422(password), settings)
+    await _audit_source(db, request, user, "directory.source_update", source, server=source.server)
     await db.commit()
     await db.refresh(source)
     return source
@@ -183,10 +209,12 @@ async def update_directory_source(
 @router.delete("/sources/{source_id}", status_code=204, response_model=None)
 async def delete_directory_source(
     source_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_inventory_scan),
 ) -> None:
     source = await _get_source(db, source_id, user)
+    await _audit_source(db, request, user, "directory.source_delete", source, server=source.server)
     await db.delete(source)
     await db.commit()
 
@@ -194,31 +222,49 @@ async def delete_directory_source(
 @router.post("/sources/test", response_model=DirectoryProbeRead)
 async def test_directory_source(
     data: DirectorySourceTest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_inventory_scan),
 ) -> DirectoryProbeRead:
     password = data.bind_password.strip() if data.bind_password else ""
-    if not password and data.source_id is not None:
+    server = data.server
+    port = data.port
+    use_ssl = data.use_ssl
+    start_tls = data.start_tls
+    verify_tls = data.verify_tls
+    base_dn = data.base_dn
+    bind_dn = data.bind_dn
+    source: DirectorySource | None = None
+    if data.source_id is not None:
         source = await _get_source(db, data.source_id, user)
-        try:
-            password = decrypt_secret(source.encrypted_bind_password, settings)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail="Stored bind password could not be read") from exc
+        # Stored secret must not follow a server/port/TLS chosen in this request.
+        server = source.server
+        port = source.port
+        use_ssl = source.use_ssl
+        start_tls = source.start_tls
+        verify_tls = source.verify_tls
+        if not password:
+            base_dn = source.base_dn
+            bind_dn = source.bind_dn
+            try:
+                password = decrypt_secret(source.encrypted_bind_password, settings)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail="Stored bind password could not be read") from exc
     password = _password_or_422(password or None)
     server, port, base_dn, bind_dn, start_tls = _validated_endpoint(
-        server=data.server,
-        port=data.port,
-        use_ssl=data.use_ssl,
-        start_tls=data.start_tls,
-        base_dn=data.base_dn,
-        bind_dn=data.bind_dn,
+        server=server,
+        port=port,
+        use_ssl=use_ssl,
+        start_tls=start_tls,
+        base_dn=base_dn,
+        bind_dn=bind_dn,
     )
     bind = DirectoryBind(
         server=server,
         port=port,
-        use_ssl=data.use_ssl,
+        use_ssl=use_ssl,
         start_tls=start_tls,
-        verify_tls=data.verify_tls,
+        verify_tls=verify_tls,
         base_dn=base_dn,
         bind_dn=bind_dn,
         password=password,
@@ -229,6 +275,8 @@ async def test_directory_source(
         result = await asyncio.to_thread(probe_directory, bind)
     except DirectoryDiscoveryError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if source is not None:
+        await _audit_source(db, request, user, "directory.source_test", source, server=server)
     return DirectoryProbeRead(
         computers=result.computers,
         sample=result.sample,
@@ -239,6 +287,7 @@ async def test_directory_source(
 @router.post("/sources/{source_id}/sync", response_model=DirectorySyncRead, status_code=201)
 async def start_directory_sync(
     source_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_inventory_scan),
 ) -> DirectorySync:
@@ -258,6 +307,7 @@ async def start_directory_sync(
     db.add(sync)
     await db.flush()
     await db.refresh(sync)
+    await _audit_source(db, request, user, "directory.source_sync", source, sync_id=sync.id)
     sync_id = sync.id
     outbox = await enqueue_run_dispatch(
         db,

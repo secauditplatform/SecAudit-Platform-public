@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type JobRunLogEntry } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
 import { useTranslation } from "../i18n/I18nProvider";
-import { resolveWsBaseUrl } from "../utils/wsUrl";
+import { jobRunWebSocketUrl } from "../utils/wsUrl";
 import { authenticateWebSocket } from "../utils/wsAuth";
 import { Panel } from "./ui/Panel";
 
@@ -23,8 +23,10 @@ function isActiveRunStatus(status: string | null | undefined): boolean {
 export function JobRunLogs({ runId, runStatus }: JobRunLogsProps) {
   const { t } = useTranslation();
   const { token, ready, authenticated } = useAuth();
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
   const authEnabled = import.meta.env.VITE_AUTH_ENABLED !== "false";
-  const canLoad = Boolean(runId && ready && (!authEnabled || (authenticated && token)));
+  const canLoad = Boolean(runId && ready && (!authEnabled || authenticated));
 
   const [liveEntries, setLiveEntries] = useState<JobRunLogEntry[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
@@ -59,7 +61,7 @@ export function JobRunLogs({ runId, runStatus }: JobRunLogsProps) {
     queryKey: ["job-run-logs", runId],
     queryFn: () => api.getJobRunLogs(runId!),
     enabled: canLoad,
-    refetchInterval: isActiveRunStatus(runStatus) ? 1500 : 5000,
+    refetchInterval: !isActiveRunStatus(runStatus) || wsConnected ? false : 1500,
     staleTime: 0,
   });
 
@@ -101,15 +103,14 @@ export function JobRunLogs({ runId, runStatus }: JobRunLogsProps) {
         wsRef.current = null;
       }
 
-      const wsBase = resolveWsBaseUrl();
-      const ws = new WebSocket(`${wsBase}/api/v1/ws/job-runs/${runId}`);
+      const ws = new WebSocket(jobRunWebSocketUrl(runId));
       wsRef.current = ws;
 
       ws.onopen = () => {
         reconnectAttempt = 0;
         setWsConnected(true);
         setWsError(null);
-        authenticateWebSocket(ws, token, authEnabled);
+        authenticateWebSocket(ws, tokenRef.current, authEnabled);
       };
 
       ws.onmessage = (event) => {
@@ -145,7 +146,7 @@ export function JobRunLogs({ runId, runStatus }: JobRunLogsProps) {
         wsRef.current = null;
       }
     };
-  }, [appendEntries, authEnabled, canLoad, runId, t, token]);
+  }, [appendEntries, authEnabled, canLoad, runId, t]);
 
   useEffect(() => {
     const container = containerRef.current;

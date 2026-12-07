@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import secrets
 import shlex
 import tarfile
@@ -7,10 +8,14 @@ import threading
 import uuid
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import asyncssh
 from secaudit_core.package_paths import resolve_script_under_package
-from secaudit_core.service_credentials import shell_export_prefix, service_script_cli_suffix
+from secaudit_core.service_credentials import (
+    shell_env_file_body,
+    shell_source_env_prefix,
+)
 from secaudit_core.settings import SecAuditSettings
 from secaudit_core.ssh_connect import build_ssh_connect_kwargs
 from secaudit_core.tracing import start_span
@@ -19,8 +24,26 @@ from app.cancel_context import get_cancel_event, raise_if_cancelled
 
 _settings = SecAuditSettings()
 _thread_local = threading.local()
+_ssh_live_log: contextvars.ContextVar = contextvars.ContextVar("secaudit_ssh_live_log", default=None)
+_LIVE_LOG_INTERVAL = 0.5
+
+
+def bind_ssh_live_log(callback):
+    return _ssh_live_log.set(callback)
+
+
+def reset_ssh_live_log(token) -> None:
+    _ssh_live_log.reset(token)
 _package_archive_cache: dict[tuple[str, str], Path] = {}
 _package_archive_lock = threading.Lock()
+
+
+async def _sftp_write_env_file(sftp, remote_env: str, extra_env: dict[str, str]) -> None:
+    """Drop secrets in a 0600 env file so they never appear on remote argv / ps."""
+    body = shell_env_file_body(extra_env)
+    async with sftp.open(remote_env, "w") as remote_file:
+        await remote_file.write(body)
+    await sftp.chmod(remote_env, 0o600)
 
 
 def _checked_output(
@@ -126,15 +149,138 @@ def _ssh_connect_kwargs(
 async def _watch_cancel(
     conn: asyncssh.SSHClientConnection,
     cancel_event: threading.Event | None,
+    process_box: dict | None = None,
 ) -> None:
     if cancel_event is None:
         return
     while not cancel_event.is_set():
         await asyncio.sleep(0.25)
+    process = (process_box or {}).get("process")
+    if process is not None:
+        try:
+            process.terminate()
+        except Exception:
+            pass
     try:
         conn.close()
     except Exception:
         pass
+
+
+class _LiveLog:
+    """Coalesce remote lines so a chatty script does not publish on every read."""
+
+    def __init__(self) -> None:
+        self._buf: list[str] = []
+        self._last = 0.0
+        self._task: asyncio.Task | None = None
+
+    def push(self, line: str) -> None:
+        text = line.rstrip("\r")
+        if not text.strip():
+            return
+        self._buf.append(text[:2000])
+        if self._task is None or self._task.done():
+            delay = max(0.0, _LIVE_LOG_INTERVAL - (asyncio.get_running_loop().time() - self._last))
+            self._task = asyncio.create_task(self._later(delay))
+
+    async def _later(self, delay: float) -> None:
+        if delay:
+            await asyncio.sleep(delay)
+        self._flush()
+
+    def _flush(self) -> None:
+        if not self._buf:
+            return
+        text = "\n".join(self._buf)[:4000]
+        self._buf.clear()
+        self._last = asyncio.get_running_loop().time()
+        emit = _ssh_live_log.get()
+        if emit is None:
+            return
+        try:
+            emit(text)
+        except Exception:
+            pass
+
+    async def aclose(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        self._flush()
+
+
+async def _pump_stream(reader, parts: list[str], live: _LiveLog) -> None:
+    buf = ""
+    while True:
+        chunk = await reader.read(4096)
+        if not chunk:
+            break
+        parts.append(chunk)
+        buf += chunk
+        if "\n" not in buf:
+            continue
+        lines = buf.split("\n")
+        buf = lines.pop()
+        for line in lines:
+            live.push(line)
+    if buf:
+        live.push(buf)
+
+
+async def _stream_remote_command(
+    conn: asyncssh.SSHClientConnection,
+    command: str,
+    *,
+    timeout: int,
+    stdin_data: str | None,
+    process_box: dict,
+) -> SimpleNamespace:
+    # The shell that sshd starts owns the group, so SIGTERM kills children too.
+    process_kwargs = {"encoding": "utf-8", "errors": "replace"}
+    if stdin_data is not None:
+        process_kwargs["input"] = stdin_data
+    process = await conn.create_process(
+        f"trap 'kill 0' TERM INT; {command}",
+        **process_kwargs,
+    )
+    process_box["process"] = process
+    if stdin_data is None:
+        try:
+            process.stdin.write_eof()
+        except Exception:
+            pass
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    live = _LiveLog()
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(
+                _pump_stream(process.stdout, stdout_parts, live),
+                _pump_stream(process.stderr, stderr_parts, live),
+            ),
+            timeout,
+        )
+    except TimeoutError:
+        try:
+            process.terminate()
+        except Exception:
+            pass
+        raise
+    finally:
+        await live.aclose()
+    await process.wait()
+    code = process.exit_status
+    if code is None:
+        code = process.returncode if process.returncode is not None else -1
+    return SimpleNamespace(
+        stdout="".join(stdout_parts),
+        stderr="".join(stderr_parts),
+        exit_status=code,
+    )
 
 
 async def _run_script_async(
@@ -159,12 +305,13 @@ async def _run_script_async(
         hostname, port, username, password, private_key, known_hosts_entry=known_hosts_entry,
         key_passphrase=key_passphrase,
     )
-    env_prefix = shell_export_prefix(extra_env)
-    cli_suffix = service_script_cli_suffix(extra_env)
+    remote_env = unique_remote_script_path("env", ".env") if extra_env else None
+    env_prefix = shell_source_env_prefix(remote_env) if remote_env else ""
+    cleanup = f"{remote_path} {remote_env}" if remote_env else remote_path
     inner_cmd = (
-        f"trap 'rm -f {remote_path}' EXIT; "
+        f"trap 'rm -f {cleanup}' EXIT; "
         f"{env_prefix}"
-        f"chmod +x {remote_path} && bash {remote_path}{cli_suffix}; EXIT_CODE=$?; exit $EXIT_CODE"
+        f"chmod +x {remote_path} && bash {remote_path}; EXIT_CODE=$?; exit $EXIT_CODE"
     )
     remote_cmd, stdin_data = wrap_command_with_become(
         inner_cmd,
@@ -174,19 +321,26 @@ async def _run_script_async(
     )
 
     async with asyncssh.connect(**connect_kwargs) as conn:
-        watcher = asyncio.create_task(_watch_cancel(conn, cancel_event))
+        process_box: dict = {}
+        watcher = asyncio.create_task(_watch_cancel(conn, cancel_event, process_box))
         try:
             raise_if_cancelled()
             async with conn.start_sftp_client() as sftp:
                 async with sftp.open(remote_path, "w") as remote_file:
                     await remote_file.write(script_content)
+                if remote_env and extra_env:
+                    await _sftp_write_env_file(sftp, remote_env, extra_env)
 
             raise_if_cancelled()
-            result = await conn.run(
+            result = await _stream_remote_command(
+                conn,
                 remote_cmd,
                 timeout=timeout,
-                stdin=stdin_data if stdin_data is not None else asyncssh.DEVNULL,
+                stdin_data=stdin_data,
+                process_box=process_box,
             )
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Job run cancelled")
             raise_if_cancelled()
             return _checked_output(result, operation="Remote script")
         except (asyncio.CancelledError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:
@@ -339,13 +493,16 @@ async def _run_package_script_async(
     remote_archive = f"/tmp/secaudit_pkg_{uuid.uuid4().hex}.tar.gz"
     remote_dir = f"/tmp/secaudit_pkg_{uuid.uuid4().hex}"
     remote_override = f"/tmp/secaudit_script_{uuid.uuid4().hex}"
+    remote_env = unique_remote_script_path("env", ".env") if extra_env else None
     q_remote_dir = shlex.quote(remote_dir)
     q_remote_archive = shlex.quote(remote_archive)
     q_script_path = shlex.quote(script_path)
     q_bash_script = shlex.quote(f"./{script_path}")
     q_remote_override = shlex.quote(remote_override)
-    env_prefix = shell_export_prefix(extra_env)
-    cli_suffix = service_script_cli_suffix(extra_env)
+    env_prefix = shell_source_env_prefix(remote_env) if remote_env else ""
+    trap_targets = f"{q_remote_dir} {q_remote_archive} {q_remote_override}"
+    if remote_env:
+        trap_targets = f"{trap_targets} {shlex.quote(remote_env)}"
     override_step = ""
     if script_content_override is not None:
         override_step = (
@@ -353,12 +510,12 @@ async def _run_package_script_async(
             f"rm -f {q_remote_override} && "
         )
     inner_cmd = (
-        f"trap 'rm -rf {q_remote_dir} {q_remote_archive} {q_remote_override}' EXIT; "
+        f"trap 'rm -rf {trap_targets}' EXIT; "
         f"mkdir -p {q_remote_dir} && "
         f"tar -xzf {q_remote_archive} -C {q_remote_dir} && "
         f"{override_step}"
         f"chmod +x {q_remote_dir}/{q_script_path} && "
-        f"cd {q_remote_dir} && {env_prefix}bash {q_bash_script}{cli_suffix}; "
+        f"cd {q_remote_dir} && {env_prefix}bash {q_bash_script}; "
         f"EXIT_CODE=$?; exit $EXIT_CODE"
     )
     remote_cmd, stdin_data = wrap_command_with_become(
@@ -374,7 +531,8 @@ async def _run_package_script_async(
     )
 
     async with asyncssh.connect(**connect_kwargs) as conn:
-        watcher = asyncio.create_task(_watch_cancel(conn, cancel_event))
+        process_box: dict = {}
+        watcher = asyncio.create_task(_watch_cancel(conn, cancel_event, process_box))
         try:
             raise_if_cancelled()
             override_local: Path | None = None
@@ -387,16 +545,22 @@ async def _run_package_script_async(
                         tmp.close()
                         override_local = Path(tmp.name)
                         await sftp.put(str(override_local), remote_override)
+                    if remote_env and extra_env:
+                        await _sftp_write_env_file(sftp, remote_env, extra_env)
             finally:
                 if override_local is not None:
                     override_local.unlink(missing_ok=True)
 
             raise_if_cancelled()
-            result = await conn.run(
+            result = await _stream_remote_command(
+                conn,
                 remote_cmd,
                 timeout=timeout,
-                stdin=stdin_data if stdin_data is not None else asyncssh.DEVNULL,
+                stdin_data=stdin_data,
+                process_box=process_box,
             )
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Job run cancelled")
             raise_if_cancelled()
             return _checked_output(result, operation="Remediation script")
         except (asyncio.CancelledError, asyncssh.ConnectionLost, asyncssh.DisconnectError) as exc:

@@ -21,7 +21,7 @@ from app.schemas import (
     StatusCountPoint,
     WeekdayHeatCell,
 )
-from app.services.object_rbac import apply_owner_scope
+from app.services.object_rbac import apply_job_scope, apply_owner_scope
 from app.services.reports import build_report_summary, waived_check_ids_for_runs
 from secaudit_core.waivers import load_active_waivers_for_profiles, waived_ids_by_run
 
@@ -256,6 +256,7 @@ async def fetch_compliance_timeline(
     if profile_id is not None:
         stmt = stmt.where(Job.profile_id == profile_id)
     if user is not None:
+        stmt = apply_job_scope(stmt, user)
         stmt = apply_owner_scope(stmt, Job.owner_sub, user)
 
     result = await db.execute(stmt)
@@ -378,6 +379,7 @@ async def fetch_compliance_by_profile(
         .options(selectinload(JobRun.job).selectinload(Job.profile))
     )
     if user is not None:
+        stmt = apply_job_scope(stmt, user)
         stmt = apply_owner_scope(stmt, Job.owner_sub, user)
     result = await db.execute(stmt)
     runs = list(result.scalars().unique().all())
@@ -690,6 +692,7 @@ async def fetch_compliance_ops_overview(
         .limit(2000)
     )
     if user is not None:
+        completed_stmt = apply_job_scope(completed_stmt, user)
         completed_stmt = apply_owner_scope(completed_stmt, Job.owner_sub, user)
     completed_runs = list((await db.execute(completed_stmt)).scalars().unique().all())
 
@@ -700,6 +703,7 @@ async def fetch_compliance_ops_overview(
         .limit(2000)
     )
     if user is not None:
+        period_stmt = apply_job_scope(period_stmt, user)
         period_stmt = apply_owner_scope(period_stmt, Job.owner_sub, user)
     period_runs = list((await db.execute(period_stmt)).scalars().unique().all())
 
@@ -716,6 +720,7 @@ async def fetch_compliance_ops_overview(
         .limit(2000)
     )
     if user is not None:
+        prev_stmt = apply_job_scope(prev_stmt, user)
         prev_stmt = apply_owner_scope(prev_stmt, Job.owner_sub, user)
     prev_runs = list((await db.execute(prev_stmt)).scalars().unique().all())
 

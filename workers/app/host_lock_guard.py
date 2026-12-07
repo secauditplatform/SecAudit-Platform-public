@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Iterator, TypeVar
 
-from secaudit_core.host_lock import acquire_host_lock, release_host_lock
+from secaudit_core.host_lock import acquire_host_lock, extend_host_lock, release_host_lock
 from secaudit_core.preflight import tcp_reachable
 from secaudit_core.run_cancel import is_run_cancel_requested
 from secaudit_core.settings import SecAuditSettings
@@ -49,7 +50,11 @@ def hold_host_lock(
     *,
     label: str,
 ) -> Iterator[bool]:
-    """Yield True when lock acquired; False when queue wait expired or cancelled."""
+    """Yield True when lock acquired; False when queue wait expired or cancelled.
+
+    A background thread keeps extending the TTL so a script that outlives
+    ``host_lock_ttl_seconds`` does not silently lose the host to another run.
+    """
     client, token = acquire_host_lock(
         settings.redis_url,
         host_id,
@@ -64,9 +69,31 @@ def hold_host_lock(
             logger.info("Host %s still busy after queue (%s); lock not acquired", host_id, label)
         yield False
         return
+    stop_renewal = threading.Event()
+
+    def _renew_lock() -> None:
+        interval = max(1.0, settings.host_lock_ttl_seconds / 3)
+        while not stop_renewal.wait(interval):
+            try:
+                if not extend_host_lock(
+                    client, host_id, token, ttl_seconds=settings.host_lock_ttl_seconds
+                ):
+                    logger.warning(
+                        "Host %s lock renewal lost ownership (%s)", host_id, label
+                    )
+                    return
+            except Exception:
+                logger.exception("Host %s lock renewal failed (%s)", host_id, label)
+
+    renewer = threading.Thread(
+        target=_renew_lock, name=f"host-lock-renew-{host_id}", daemon=True
+    )
+    renewer.start()
     try:
         yield True
     finally:
+        stop_renewal.set()
+        renewer.join(timeout=2.0)
         release_host_lock(client, host_id, token)
 
 

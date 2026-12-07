@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 import re
 import smtplib
@@ -14,7 +17,15 @@ from sqlalchemy.orm import Session
 
 from secaudit_core.celery_dispatch import send_task
 from secaudit_core.enums import JobStatus, NotificationChannelType, NotificationEventType
-from secaudit_core.models import NotificationChannel
+from secaudit_core.models import NotificationChannel, NotificationDelivery
+from secaudit_core.notification_templates import (
+    EVENTS,
+    KINDS,
+    event_label,
+    kind_label,
+    line,
+    normalize_locale,
+)
 from secaudit_core.secrets import decrypt_secret
 from secaudit_core.settings import SecAuditSettings
 from secaudit_core.sensitive_data import redact_sensitive
@@ -26,27 +37,14 @@ DEFAULT_WEBHOOK_EVENTS = [
     NotificationEventType.RUN_FAILED.value,
 ]
 
-RUN_KIND_LABELS = {
-    "job": "Compliance job",
-    "remediation": "Remediation job",
-    "inventory": "Inventory scan",
-}
+RUN_KIND_LABELS = dict(KINDS["en"])
 
 _TELEGRAM_API_ROOT = "https://api.telegram.org"
 _TELEGRAM_BOT_TOKEN_RE = re.compile(r"\d{6,16}:[A-Za-z0-9_-]{30,64}")
 _TELEGRAM_CHAT_ID_RE = re.compile(r"^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{4,31})$")
 _TELEGRAM_MESSAGE_LIMIT = 4000
 
-EVENT_LABELS = {
-    NotificationEventType.RUN_FAILED.value: "Run failed",
-    NotificationEventType.RUN_COMPLETED.value: "Run completed",
-    NotificationEventType.RUN_STALE.value: "Stale run (worker lost)",
-    NotificationEventType.DISPATCH_FAILED.value: "Dispatch failed",
-    NotificationEventType.WORKER_HEARTBEAT_STALE.value: "Worker heartbeat stale",
-    NotificationEventType.WORKER_HEARTBEAT_RECOVERED.value: "Worker heartbeat recovered",
-    NotificationEventType.COMPLIANCE_REGRESSED.value: "Compliance regressed",
-    NotificationEventType.WAIVER_EXPIRING.value: "Waiver expiring soon",
-}
+EVENT_LABELS = dict(EVENTS["en"])
 
 
 def events_for_terminal_status(
@@ -149,6 +147,8 @@ def build_platform_notification_payload(
     age_seconds: float | None = None,
     max_age_seconds: int | None = None,
     frontend_base_url: str = "http://localhost:5173",
+    template: str | None = None,
+    template_values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from datetime import UTC, datetime
 
@@ -180,6 +180,8 @@ def build_platform_notification_payload(
         "detail": detail,
         "age_seconds": age_seconds,
         "max_age_seconds": max_age_seconds,
+        "template": template,
+        "template_values": template_values or {},
         "run_url": f"{base}/settings?tab=notifications",
         "audit": {
             "id": None,
@@ -208,6 +210,8 @@ def enqueue_platform_notification(
     detail: str | None = None,
     age_seconds: float | None = None,
     max_age_seconds: int | None = None,
+    template: str | None = None,
+    template_values: dict[str, Any] | None = None,
 ) -> None:
     if not settings.notifications_enabled or not trigger_events:
         return
@@ -219,6 +223,8 @@ def enqueue_platform_notification(
         age_seconds=age_seconds,
         max_age_seconds=max_age_seconds,
         frontend_base_url=settings.frontend_base_url,
+        template=template,
+        template_values=template_values,
     )
     try:
         send_task(
@@ -231,37 +237,111 @@ def enqueue_platform_notification(
         logger.error("Failed to enqueue platform notification %s", trigger_events, exc_info=True)
 
 
+def _message_locale(payload: dict[str, Any]) -> str:
+    return normalize_locale(payload.get("_locale"))
+
+
 def _format_message(payload: dict[str, Any]) -> tuple[str, str]:
-    title = f"SecAudit: {payload.get('event_label', 'Notification')}"
+    locale = _message_locale(payload)
+    events = payload.get("trigger_events") or []
+    code = str(events[0]) if events else ""
+    label = event_label(locale, code) if code else str(payload.get("event_label") or "Notification")
+    title = line(locale, "title", event=label)
     if payload.get("payload_type") == "platform":
-        lines = [
-            payload.get("summary") or payload.get("event_label") or "Platform event",
-        ]
+        lines = []
+        template = payload.get("template")
+        if template:
+            lines.append(line(locale, str(template), **(payload.get("template_values") or {})))
+        elif payload.get("summary"):
+            lines.append(str(payload["summary"]))
+        elif payload.get("age_seconds") is None and payload.get("max_age_seconds") is None:
+            lines.append(label)
         if payload.get("detail"):
-            lines.append(f"Detail: {payload['detail']}")
+            lines.append(line(locale, "detail", detail=payload["detail"]))
         age = payload.get("age_seconds")
         max_age = payload.get("max_age_seconds")
         if age is None and max_age is not None:
-            lines.append(f"Heartbeat age: missing (max {max_age}s)")
+            lines.append(line(locale, "heartbeat_missing", max_age=max_age))
         elif age is not None and max_age is not None:
-            lines.append(f"Heartbeat age: {int(age)}s (max {max_age}s)")
+            lines.append(line(locale, "heartbeat_both", age=int(age), max_age=max_age))
         elif age is not None:
-            lines.append(f"Heartbeat age: {int(age)}s")
+            lines.append(line(locale, "heartbeat_age", age=int(age)))
         if payload.get("run_url"):
-            lines.append(f"Open: {payload['run_url']}")
+            lines.append(line(locale, "open", url=payload["run_url"]))
         return title, "\n".join(lines)
 
+    kind = kind_label(locale, str(payload.get("run_kind") or ""))
+    if kind == str(payload.get("run_kind") or "") and payload.get("run_kind_label"):
+        kind = str(payload["run_kind_label"])
     lines = [
-        f"{payload.get('run_kind_label', 'Run')} #{payload.get('run_id')}",
-        f"Job: {payload.get('job_name', '—')}",
-        f"Status: {payload.get('status', '—')}",
+        line(locale, "run", kind=kind, run_id=payload.get("run_id")),
+        line(locale, "job", job=payload.get("job_name") or "—"),
+        line(locale, "status", status=payload.get("status") or "—"),
     ]
     if payload.get("error_message"):
-        lines.append(f"Error: {payload['error_message']}")
+        lines.append(line(locale, "error", error=payload["error_message"]))
     if payload.get("run_url"):
-        lines.append(f"Open: {payload['run_url']}")
-    body = "\n".join(lines)
-    return title, body
+        lines.append(line(locale, "open", url=payload["run_url"]))
+    return title, "\n".join(lines)
+
+
+def _public_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if not str(key).startswith("_")}
+
+
+def _hmac_secret(settings: SecAuditSettings) -> str | None:
+    secret = str(getattr(settings, "notification_webhook_hmac_secret", "") or "").strip()
+    return secret or None
+
+
+def notification_delivery_key(payload: dict[str, Any]) -> str:
+    audit = payload.get("audit") if isinstance(payload.get("audit"), dict) else {}
+    raw = "|".join(
+        [
+            str(payload.get("payload_type") or "run"),
+            ",".join(str(event) for event in (payload.get("trigger_events") or [])),
+            str(payload.get("run_id") or ""),
+            str(payload.get("job_id") or ""),
+            str(payload.get("status") or ""),
+            str(audit.get("timestamp") or ""),
+            str(audit.get("action") or ""),
+        ]
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()[:40]
+
+
+def _already_delivered(db: Session, target_key: str, delivery_key: str) -> bool:
+    row = db.execute(
+        select(NotificationDelivery.id)
+        .where(
+            NotificationDelivery.target_key == target_key,
+            NotificationDelivery.delivery_key == delivery_key,
+            NotificationDelivery.status == "sent",
+        )
+        .limit(1)
+    ).scalar_one_or_none()
+    return row is not None
+
+
+def _record_delivery(
+    db: Session,
+    *,
+    channel_id: int | None,
+    target_key: str,
+    delivery_key: str,
+    status: str,
+    error_message: str | None = None,
+) -> None:
+    db.add(
+        NotificationDelivery(
+            channel_id=channel_id,
+            target_key=target_key,
+            delivery_key=delivery_key,
+            status=status,
+            error_message=(error_message[:500] if error_message else None),
+        )
+    )
+    db.flush()
 
 
 def _channel_matches(channel: NotificationChannel, trigger_events: list[str]) -> bool:
@@ -312,18 +392,40 @@ def deliver_per_job_webhook(db: Session, payload: dict[str, Any], settings: SecA
         return {"sent": 0, "errors": []}
 
     url = decrypt_secret(job.encrypted_webhook_url, settings)
+    target_key = f"job:{run_kind}:{job_id}"
+    delivery_key = notification_delivery_key(payload)
+    if _already_delivered(db, target_key, delivery_key):
+        return {"sent": 0, "errors": [], "skipped": 1}
     try:
-        _deliver_webhook(url, payload)
+        _deliver_webhook(url, _public_payload(payload), hmac_secret=_hmac_secret(settings))
+        _record_delivery(
+            db,
+            channel_id=None,
+            target_key=target_key,
+            delivery_key=delivery_key,
+            status="sent",
+        )
         return {"sent": 1, "errors": []}
     except Exception as exc:
         safe_error = redact_sensitive(str(exc))
+        _record_delivery(
+            db,
+            channel_id=None,
+            target_key=target_key,
+            delivery_key=delivery_key,
+            status="failed",
+            error_message=safe_error,
+        )
         logger.warning(
             "Per-job webhook delivery failed for %s job %s: %s",
             run_kind,
             job_id,
             safe_error,
         )
-        return {"sent": 0, "errors": [safe_error]}
+        result: dict[str, Any] = {"sent": 0, "errors": [safe_error]}
+        if isinstance(exc, httpx.HTTPError):
+            result["http_error"] = exc
+        return result
 
 
 def _resolve_webhook_url(channel: NotificationChannel, settings: SecAuditSettings) -> str | None:
@@ -390,7 +492,13 @@ def _deliver_email(channel: NotificationChannel, payload: dict[str, Any], settin
         smtp.send_message(message)
 
 
-def _deliver_webhook(url: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> None:
+def _deliver_webhook(
+    url: str,
+    body: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    *,
+    hmac_secret: str | None = None,
+) -> None:
     from secaudit_core.settings import SecAuditSettings
     from secaudit_core.url_safety import validate_outbound_webhook_url
 
@@ -400,12 +508,17 @@ def _deliver_webhook(url: str, body: dict[str, Any], headers: dict[str, str] | N
         allow_http=settings.app_env.strip().lower() != "production",
         allow_private=settings.outbound_webhooks_allow_private,
     )
+    # Receivers verify this exact byte string, not a re-serialized body.
+    encoded = json.dumps(body, separators=(",", ":"), sort_keys=True, default=str).encode()
     request_headers = {"Content-Type": "application/json"}
     if headers:
-        request_headers.update(headers)
+        request_headers.update({str(key): str(value) for key, value in headers.items()})
+    if hmac_secret:
+        digest = hmac.new(hmac_secret.encode(), encoded, hashlib.sha256).hexdigest()
+        request_headers["X-SecAudit-Signature"] = f"sha256={digest}"
     response = httpx.post(
         safe_url,
-        json=body,
+        content=encoded,
         headers=request_headers,
         timeout=30.0,
         follow_redirects=False,
@@ -425,7 +538,7 @@ def _deliver_slack(channel: NotificationChannel, payload: dict[str, Any], settin
             {"type": "section", "text": {"type": "mrkdwn", "text": text.replace("\n", "\n")}},
         ],
     }
-    _deliver_webhook(url, body)
+    _deliver_webhook(url, body, hmac_secret=_hmac_secret(settings))
 
 
 def _deliver_teams(channel: NotificationChannel, payload: dict[str, Any], settings: SecAuditSettings) -> None:
@@ -446,7 +559,7 @@ def _deliver_teams(channel: NotificationChannel, payload: dict[str, Any], settin
             }
         ],
     }
-    _deliver_webhook(url, body)
+    _deliver_webhook(url, body, hmac_secret=_hmac_secret(settings))
 
 
 def normalize_telegram_chat_id(raw: object) -> str:
@@ -522,7 +635,9 @@ def _deliver_telegram(channel: NotificationChannel, payload: dict[str, Any], set
             follow_redirects=False,
         )
     except httpx.HTTPError as exc:
-        raise ValueError("Telegram delivery failed") from exc
+        # The request URL contains the bot token; retries must not log it.
+        message = redact_sensitive(str(exc)).replace(token, "[REDACTED]")
+        raise httpx.HTTPError(message) from None
 
     if response.is_success:
         return
@@ -536,6 +651,8 @@ def _deliver_telegram(channel: NotificationChannel, payload: dict[str, Any], set
         description = ""
     description = description.replace(token, "[REDACTED]")[:200]
     detail = description or f"HTTP {response.status_code}"
+    if response.status_code >= 500:
+        raise httpx.HTTPError(f"Telegram API error: {detail}")
     raise ValueError(f"Telegram API error: {detail}")
 
 
@@ -545,10 +662,21 @@ def _deliver_generic_webhook(channel: NotificationChannel, payload: dict[str, An
         raise ValueError("Webhook URL is not configured")
     config = channel.config_json or {}
     headers = config.get("headers") if isinstance(config.get("headers"), dict) else None
-    _deliver_webhook(url, payload, headers=headers)
+    _deliver_webhook(
+        url,
+        _public_payload(payload),
+        headers=headers,
+        hmac_secret=_hmac_secret(settings),
+    )
+
+
+def _channel_locale(channel: NotificationChannel) -> str:
+    config = channel.config_json if isinstance(channel.config_json, dict) else {}
+    return normalize_locale(config.get("locale"))
 
 
 def deliver_to_channel(channel: NotificationChannel, payload: dict[str, Any], settings: SecAuditSettings) -> None:
+    payload = {**payload, "_locale": _channel_locale(channel)}
     if channel.channel_type == NotificationChannelType.EMAIL:
         _deliver_email(channel, payload, settings)
         return
@@ -576,6 +704,8 @@ def deliver_notifications(db: Session, payload: dict[str, Any], settings: SecAud
     sent = 0
     skipped = 0
     errors: list[str] = []
+    http_error: httpx.HTTPError | None = None
+    delivery_key = notification_delivery_key(payload)
 
     for channel in channels:
         if not _channel_matches(channel, trigger_events):
@@ -604,6 +734,10 @@ def deliver_notifications(db: Session, payload: dict[str, Any], settings: SecAud
         elif not siem_native and channel.channel_type == NotificationChannelType.SIEM:
             skipped += 1
             continue
+        target_key = f"channel:{channel.id}"
+        if _already_delivered(db, target_key, delivery_key):
+            skipped += 1
+            continue
         try:
             if channel.channel_type == NotificationChannelType.SIEM:
                 siem_payload = (
@@ -618,9 +752,24 @@ def deliver_notifications(db: Session, payload: dict[str, Any], settings: SecAud
                 deliver_siem_to_channel(channel, siem_payload, settings)
             else:
                 deliver_to_channel(channel, payload, settings)
+            _record_delivery(
+                db,
+                channel_id=channel.id,
+                target_key=target_key,
+                delivery_key=delivery_key,
+                status="sent",
+            )
             sent += 1
         except Exception as exc:
             safe_error = redact_sensitive(str(exc))
+            _record_delivery(
+                db,
+                channel_id=channel.id,
+                target_key=target_key,
+                delivery_key=delivery_key,
+                status="failed",
+                error_message=safe_error,
+            )
             logger.warning(
                 "Notification delivery failed for channel %s (%s): %s",
                 channel.name,
@@ -628,12 +777,20 @@ def deliver_notifications(db: Session, payload: dict[str, Any], settings: SecAud
                 safe_error,
             )
             errors.append(f"{channel.name}: {safe_error}")
+            if isinstance(exc, httpx.HTTPError):
+                http_error = exc
 
     if payload_type not in {"audit", "platform", "compliance"}:
         job_webhook_result = deliver_per_job_webhook(db, payload, settings)
         sent += job_webhook_result["sent"]
+        skipped += int(job_webhook_result.get("skipped") or 0)
         errors.extend(job_webhook_result["errors"])
+        if http_error is None and isinstance(job_webhook_result.get("http_error"), httpx.HTTPError):
+            http_error = job_webhook_result["http_error"]
 
+    db.commit()
+    if http_error is not None:
+        raise http_error
     return {"sent": sent, "skipped": skipped, "errors": errors}
 
 

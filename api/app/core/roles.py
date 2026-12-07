@@ -6,7 +6,7 @@ require_operate = require_roles_or_scopes(
     *OPERATE_ROLES, scopes=["jobs:run", "inventory:scan"]
 )
 require_reports = require_roles_or_scopes(
-    *REPORTS_ROLES, scopes=["reports:read", "jobs:run"]
+    *REPORTS_ROLES, scopes=["reports:read"]
 )
 require_remediation = require_roles(*REMEDIATION_ROLES)
 

@@ -23,6 +23,7 @@ from secaudit_core.models import (
     RemediationRun,
     TaskOutbox,
 )
+from secaudit_core.sensitive_data import redact_sensitive
 
 MAX_OUTBOX_ATTEMPTS = 5
 OUTBOX_DISPATCH_LEASE = timedelta(minutes=5)
@@ -214,7 +215,7 @@ def dispatch_outbox_row(
         _apply_dispatch_success(db, row, row.celery_task_id)
         return True
     except Exception as exc:
-        row.last_error = str(exc)[:2000]
+        row.last_error = redact_sensitive(str(exc))[:2000]
         record_outbox_dispatch_failure(metrics_url)
         if row.attempts >= MAX_OUTBOX_ATTEMPTS:
             row.status = OutboxStatus.FAILED

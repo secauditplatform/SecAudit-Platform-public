@@ -213,6 +213,7 @@ async def local_login(
             scope="auth_local",
             max_attempts=settings.local_auth_rate_limit_max_attempts,
             window_seconds=settings.local_auth_rate_limit_window_seconds,
+            username=data.username,
         )
 
     db_user = await _authenticate_db_user(db, data.username, data.password)
@@ -269,15 +270,17 @@ async def verify_mfa(
     if not settings.local_auth_enabled:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Local login is disabled")
 
+    username_hint = decode_mfa_challenge_token(data.mfa_token)
     if settings.local_auth_rate_limit_enabled:
         await enforce_rate_limit(
             request,
             scope="auth_mfa",
             max_attempts=settings.local_auth_rate_limit_max_attempts,
             window_seconds=settings.local_auth_rate_limit_window_seconds,
+            username=username_hint,
         )
 
-    username = decode_mfa_challenge_token(data.mfa_token)
+    username = username_hint
     if not username:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -409,6 +412,7 @@ async def disable_mfa(
             scope="auth_mfa",
             max_attempts=settings.local_auth_rate_limit_max_attempts,
             window_seconds=settings.local_auth_rate_limit_window_seconds,
+            username=db_user.username,
         )
 
     if not verify_password(data.password, db_user.hashed_password):

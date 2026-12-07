@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { api, type Host } from "../api/client";
 import { HostPicker } from "./HostPicker";
 import { Button } from "./ui/Button";
@@ -17,37 +17,16 @@ export function AuditFlowInventoryImport({ currentTargets, onImport }: AuditFlow
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
 
-  const hostsQuery = useQuery({
-    queryKey: ["hosts", "audit-flow-import"],
-    // API pagination max is 200 (see api/app/pagination.py MAX_PAGE_LIMIT).
-    queryFn: () => api.hosts({ limit: 200 }),
-    enabled: open,
-    retry: 1,
-  });
+  const knownHosts = useRef(new Map<number, Host>());
+  const rememberHosts = useCallback((loaded: Host[]) => {
+    for (const host of loaded) knownHosts.current.set(host.id, host);
+  }, []);
   const tagsQuery = useQuery({
     queryKey: ["host-tags"],
     queryFn: api.hostTags,
     enabled: open,
     retry: 1,
   });
-
-  const allActiveHosts = useMemo(
-    () => (hostsQuery.data?.items ?? []).filter((host) => host.is_active),
-    [hostsQuery.data?.items]
-  );
-
-  const hosts = useMemo(() => {
-    if (!tagFilter) return allActiveHosts;
-    const needle = tagFilter.toLowerCase();
-    return allActiveHosts.filter((host) =>
-      (host.tags ?? []).some((tag) => tag.toLowerCase() === needle)
-    );
-  }, [allActiveHosts, tagFilter]);
-
-  const selectedHosts = useMemo(
-    () => allActiveHosts.filter((host) => selectedIds.includes(host.id)),
-    [allActiveHosts, selectedIds]
-  );
 
   const toggleHost = (id: number) => {
     setSelectedIds((current) =>
@@ -56,6 +35,9 @@ export function AuditFlowInventoryImport({ currentTargets, onImport }: AuditFlow
   };
 
   const applyImport = () => {
+    const selectedHosts = selectedIds
+      .map((id) => knownHosts.current.get(id))
+      .filter((host): host is Host => host != null);
     const result = mergeInventoryHostsIntoTargets(currentTargets, selectedHosts);
     onImport(result.targets, {
       added: result.added,
@@ -68,7 +50,7 @@ export function AuditFlowInventoryImport({ currentTargets, onImport }: AuditFlow
   };
 
   const tags = tagsQuery.data ?? [];
-  const isBusy = hostsQuery.isPending || hostsQuery.isFetching;
+  const isBusy = tagsQuery.isPending;
 
   return (
     <div className="pf-audit-flow-inventory-import">
@@ -119,29 +101,15 @@ export function AuditFlowInventoryImport({ currentTargets, onImport }: AuditFlow
 
           {isBusy ? (
             <p className="pf-form__hint">{t("common.loading")}</p>
-          ) : hostsQuery.isError ? (
-            <div className="pf-audit-flow-inventory-import__error">
-              <p className="pf-form__hint">
-                {hostsQuery.error instanceof Error
-                  ? hostsQuery.error.message
-                  : t("auditFlow.importLoadFailed")}
-              </p>
-              <Button
-                type="button"
-                variant="secondary"
-                className="pf-btn--sm"
-                onClick={() => void hostsQuery.refetch()}
-              >
-                {t("common.retry")}
-              </Button>
-            </div>
           ) : (
             <HostPicker
-              hosts={hosts as Host[]}
+              activeOnly
+              tag={tagFilter ?? undefined}
               selectedIds={selectedIds}
               onToggle={toggleHost}
               onSelectAll={(ids) => setSelectedIds(ids)}
               onClearAll={() => setSelectedIds([])}
+              onHostsLoaded={rememberHosts}
               hint={t("auditFlow.importPickerHint")}
             />
           )}
@@ -153,7 +121,7 @@ export function AuditFlowInventoryImport({ currentTargets, onImport }: AuditFlow
             <Button
               type="button"
               className="pf-btn--sm"
-              disabled={selectedIds.length === 0 || isBusy || hostsQuery.isError}
+              disabled={selectedIds.length === 0 || isBusy}
               onClick={applyImport}
             >
               {t("auditFlow.importApply")}

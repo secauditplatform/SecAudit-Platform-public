@@ -41,3 +41,11 @@ export function resolveWsBaseUrl(
   }
   return base;
 }
+
+export function jobRunWebSocketUrl(
+  runId: number,
+  envUrl?: string | null,
+  location?: LocationLike,
+): string {
+  return `${resolveWsBaseUrl(envUrl, location)}/api/v1/ws/job-runs/${runId}`;
+}

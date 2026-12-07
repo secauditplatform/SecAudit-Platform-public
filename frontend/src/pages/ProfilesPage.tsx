@@ -1,8 +1,9 @@
-import Editor from "@monaco-editor/react";
+import { MonacoEditor } from "../components/MonacoEditor";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
+  ApiError,
   api,
   type CheckScript,
   type ProfileDeleteOptions,
@@ -12,10 +13,12 @@ import {
   type ProfileRuleUpdate,
   type ProfileVariable,
   type ProfileVersion,
+  type RemediationRisk,
 } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
 import {
   ProfileRuleMetadata,
+  ProfileRuleRemediationRiskChip,
   ProfileRuleSeverityChip,
   hasProfileRuleMetadata,
   profileRuleDisplayName,
@@ -50,12 +53,14 @@ function formatExecutionType(type: string): string {
 }
 
 function scriptContentErrorMessage(error: Error, t: (key: string) => string): string {
-  const message = error.message;
-  if (message.includes("Insufficient permissions") || message.includes("403")) {
+  if (error instanceof ApiError && error.status === 403) {
     return t("profiles.scriptAccessDenied");
   }
-  if (message) {
-    return message;
+  if (error instanceof ApiError && error.status === 404) {
+    return t("profiles.fileNotFound");
+  }
+  if (error.message) {
+    return error.message;
   }
   return t("profiles.fileNotFound");
 }
@@ -95,6 +100,8 @@ function ruleEditDraft(rule: ProfileRule): ProfileRuleUpdate {
     explanation: rule.explanation ?? "",
     impact: rule.impact ?? "",
     scope: rule.scope ?? "",
+    backup_paths: (rule.backup_paths ?? []).join("\n"),
+    remediation_risk: rule.remediation_risk ?? null,
   };
 }
 
@@ -109,6 +116,8 @@ const RULE_FIELD_LABELS = {
   explanation: "ruleDescription",
   impact: "ruleRisk",
   scope: "ruleLocation",
+  backup_paths: "ruleBackupPaths",
+  remediation_risk: "ruleRemediationRisk",
 } as const;
 
 type ChangelogGroup = {
@@ -1927,6 +1936,8 @@ export function ProfilesPage() {
                                         explanation: ruleDraft.explanation ?? "",
                                         impact: ruleDraft.impact ?? "",
                                         scope: ruleDraft.scope ?? "",
+                                        backup_paths: ruleDraft.backup_paths ?? "",
+                                        remediation_risk: ruleDraft.remediation_risk ?? null,
                                       },
                                     });
                                   }}
@@ -1993,6 +2004,50 @@ export function ProfilesPage() {
                                   />
                                   <p className="pf-form__hint">{t("profiles.ruleLocationBackupHint")}</p>
                                 </div>
+                                <div className="pf-profile-rule__field pf-profile-rule__field--location">
+                                  <label htmlFor={`rule-backup-paths-${ruleKey}`}>
+                                    {t("profiles.ruleBackupPaths")}
+                                  </label>
+                                  <textarea
+                                    id={`rule-backup-paths-${ruleKey}`}
+                                    rows={4}
+                                    value={ruleDraft.backup_paths ?? ""}
+                                    onChange={(event) =>
+                                      setRuleDraft((prev) =>
+                                        prev ? { ...prev, backup_paths: event.target.value } : prev
+                                      )
+                                    }
+                                  />
+                                  <p className="pf-form__hint">{t("profiles.ruleBackupPathsHint")}</p>
+                                </div>
+                                <div className="pf-profile-rule__field">
+                                  <label htmlFor={`rule-remediation-risk-${ruleKey}`}>
+                                    {t("profiles.ruleRemediationRisk")}
+                                  </label>
+                                  <select
+                                    id={`rule-remediation-risk-${ruleKey}`}
+                                    className="pf-select"
+                                    value={ruleDraft.remediation_risk ?? ""}
+                                    onChange={(event) =>
+                                      setRuleDraft((prev) =>
+                                        prev
+                                          ? {
+                                              ...prev,
+                                              remediation_risk: (event.target.value || null) as RemediationRisk | null,
+                                            }
+                                          : prev
+                                      )
+                                    }
+                                  >
+                                    <option value="">{t("profiles.remediationRiskUnset")}</option>
+                                    <option value="safe">{t("profiles.remediationRiskSafe")}</option>
+                                    <option value="service_restart">
+                                      {t("profiles.remediationRiskServiceRestart")}
+                                    </option>
+                                    <option value="reboot_required">{t("profiles.remediationRiskReboot")}</option>
+                                  </select>
+                                  <p className="pf-form__hint">{t("profiles.ruleRemediationRiskHint")}</p>
+                                </div>
                               </div>
                             </div>
                           </div>
@@ -2006,6 +2061,7 @@ export function ProfilesPage() {
                                     {rule.requirement_id}
                                   </span>
                                   <ProfileRuleSeverityChip rule={rule} />
+                                  <ProfileRuleRemediationRiskChip rule={rule} />
                                 </div>
                                 {canOperate ? (
                                   <Button
@@ -2025,6 +2081,7 @@ export function ProfilesPage() {
                               description: t("profiles.ruleDescription"),
                               risk: t("profiles.ruleRisk"),
                               location: t("profiles.ruleLocation"),
+                              backupPaths: t("profiles.ruleBackupPaths"),
                               scapRuleId: t("profiles.scapRuleId"),
                             }}
                           />
@@ -2459,7 +2516,7 @@ export function ProfilesPage() {
             )}
             {scriptContent.data && (
               <div className="pf-modal__editor pf-modal__editor--script">
-                <Editor
+                <MonacoEditor
                   height="calc(100dvh - 10.5rem)"
                   language={scriptEditorLanguage(viewingScript.execution_type)}
                   theme="vs-dark"

@@ -33,6 +33,14 @@ class ScriptKind(str, enum.Enum):
     REMEDIATION_RESTORE = "remediation_restore"
 
 
+class RemediationRisk(str, enum.Enum):
+    """What a remediation step costs the host. Used for the impact preview and four-eyes."""
+
+    SAFE = "safe"
+    SERVICE_RESTART = "service_restart"
+    REBOOT_REQUIRED = "reboot_required"
+
+
 class PlaybookKind(str, enum.Enum):
     USER = "user"
     COMPLIANCE_TEMPLATE = "compliance_template"
@@ -148,6 +156,8 @@ class NotificationEventType(str, enum.Enum):
     FINDING_FAILED = "finding_failed"
     FINDING_REGRESSED = "finding_regressed"
     FINDING_RESOLVED = "finding_resolved"
+    INVENTORY_HOST_NEW = "inventory_host_new"
+    INVENTORY_PORT_NEW = "inventory_port_new"
 
 
 class ScheduledReportFormat(str, enum.Enum):

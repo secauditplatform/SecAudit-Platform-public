@@ -4,7 +4,6 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   api,
   type DynamicHostFilter,
-  type Host,
   type Job,
   type ProfileApplicabilityHost,
   type JobRun,
@@ -21,7 +20,6 @@ import { JobRunLogs } from "../components/JobRunLogs";
 import { JobTemplatesPanel } from "../components/JobTemplatesPanel";
 import {
   OperationsPageHeader,
-  hostMatchesOperationsPlatform,
   jobMatchesOperationsPlatform,
   operationsScopeForPlatform,
   parseOperationsPlatform,
@@ -33,6 +31,7 @@ import { NetworkConfigUploadPanel } from "../components/NetworkConfigUploadPanel
 import { ObjectOwnerCell } from "../components/ObjectOwnerCell";
 import { JobSchedulePicker, useScheduleLabels } from "../components/JobSchedulePicker";
 import { HostPicker } from "../components/HostPicker";
+import { useHostsByIds } from "../hooks/useHostsByIds";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { IconRefresh } from "../components/ui/Icons";
@@ -256,13 +255,7 @@ export function JobsPage({
     queryFn: () => api.playbooks(operationsScope, operationsPlatform === "network" ? undefined : operationsPlatform),
     enabled: !isNetwork,
   });
-  const hosts = useQuery({
-    queryKey: ["hosts", operationsScope],
-    queryFn: () =>
-      api.hosts({
-        limit: 200,
-      }),
-  });
+  const [hostPickerTotal, setHostPickerTotal] = useState(0);
   const [jobSearch, setJobSearch] = useState("");
   const [jobProfileFilter, setJobProfileFilter] = useState("all");
   const [jobScheduleFilter, setJobScheduleFilter] = useState<"all" | "scheduled" | "manual">("all");
@@ -277,7 +270,7 @@ export function JobsPage({
     refetchInterval: (query) => {
       const items = query.state.data?.items ?? [];
       const hasActive = items.some((run) => run.status === "pending" || run.status === "running");
-      return hasActive ? 3000 : 10000;
+      return hasActive ? 3000 : false;
     },
   });
 
@@ -293,20 +286,26 @@ export function JobsPage({
 
   const presetJobId = Number(searchParams.get("job") ?? "");
 
+  const jobHostIds = useMemo(
+    () => (jobs.data ?? []).flatMap((job) => job.host_ids ?? []),
+    [jobs.data]
+  );
+  const jobHosts = useHostsByIds(jobHostIds);
+
   const jobList = useMemo(() => {
     const all = jobs.data ?? [];
     const profileCategoryById = new Map(
       (profiles.data ?? []).map((profile) => [profile.id, profile.category_name] as const)
     );
     const hostOsById = new Map(
-      (hosts.data?.items ?? []).map((host) => [host.id, host.os_type] as const)
+      (jobHosts.data?.items ?? []).map((host) => [host.id, host.os_type] as const)
     );
     return all.filter(
       (job) =>
         job.id === urlEditJobId ||
         jobMatchesOperationsPlatform(job, operationsPlatform, { profileCategoryById, hostOsById })
     );
-  }, [jobs.data, profiles.data, hosts.data, operationsPlatform, urlEditJobId]);
+  }, [jobs.data, profiles.data, jobHosts.data, operationsPlatform, urlEditJobId]);
 
   useEffect(() => {
     if (!Number.isInteger(presetJobId) || presetJobId <= 0 || !jobs.data) return;
@@ -398,9 +397,6 @@ export function JobsPage({
 
   const hasActiveRunFilters = runSearch.trim() !== "" || runStatusFilter !== "all";
 
-  const availableHosts = (hosts.data?.items ?? []).filter((host) =>
-    hostMatchesOperationsPlatform(host.os_type, operationsPlatform)
-  );
   const availableProfiles = (profiles.data ?? []).filter((profile) =>
     profileMatchesOperationsPlatform(profile.category_name, operationsPlatform)
   );
@@ -552,10 +548,8 @@ export function JobsPage({
     enabled: restartRun != null,
   });
 
-  const restartCandidateHosts = useMemo(() => {
-    const ids = new Set(restartTargets.data?.host_ids ?? []);
-    return (hosts.data?.items ?? []).filter((host: Host) => ids.has(host.id));
-  }, [hosts.data?.items, restartTargets.data?.host_ids]);
+  const restartHosts = useHostsByIds(restartTargets.data?.host_ids ?? []);
+  const restartCandidateHosts = restartHosts.data?.items ?? [];
 
   useEffect(() => {
     if (!restartTargets.data || restartSubset !== "failed") return;
@@ -861,7 +855,7 @@ export function JobsPage({
   const configJobId = editingId ?? selectedJobId ?? activeJobId;
   const configJob = jobList.find((job) => job.id === configJobId);
   const configHostOptions = configJob
-    ? availableHosts.filter((host) => configJob.host_ids.includes(host.id))
+    ? (jobHosts.data?.items ?? []).filter((host) => configJob.host_ids.includes(host.id))
     : [];
 
   return (
@@ -996,7 +990,7 @@ export function JobsPage({
             id="job-hosts-field"
             label={t("jobs.hosts")}
             summary={t("jobs.hostsSummary", {
-              total: availableHosts.length,
+              total: hostPickerTotal,
               selected: hostIds.length,
             })}
           >
@@ -1008,15 +1002,14 @@ export function JobsPage({
             />
             {targetMode === "dynamic" ? (
               <DynamicHostFilterFields value={dynamicFilter} onChange={setDynamicFilter} idPrefix="job-dynamic" />
-            ) : hosts.isLoading ? (
-              <Spinner />
             ) : (
               <HostPicker
-                hosts={availableHosts}
+                platform={operationsPlatform}
                 selectedIds={hostIds}
                 onToggle={toggleHost}
                 onSelectAll={selectAllHosts}
                 onClearAll={clearHosts}
+                onTotalChange={setHostPickerTotal}
               />
             )}
           </CollapsibleFormField>

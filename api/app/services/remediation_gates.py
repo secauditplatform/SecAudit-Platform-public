@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models import Host, HostTag, HostTagLink, MaintenanceWindow, RemediationJob, RemediationJobHost
 from secaudit_core.maintenance_windows import remediation_blocked_by_windows
+from secaudit_core.remediation_approval import remediation_needs_approval
 from secaudit_core.remediation_backup import ticket_envs
 
 
@@ -62,7 +63,8 @@ async def assert_remediation_allowed(
     job: RemediationJob,
     *,
     change_ticket: str | None,
-) -> None:
+) -> bool:
+    """Raise on the window and ticket gates. Return whether a second admin must approve the start."""
     hosts = await load_job_hosts(db, job)
     if not hosts:
         raise HTTPException(status_code=400, detail="No active hosts assigned to remediation job")
@@ -81,3 +83,4 @@ async def assert_remediation_allowed(
                 status_code=422,
                 detail="change_ticket is required for production remediation",
             )
+    return remediation_needs_approval(job, hosts, settings)

@@ -9,7 +9,7 @@ import {
   type PlaybookTemplate,
 } from "../api/client";
 import { HostPicker } from "../components/HostPicker";
-import { hostMatchesOperationsPlatform } from "../components/OperationsTabs";
+import { useHostsByIds } from "../hooks/useHostsByIds";
 import { JobRunLogs } from "../components/JobRunLogs";
 import { OpsListExpandFooter } from "../components/OpsListExpandFooter";
 import { PlaybookRunResults } from "../components/PlaybookRunResults";
@@ -235,10 +235,6 @@ export function PlaybooksPage() {
     queryKey: ["playbook-templates", "v2", playbookScope],
     queryFn: () => api.playbookTemplates(playbookScope),
   });
-  const hosts = useQuery({
-    queryKey: ["hosts", playbookPlatform],
-    queryFn: () => api.hosts({ limit: 200 }),
-  });
   const playbookRuns = useQuery({
     queryKey: ["playbook-runs", selectedId],
     queryFn: () => api.playbookRuns({ playbookId: selectedId ?? undefined, limit: 50 }),
@@ -389,14 +385,6 @@ export function PlaybooksPage() {
     },
   });
 
-  const activeHosts = useMemo(
-    () =>
-      (hosts.data?.items ?? []).filter(
-        (host) => host.is_active && hostMatchesOperationsPlatform(host.os_type, playbookPlatform)
-      ),
-    [hosts.data, playbookPlatform]
-  );
-
   const platformTemplates = useMemo(
     () => (templates.data ?? []).filter((item) => templateMatchesPlatform(item, playbookPlatform)),
     [templates.data, playbookPlatform]
@@ -411,11 +399,16 @@ export function PlaybooksPage() {
   const defaultTemplateContent =
     utilityTemplate?.content ?? inventoryTemplates[0]?.content ?? platformTemplates[0]?.content ?? "";
 
+  const resultHostIds = useMemo(
+    () => (runDetail.data?.check_results ?? []).map((result) => result.host_id),
+    [runDetail.data]
+  );
+  const namedHosts = useHostsByIds(resultHostIds);
   const hostNameById = useMemo(() => {
     const map = new Map<number, string>();
-    (hosts.data?.items ?? []).forEach((host) => map.set(host.id, host.name));
+    namedHosts.data?.items.forEach((host) => map.set(host.id, host.name));
     return map;
-  }, [hosts.data?.items]);
+  }, [namedHosts.data]);
 
   const createMutation = useMutation({
     mutationFn: api.createPlaybook,
@@ -1457,7 +1450,8 @@ export function PlaybooksPage() {
                 </div>
               </div>
               <HostPicker
-                hosts={activeHosts}
+                platform={playbookPlatform}
+                activeOnly
                 selectedIds={quickRunHostIds}
                 onToggle={(id) =>
                   setQuickRunHostIds((prev) =>
@@ -1556,7 +1550,8 @@ export function PlaybooksPage() {
                 </div>
               </div>
               <HostPicker
-                hosts={activeHosts}
+                platform={playbookPlatform}
+                activeOnly
                 selectedIds={batchHostIds}
                 onToggle={(id) =>
                   setBatchHostIds((prev) =>
@@ -1980,7 +1975,8 @@ export function PlaybooksPage() {
             </div>
           </div>
           <HostPicker
-            hosts={activeHosts}
+            platform={playbookPlatform}
+            activeOnly
             selectedIds={hostIds}
             onToggle={toggleHost}
             onSelectAll={(ids) => setHostIds(ids)}

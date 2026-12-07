@@ -1,8 +1,10 @@
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
-from sqlalchemy import delete, distinct, func, or_, select
+from sqlalchemy import and_, delete, distinct, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+
+from secaudit_core.waivers import revoked_fk_clear
 
 from app.core.auth import AuthUser, require_roles
 from app.core.roles import require_reports
@@ -30,6 +32,23 @@ from app.models import (
     UserRole,
 )
 from app.pagination import paginate_scalars, pagination_params
+
+# Same os_type set as PlaybookService platform matching.
+_UNIX_OS_TYPES = (
+    "unix",
+    "freebsd",
+    "openbsd",
+    "netbsd",
+    "dragonfly",
+    "solaris",
+    "illumos",
+    "hpux",
+    "hp-ux",
+    "sunos",
+    "aix",
+    "macos",
+    "darwin",
+)
 from app.schemas import (
     HostBulkClassifyRequest,
     HostBulkClassifyResponse,
@@ -139,9 +158,11 @@ async def _cleanup_host_references(db: AsyncSession, host_id: int) -> None:
     await db.execute(delete(JobTemplateHost).where(JobTemplateHost.host_id == host_id))
     await db.execute(delete(HostTagLink).where(HostTagLink.host_id == host_id))
 
-    waivers = await db.execute(select(ComplianceWaiver).where(ComplianceWaiver.host_id == host_id))
-    for waiver in waivers.scalars().all():
-        waiver.host_id = None
+    await db.execute(
+        update(ComplianceWaiver)
+        .where(ComplianceWaiver.host_id == host_id)
+        .values(**revoked_fk_clear(host_id=None))
+    )
 
     scan_results = await db.execute(
         select(InventoryScanResult).where(InventoryScanResult.host_id == host_id)
@@ -227,6 +248,21 @@ async def _load_host(db: AsyncSession, host_id: int) -> Host | None:
     return result.scalar_one_or_none()
 
 
+def _apply_platform(stmt, platform: str | None):
+    if platform not in {"linux", "windows", "unix", "network"}:
+        return stmt
+    host_os = func.lower(func.coalesce(Host.os_type, "linux"))
+    if platform == "network":
+        return stmt.where(host_os == "network")
+    if platform == "windows":
+        return stmt.where(host_os == "windows")
+    if platform == "unix":
+        return stmt.where(host_os.in_(_UNIX_OS_TYPES))
+    return stmt.where(
+        and_(host_os != "network", host_os != "windows", host_os.notin_(_UNIX_OS_TYPES))
+    )
+
+
 def _hosts_base_stmt(
     user: AuthUser,
     *,
@@ -235,6 +271,7 @@ def _hosts_base_stmt(
     is_active: bool | None = None,
     search: str | None = None,
     os_type: str | None = None,
+    platform: str | None = None,
     site: str | None = None,
     environment: str | None = None,
     criticality: str | None = None,
@@ -256,6 +293,7 @@ def _hosts_base_stmt(
         )
     if os_type and os_type.strip():
         stmt = stmt.where(Host.os_type == os_type.strip())
+    stmt = _apply_platform(stmt, platform)
     if site and site.strip():
         stmt = stmt.where(Host.site == site.strip())
     if environment and environment.strip():
@@ -321,6 +359,7 @@ async def list_hosts(
     is_active: bool | None = Query(default=None),
     search: str | None = Query(default=None),
     os_type: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
     site: str | None = Query(default=None),
     environment: str | None = Query(default=None),
     criticality: str | None = Query(default=None),
@@ -338,6 +377,7 @@ async def list_hosts(
         is_active=is_active,
         search=search,
         os_type=os_type,
+        platform=platform,
         site=site,
         environment=environment,
         criticality=criticality,

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type Credential } from "../api/client";
 import { OpsListExpandFooter } from "../components/OpsListExpandFooter";
 import { Badge } from "../components/ui/Badge";
@@ -79,11 +79,25 @@ export function CredentialsPage() {
   ];
 
   const credentials = useQuery({ queryKey: ["credentials"], queryFn: api.credentials });
+  const [openProbeId, setOpenProbeId] = useState<number | null>(null);
+  const [probeQuery, setProbeQuery] = useState("");
+  const [probeQueryDebounced, setProbeQueryDebounced] = useState("");
+  useEffect(() => {
+    const timer = window.setTimeout(() => setProbeQueryDebounced(probeQuery.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [probeQuery]);
   const hosts = useQuery({
-    queryKey: ["hosts", "credentials-preflight"],
-    queryFn: () => api.hosts({ limit: 200, active_only: true }),
+    queryKey: ["hosts", "credentials-preflight", probeQueryDebounced],
+    queryFn: () =>
+      api.hosts({
+        limit: 50,
+        active_only: true,
+        search: probeQueryDebounced || undefined,
+      }),
+    enabled: openProbeId !== null,
   });
   const [probeHostByCred, setProbeHostByCred] = useState<Record<number, number | "">>({});
+  const [probeNameByCred, setProbeNameByCred] = useState<Record<number, string>>({});
 
   const createMutation = useMutation({
     mutationFn: api.createCredential,
@@ -644,24 +658,45 @@ export function CredentialsPage() {
                           </td>
                           <td className="pf-cred-probe-cell">
                             <div className="pf-cred-probe">
-                              <select
-                                className="pf-select pf-cred-probe__host"
-                                aria-label={t("preflight.probeHost")}
-                                value={probeHostByCred[cred.id] ? String(probeHostByCred[cred.id]) : ""}
-                                onChange={(event) =>
-                                  setProbeHostByCred((prev) => ({
-                                    ...prev,
-                                    [cred.id]: event.target.value ? Number(event.target.value) : "",
-                                  }))
-                                }
-                              >
-                                <option value="">{t("preflight.pickHost")}</option>
-                                {(hosts.data?.items ?? []).map((host) => (
-                                  <option key={host.id} value={host.id}>
-                                    {host.name}
-                                  </option>
-                                ))}
-                              </select>
+                              <div className="pf-cred-probe__host">
+                                <input
+                                  className="pf-input"
+                                  role="combobox"
+                                  aria-expanded={openProbeId === cred.id}
+                                  aria-label={t("preflight.probeHost")}
+                                  placeholder={t("preflight.pickHost")}
+                                  value={openProbeId === cred.id ? probeQuery : (probeNameByCred[cred.id] ?? "")}
+                                  onFocus={() => {
+                                    setOpenProbeId(cred.id);
+                                    setProbeQuery("");
+                                  }}
+                                  onBlur={() => setOpenProbeId((current) => (current === cred.id ? null : current))}
+                                  onChange={(event) => {
+                                    setOpenProbeId(cred.id);
+                                    setProbeQuery(event.target.value);
+                                  }}
+                                />
+                                {openProbeId === cred.id ? (
+                                  <ul className="pf-cred-probe__list" role="listbox">
+                                    {(hosts.data?.items ?? []).map((host) => (
+                                      <li key={host.id}>
+                                        <button
+                                          type="button"
+                                          role="option"
+                                          onMouseDown={(event) => {
+                                            event.preventDefault();
+                                            setProbeHostByCred((prev) => ({ ...prev, [cred.id]: host.id }));
+                                            setProbeNameByCred((prev) => ({ ...prev, [cred.id]: host.name }));
+                                            setOpenProbeId(null);
+                                          }}
+                                        >
+                                          {host.name}
+                                        </button>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                ) : null}
+                              </div>
                               <Button
                                 variant="secondary"
                                 className="pf-btn--sm"

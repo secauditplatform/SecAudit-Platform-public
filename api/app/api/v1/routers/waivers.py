@@ -1,18 +1,21 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthUser, require_roles
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import ComplianceWaiver, Host, UserRole, WaiverStatus
+from app.models import AuditLog, ComplianceWaiver, Host, UserRole, WaiverStatus
 from app.schemas import (
     ComplianceWaiverApprove,
     ComplianceWaiverCreate,
+    ComplianceWaiverHistoryEntry,
     ComplianceWaiverRead,
     ComplianceWaiverReject,
+    ComplianceWaiverRenew,
     ComplianceWaiverUpdate,
     ComplianceWaiversBulkActionError,
     ComplianceWaiversBulkActionResult,
@@ -20,7 +23,9 @@ from app.schemas import (
     ComplianceWaiversBulkRejectRequest,
 )
 from app.services.audit_log import log_audit_event
-from app.services.object_rbac import apply_waiver_scope, assert_can_access, operator_scope
+from app.services.object_rbac import apply_waiver_scope, assert_can_access, assert_host_visible, operator_scope
+from secaudit_core.sensitive_data import redact_sensitive
+
 from app.services.waivers import (
     actor_name,
     assert_job_scope,
@@ -29,6 +34,8 @@ from app.services.waivers import (
     get_waiver_or_404,
     list_waivers,
     new_owner_sub,
+    render_waiver_registry_csv,
+    render_waiver_registry_pdf,
     transition_approve,
     transition_reject,
     transition_reopen,
@@ -37,7 +44,7 @@ from app.services.waivers import (
 
 router = APIRouter()
 
-_READ_ROLES = (UserRole.ADMIN, UserRole.OPERATOR, UserRole.SECURITY_APPROVER)
+_READ_ROLES = (UserRole.ADMIN, UserRole.OPERATOR, UserRole.SECURITY_APPROVER, UserRole.AUDITOR)
 _WRITE_ROLES = (UserRole.ADMIN, UserRole.OPERATOR)
 _APPROVE_ROLES = (UserRole.ADMIN, UserRole.SECURITY_APPROVER)
 
@@ -51,6 +58,23 @@ def _normalize_ticket(value: str | None) -> str | None:
         return None
     ticket = value.strip()
     return ticket or None
+
+
+_MAX_RULES = 50
+
+
+def _rule_names(primary: str, extra: list[str] | None) -> list[str]:
+    names: list[str] = []
+    for raw in [primary, *(extra or [])]:
+        text = (raw or "").strip()
+        if not text or text in names:
+            continue
+        if len(text) > 256:
+            raise HTTPException(status_code=400, detail="Rule name is too long")
+        names.append(text)
+    if len(names) > _MAX_RULES:
+        raise HTTPException(status_code=400, detail="Too many rules")
+    return names
 
 
 def _scope_value(value: str | None) -> str | None:
@@ -97,6 +121,76 @@ async def list_compliance_waivers(
     return [_to_read(row) for row in rows]
 
 
+@router.get("/export.csv")
+async def export_compliance_waivers_csv(
+    request: Request,
+    profile_id: int | None = None,
+    host_id: int | None = None,
+    job_id: int | None = None,
+    status: WaiverStatus | None = None,
+    active_only: bool | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(*_READ_ROLES)),
+) -> Response:
+    rows = await list_waivers(
+        db,
+        user,
+        profile_id=profile_id,
+        host_id=host_id,
+        job_id=job_id,
+        status=status,
+        active_only=active_only,
+    )
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="waiver.export",
+        resource_type="compliance_waiver",
+        metadata={"format": "csv", "count": len(rows)},
+    )
+    return Response(
+        content=render_waiver_registry_csv(rows),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="waivers.csv"'},
+    )
+
+
+@router.get("/export.pdf")
+async def export_compliance_waivers_pdf(
+    request: Request,
+    profile_id: int | None = None,
+    host_id: int | None = None,
+    job_id: int | None = None,
+    status: WaiverStatus | None = None,
+    active_only: bool | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(*_READ_ROLES)),
+) -> Response:
+    rows = await list_waivers(
+        db,
+        user,
+        profile_id=profile_id,
+        host_id=host_id,
+        job_id=job_id,
+        status=status,
+        active_only=active_only,
+    )
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="waiver.export",
+        resource_type="compliance_waiver",
+        metadata={"format": "pdf", "count": len(rows)},
+    )
+    return Response(
+        content=render_waiver_registry_pdf(rows),
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="waivers.pdf"'},
+    )
+
+
 @router.post("", response_model=ComplianceWaiverRead, status_code=201)
 async def create_compliance_waiver(
     data: ComplianceWaiverCreate,
@@ -110,16 +204,20 @@ async def create_compliance_waiver(
         host = await db.get(Host, data.host_id)
         if not host:
             raise HTTPException(status_code=404, detail="Host not found")
-        assert_can_access(user, host.owner_sub, detail="Host not found")
+        await assert_host_visible(db, user, host)
 
     auto_approve = bool(
         data.auto_approve and user.has_role(UserRole.ADMIN) and not settings.waiver_strict_four_eyes
     )
     now = datetime.now(UTC)
     change_ticket = _normalize_ticket(data.change_ticket)
+    names = _rule_names(data.rule_tech_name, data.rule_tech_names)
+    if not names or not data.reason.strip():
+        raise HTTPException(status_code=400, detail="rule_tech_name and reason are required")
     waiver = ComplianceWaiver(
         profile_id=data.profile_id,
-        rule_tech_name=data.rule_tech_name.strip(),
+        rule_tech_name=names[0],
+        rule_tech_names=names,
         host_id=data.host_id,
         job_id=data.job_id,
         scope_site=_scope_value(data.scope_site),
@@ -135,9 +233,6 @@ async def create_compliance_waiver(
         is_active=True,
         owner_sub=new_owner_sub(user),
     )
-    if not waiver.rule_tech_name or not waiver.reason:
-        raise HTTPException(status_code=400, detail="rule_tech_name and reason are required")
-
     db.add(waiver)
     await db.flush()
     await db.refresh(waiver)
@@ -153,6 +248,7 @@ async def create_compliance_waiver(
             "profile_id": waiver.profile_id,
             "host_id": waiver.host_id,
             "job_id": waiver.job_id,
+            "rules": names,
             "status": waiver.status.value,
             "auto_approve": auto_approve,
             "change_ticket": waiver.change_ticket,
@@ -243,6 +339,70 @@ async def get_compliance_waiver(
 ) -> ComplianceWaiverRead:
     waiver = await get_waiver_or_404(db, waiver_id)
     await _assert_waiver_visible(db, user, waiver)
+    return _to_read(waiver)
+
+
+@router.get("/{waiver_id}/history", response_model=list[ComplianceWaiverHistoryEntry])
+async def compliance_waiver_history(
+    waiver_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(*_READ_ROLES)),
+) -> list[ComplianceWaiverHistoryEntry]:
+    waiver = await get_waiver_or_404(db, waiver_id)
+    await _assert_waiver_visible(db, user, waiver)
+    result = await db.execute(
+        select(AuditLog)
+        .where(
+            AuditLog.resource_type == "compliance_waiver",
+            AuditLog.resource_id == str(waiver_id),
+        )
+        .order_by(AuditLog.created_at.desc())
+        .limit(100)
+    )
+    return [
+        ComplianceWaiverHistoryEntry(
+            id=event.id,
+            created_at=event.created_at,
+            actor_username=event.actor_username,
+            action=event.action,
+            outcome=event.outcome,
+            metadata_json=redact_sensitive(event.metadata_json),
+        )
+        for event in result.scalars().all()
+    ]
+
+
+@router.post("/{waiver_id}/renew", response_model=ComplianceWaiverRead)
+async def renew_compliance_waiver(
+    waiver_id: int,
+    data: ComplianceWaiverRenew,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(*_APPROVE_ROLES)),
+) -> ComplianceWaiverRead:
+    waiver = await get_waiver_or_404(db, waiver_id)
+    await _assert_waiver_visible(db, user, waiver)
+    if waiver.status not in (WaiverStatus.PENDING, WaiverStatus.APPROVED) or not waiver.is_active:
+        raise HTTPException(status_code=400, detail="Only pending or approved waivers can be renewed")
+    expires = data.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="expires_at must be in the future")
+    before = waiver.expires_at.isoformat() if waiver.expires_at else None
+    waiver.expires_at = expires
+    await db.flush()
+    await db.refresh(waiver)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="waiver.renew",
+        resource_type="compliance_waiver",
+        resource_id=waiver.id,
+        resource_name=waiver.rule_tech_name,
+        metadata={"before": before, "expires_at": expires.isoformat()},
+    )
     return _to_read(waiver)
 
 

@@ -1,9 +1,7 @@
 """Registry of script executors.
 
-connect / run / cancel / collect_facts is the contract. Cancel stays inside the
-transport via cancel_context; this registry does not open a second channel.
-OpenSCAP fact collection stays in oscap_exec (it is not an ExecutionType).
-AuditFlow stays in audit_flow_runner (nmap orchestration, not this contract).
+Cancel stays inside the transport via cancel_context. OpenSCAP fact collection
+stays in oscap_exec. AuditFlow stays in audit_flow_runner.
 """
 
 from __future__ import annotations
@@ -12,15 +10,22 @@ from typing import Any, Callable
 
 from secaudit_core.models import ExecutionType
 
+import asyncssh
+
 from app.celery_app import settings
 from app.executors.ansible_exec import run_playbook
 from app.executors.python_exec import (
     run_script_locally_with_resource_env,
     run_script_over_ssh as run_script_over_python,
 )
-from app.executors.ssh import run_package_script_over_ssh, run_script_over_ssh
+from app.executors.ssh import (
+    bind_ssh_live_log,
+    reset_ssh_live_log,
+    run_package_script_over_ssh,
+    run_script_over_ssh,
+)
 from app.executors.winrm_exec import run_script_over_winrm
-from app.logging_pub import publish_job_log
+from app.logging_pub import publish_job_log, publish_remediation_log
 
 
 class ExecutorAdapter:
@@ -28,19 +33,26 @@ class ExecutorAdapter:
         self.execution_type = execution_type
         self._run = run
 
-    def connect(self, host, **kwargs: Any) -> None:
-        """Transport selection happens in run. Missing credentials raise there."""
-        return None
-
     def run(self, host, **kwargs: Any) -> str:
         return self._run(host, **kwargs)
 
-    def cancel(self, host, **kwargs: Any) -> None:
-        # shortcut: ssh/winrm already watch cancel_context; no separate cancel RPC.
-        return None
 
-    def collect_facts(self, host, **kwargs: Any) -> str:
-        return self.run(host, **kwargs)
+def _is_ssh_auth_failure(exc: BaseException) -> bool:
+    auth_types: tuple[type, ...] = (asyncssh.PermissionDenied,)
+    key_error = getattr(asyncssh, "KeyImportError", None)
+    if isinstance(key_error, type):
+        auth_types = (*auth_types, key_error)
+    return isinstance(exc, auth_types)
+
+
+def _bind_host_log(publish, run_id, host_name: str):
+    if not isinstance(run_id, int):
+        return bind_ssh_live_log(None)
+
+    def emit(line: str) -> None:
+        publish(run_id, f"[{host_name}] {line}")
+
+    return bind_ssh_live_log(emit)
 
 
 def _audit_ssh(host, **ctx) -> str:
@@ -50,43 +62,49 @@ def _audit_ssh(host, **ctx) -> str:
     if not attempts:
         raise ValueError("SSH requires ssh_password or ssh_key credential")
     last_error: Exception | None = None
-    for attempt_cred, attempt_user, password, private_key, key_passphrase in attempts:
-        become = _become_kwargs(attempt_cred)
-        try:
-            if ctx["use_package"]:
-                return run_package_script_over_ssh(
+    log_token = _bind_host_log(publish_job_log, ctx.get("job_run_id"), host.name)
+    try:
+        for attempt_cred, attempt_user, password, private_key, key_passphrase in attempts:
+            become = _become_kwargs(attempt_cred)
+            try:
+                if ctx["use_package"]:
+                    return run_package_script_over_ssh(
+                        hostname=host.hostname.strip(),
+                        port=host.port,
+                        username=attempt_user,
+                        password=password,
+                        private_key=private_key,
+                        package_dir=ctx["package_dir"],
+                        script_file=ctx["script_file"],
+                        known_hosts_entry=ctx["known_hosts_entry"],
+                        key_passphrase=key_passphrase,
+                        extra_env=ctx["extra_env"],
+                        script_content_override=ctx["script_override"],
+                        **become,
+                    )
+                return run_script_over_ssh(
                     hostname=host.hostname.strip(),
                     port=host.port,
                     username=attempt_user,
                     password=password,
                     private_key=private_key,
-                    package_dir=ctx["package_dir"],
-                    script_file=ctx["script_file"],
+                    script_path=ctx["run_script_path"],
                     known_hosts_entry=ctx["known_hosts_entry"],
                     key_passphrase=key_passphrase,
                     extra_env=ctx["extra_env"],
-                    script_content_override=ctx["script_override"],
                     **become,
                 )
-            return run_script_over_ssh(
-                hostname=host.hostname.strip(),
-                port=host.port,
-                username=attempt_user,
-                password=password,
-                private_key=private_key,
-                script_path=ctx["run_script_path"],
-                known_hosts_entry=ctx["known_hosts_entry"],
-                key_passphrase=key_passphrase,
-                extra_env=ctx["extra_env"],
-                **become,
-            )
-        except Exception as exc:
-            last_error = exc
-            publish_job_log(
-                ctx["job_run_id"],
-                f"[{host.name}] SSH auth failed with {attempt_cred.name}: {exc}",
-                level="warning",
-            )
+            except Exception as exc:
+                if not _is_ssh_auth_failure(exc):
+                    raise
+                last_error = exc
+                publish_job_log(
+                    ctx["job_run_id"],
+                    f"[{host.name}] SSH auth failed with {attempt_cred.name}: {exc}",
+                    level="warning",
+                )
+    finally:
+        reset_ssh_live_log(log_token)
     raise last_error or ValueError("SSH authentication failed for all linked credentials")
 
 
@@ -286,20 +304,24 @@ def _remediation_ansible(host, **ctx) -> str:
 def _remediation_ssh(host, **ctx) -> str:
     from app.tasks.compliance import _become_kwargs
 
-    return run_package_script_over_ssh(
-        hostname=host.hostname,
-        port=host.port or 22,
-        username=ctx["username"],
-        password=ctx["password"],
-        private_key=ctx["private_key"],
-        package_dir=ctx["package_dir"],
-        script_file=ctx["script"].script_file,
-        known_hosts_entry=ctx["known_hosts_entry"],
-        key_passphrase=ctx["key_passphrase"],
-        extra_env=ctx["extra_env"],
-        script_content_override=ctx["script_override"],
-        **_become_kwargs(ctx["cred"]),
-    )
+    log_token = _bind_host_log(publish_remediation_log, ctx.get("remediation_run_id"), host.name)
+    try:
+        return run_package_script_over_ssh(
+            hostname=host.hostname,
+            port=host.port or 22,
+            username=ctx["username"],
+            password=ctx["password"],
+            private_key=ctx["private_key"],
+            package_dir=ctx["package_dir"],
+            script_file=ctx["script"].script_file,
+            known_hosts_entry=ctx["known_hosts_entry"],
+            key_passphrase=ctx["key_passphrase"],
+            extra_env=ctx["extra_env"],
+            script_content_override=ctx["script_override"],
+            **_become_kwargs(ctx["cred"]),
+        )
+    finally:
+        reset_ssh_live_log(log_token)
 
 
 AUDIT_EXECUTORS: dict[ExecutionType, ExecutorAdapter] = {
@@ -321,7 +343,6 @@ def run_audit_script(host, execution_type: ExecutionType, **ctx) -> str:
     adapter = AUDIT_EXECUTORS.get(execution_type)
     if adapter is None:
         raise NotImplementedError(f"Execution type '{execution_type.value}' is not supported")
-    adapter.connect(host, **ctx)
     return adapter.run(host, **ctx)
 
 
@@ -329,5 +350,4 @@ def run_remediation_script(host, execution_type: ExecutionType, **ctx) -> str:
     adapter = REMEDIATION_EXECUTORS.get(execution_type)
     if adapter is None:
         raise NotImplementedError(f"Execution type '{execution_type.value}' is not supported")
-    adapter.connect(host, **ctx)
     return adapter.run(host, **ctx)

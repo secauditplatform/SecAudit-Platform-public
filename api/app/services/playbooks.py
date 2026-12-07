@@ -8,6 +8,7 @@ from app.core.auth import AuthUser
 from app.models import Host, Job, JobHost, JobRun, JobScope, JobStatus, Playbook
 from app.services.dispatch import commit_and_try_dispatch, enqueue_run_dispatch
 from app.services.object_rbac import (
+    apply_job_scope,
     apply_owner_scope,
     assert_hosts_accessible,
     assert_job_run_access,
@@ -139,6 +140,7 @@ class PlaybookService:
             query = query.where(self._job_matches_platform(platform))
         if playbook_id is not None:
             query = query.where(Job.playbook_id == playbook_id)
+        query = apply_job_scope(query, user)
         query = apply_owner_scope(query, Job.owner_sub, user)
 
         result = await db.execute(query)

@@ -1,5 +1,7 @@
-import { type ReactNode } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 import { Navigate, useLocation } from "react-router-dom";
+import { useToast } from "../components/ui/Toast";
+import { useTranslation } from "../i18n/I18nProvider";
 import { useAuth } from "./AuthProvider";
 
 const AUDITOR_ALLOWED_EXACT = new Set(["/"]);
@@ -12,6 +14,7 @@ const AUDITOR_ALLOWED_PREFIXES = [
   "/aag/brief",
   "/aag/search",
   "/aag/drafts",
+  "/waivers",
 ];
 
 const OPERATOR_ONLY_PATHS = new Set([
@@ -43,26 +46,28 @@ function isRemediationPath(pathname: string): boolean {
 export function AuditorRouteGuard({ children }: { children: ReactNode }) {
   const { isAuditorPortal, canOperate, isAdmin, canViewAuditLogs, canAccessRemediation } = useAuth();
   const { pathname } = useLocation();
+  const toast = useToast();
+  const { t } = useTranslation();
+  const toasted = useRef<string | null>(null);
 
-  if (isAuditorPortal && !isAuditorAllowedPath(pathname)) {
-    return <Navigate to="/" replace />;
-  }
+  let deniedTo: string | null = null;
+  if (isAuditorPortal && !isAuditorAllowedPath(pathname)) deniedTo = "/";
+  else if (!canOperate && OPERATOR_ONLY_PATHS.has(pathname)) deniedTo = "/";
+  else if (!canAccessRemediation && isRemediationPath(pathname)) deniedTo = "/jobs";
+  else if (!isAdmin && ADMIN_ONLY_PATHS.has(pathname)) deniedTo = "/";
+  else if (!canViewAuditLogs && AUDIT_ACCESS_PATHS.has(pathname)) deniedTo = "/";
 
-  if (!canOperate && OPERATOR_ONLY_PATHS.has(pathname)) {
-    return <Navigate to="/" replace />;
-  }
+  useEffect(() => {
+    if (!deniedTo) {
+      toasted.current = null;
+      return;
+    }
+    const key = `${pathname}->${deniedTo}`;
+    if (toasted.current === key) return;
+    toasted.current = key;
+    toast.error(t("routeErrors.denied"));
+  }, [deniedTo, pathname, t, toast]);
 
-  if (!canAccessRemediation && isRemediationPath(pathname)) {
-    return <Navigate to="/jobs" replace />;
-  }
-
-  if (!isAdmin && ADMIN_ONLY_PATHS.has(pathname)) {
-    return <Navigate to="/" replace />;
-  }
-
-  if (!canViewAuditLogs && AUDIT_ACCESS_PATHS.has(pathname)) {
-    return <Navigate to="/" replace />;
-  }
-
+  if (deniedTo) return <Navigate to={deniedTo} replace />;
   return children;
 }

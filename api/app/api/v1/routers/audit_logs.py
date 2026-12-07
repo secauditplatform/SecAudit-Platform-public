@@ -4,7 +4,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,17 +20,24 @@ from app.schemas import (
     AuditTimelinePoint,
     PaginatedResponse,
 )
+from app.services.audit_log import log_audit_event
 from secaudit_core.sensitive_data import redact_sensitive
 
 router = APIRouter()
 
 _EXPORT_LIMIT = 10_000
+_AUDIT_READ_ROLES = (
+    UserRole.OPERATOR,
+    UserRole.ADMIN,
+    UserRole.AUDITOR,
+    UserRole.SECURITY_APPROVER,
+)
 
 
 @router.get("", response_model=PaginatedResponse[AuditLogRead])
 async def list_audit_logs(
     db: AsyncSession = Depends(get_db),
-    _: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
+    _: AuthUser = Depends(require_roles(*_AUDIT_READ_ROLES)),
     page: tuple[int, int] = Depends(pagination_params),
     action: str | None = Query(default=None),
     resource_type: str | None = Query(default=None),
@@ -70,8 +77,9 @@ async def list_audit_logs(
 
 @router.get("/export")
 async def export_audit_logs(
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: AuthUser = Depends(require_roles(UserRole.ADMIN)),
+    user: AuthUser = Depends(require_roles(*_AUDIT_READ_ROLES)),
     format: Literal["csv", "json"] = Query(default="csv"),
     action: str | None = Query(default=None),
     resource_type: str | None = Query(default=None),
@@ -95,6 +103,25 @@ async def export_audit_logs(
         stmt = stmt.where(AuditLog.created_at <= to_datetime)
     stmt = stmt.order_by(AuditLog.created_at.desc()).limit(_EXPORT_LIMIT)
     rows = list((await db.execute(stmt)).scalars().all())
+
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="audit_log.export",
+        resource_type="audit_log",
+        metadata={
+            "format": format,
+            "row_count": len(rows),
+            "limit": _EXPORT_LIMIT,
+            "action": action,
+            "resource_type": resource_type,
+            "actor_username": actor_username,
+            "outcome": outcome,
+        },
+        durable=True,
+    )
+    await db.commit()
 
     if format == "json":
         payload = [
@@ -166,7 +193,7 @@ async def export_audit_logs(
 @router.get("/overview", response_model=AuditOverviewRead)
 async def get_audit_overview(
     db: AsyncSession = Depends(get_db),
-    _: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
+    _: AuthUser = Depends(require_roles(*_AUDIT_READ_ROLES)),
     days: int = Query(default=14, ge=1, le=365),
     top: int = Query(default=8, ge=1, le=20),
 ) -> AuditOverviewRead:

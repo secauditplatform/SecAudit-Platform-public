@@ -22,6 +22,7 @@ from secaudit_core.models import (
     JobStatus,
     RemediationRun,
 )
+from secaudit_core.remediation_approval import pending_approval_exists
 
 
 def sweep_stale_job_runs(db: Session, cutoff: datetime) -> list[int]:
@@ -82,13 +83,19 @@ def sweep_orphan_pending_job_runs(db: Session, cutoff: datetime) -> list[int]:
 
 
 def sweep_orphan_pending_remediation_runs(db: Session, cutoff: datetime) -> list[int]:
-    """Mark RemediationRuns stuck in PENDING before cutoff as FAILED. Returns affected ids."""
+    """Mark RemediationRuns stuck in PENDING before cutoff as FAILED. Returns affected ids.
+
+    A run waiting for approval is PENDING by design and has nothing dispatched to lose.
+    """
     runs = db.execute(
-        select(RemediationRun).where(
+        select(RemediationRun)
+        .where(
             RemediationRun.status == JobStatus.PENDING,
             RemediationRun.started_at.is_(None),
             RemediationRun.created_at < cutoff,
-        ).with_for_update(skip_locked=True)
+            ~pending_approval_exists(),
+        )
+        .with_for_update(skip_locked=True)
     ).scalars().all()
     now = datetime.now(UTC)
     affected: list[int] = []
@@ -193,8 +200,13 @@ def _sweep_worker_lost_runs(
     *,
     active_task_ids: set[str],
     grace: timedelta,
+    defer: bool = False,
 ) -> list[int]:
-    """Fail RUNNING runs whose Celery task is no longer active on any worker."""
+    """Fail RUNNING runs whose Celery task is no longer active on any worker.
+
+    celery_task_id holds comma-separated ids (run task + chord shards for sharded runs).
+    When ``defer`` is set (queue backlog), the run's task may merely be queued, not lost.
+    """
     cutoff = datetime.now(UTC) - grace
     runs = db.execute(
         select(model).where(
@@ -207,7 +219,10 @@ def _sweep_worker_lost_runs(
     now = datetime.now(UTC)
     affected: list[int] = []
     for run in runs:
-        if run.celery_task_id in active_task_ids:
+        task_ids = {tid for tid in str(run.celery_task_id or "").split(",") if tid}
+        if task_ids & active_task_ids:
+            continue
+        if defer:
             continue
         run.status = JobStatus.FAILED
         run.error_message = WORKER_LOST_ERROR_MESSAGE
@@ -221,14 +236,24 @@ def reconcile_worker_lost_runs(
     active_task_ids: set[str],
     *,
     grace: timedelta | None = None,
+    backlog_queues: frozenset[str] = frozenset(),
 ) -> dict[str, list[int]]:
+    """Fail RUNNING runs whose task died. Queues with backlog are deferred this cycle."""
     grace = grace or timedelta(minutes=3)
     return {
         "job_runs": _sweep_worker_lost_runs(
-            db, JobRun, active_task_ids=active_task_ids, grace=grace
+            db,
+            JobRun,
+            active_task_ids=active_task_ids,
+            grace=grace,
+            defer="compliance" in backlog_queues,
         ),
         "remediation_runs": _sweep_worker_lost_runs(
-            db, RemediationRun, active_task_ids=active_task_ids, grace=grace
+            db,
+            RemediationRun,
+            active_task_ids=active_task_ids,
+            grace=grace,
+            defer="remediation" in backlog_queues,
         ),
     }
 
@@ -238,14 +263,23 @@ def sweep_stale_runs(
     running_cutoff: datetime,
     *,
     pending_cutoff: datetime | None = None,
+    defer_pending_runs: bool = False,
 ) -> dict[str, list[int]]:
-    """Sweep RUNNING and orphan PENDING runs. Returns ids grouped by kind."""
+    """Sweep RUNNING and orphan PENDING runs. Returns ids grouped by kind.
+
+    With queue backlog, PENDING runs may legitimately still be waiting for a
+    worker, so their orphan sweep is deferred this cycle.
+    """
     pending_cutoff = pending_cutoff or running_cutoff
     return {
         "job_runs": sweep_stale_job_runs(db, running_cutoff),
         "remediation_runs": sweep_stale_remediation_runs(db, running_cutoff),
-        "pending_job_runs": sweep_orphan_pending_job_runs(db, pending_cutoff),
-        "pending_remediation_runs": sweep_orphan_pending_remediation_runs(db, pending_cutoff),
+        "pending_job_runs": []
+        if defer_pending_runs
+        else sweep_orphan_pending_job_runs(db, pending_cutoff),
+        "pending_remediation_runs": []
+        if defer_pending_runs
+        else sweep_orphan_pending_remediation_runs(db, pending_cutoff),
         "inventory_scans": sweep_stale_inventory_scans(db, running_cutoff),
         "directory_syncs": sweep_stale_directory_syncs(
             db, running_cutoff, pending_cutoff=pending_cutoff

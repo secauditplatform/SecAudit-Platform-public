@@ -44,6 +44,7 @@ from secaudit_core.settings import SecAuditSettings
 from secaudit_core.snmp_discovery import platform_hint, safe_snmp_error, snmp_addresses
 
 from app.snmp_probe import probe_snmp_addresses
+from app.audit_flow_runner import NMAP_WALL_TIMEOUT
 
 # Small chunks so the UI sees hosts/ports after each batch instead of only at the end.
 PORT_SCAN_CHUNK_SIZE = 8
@@ -125,8 +126,18 @@ def _run_nmap_sync(
             stderr=stderr_handle,
         )
         set_scan_pid(redis_url, scan_id, proc.pid)
+        # Same wall-clock budget as AuditFlow scans — nmap itself has no deadline.
+        wall_deadline = time.monotonic() + NMAP_WALL_TIMEOUT
         try:
             while proc.poll() is None:
+                if time.monotonic() >= wall_deadline:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                    raise RuntimeError(f"nmap timed out after {NMAP_WALL_TIMEOUT}s")
                 if is_scan_cancelled(redis_url, scan_id):
                     proc.terminate()
                     try:

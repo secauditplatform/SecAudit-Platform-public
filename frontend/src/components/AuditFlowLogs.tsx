@@ -22,8 +22,10 @@ function isActiveStatus(status: string | null | undefined): boolean {
 export function AuditFlowLogs({ runId, runStatus }: AuditFlowLogsProps) {
   const { t } = useTranslation();
   const { token, ready, authenticated } = useAuth();
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
   const authEnabled = import.meta.env.VITE_AUTH_ENABLED !== "false";
-  const canLoad = Boolean(ready && (!authEnabled || (authenticated && token)));
+  const canLoad = Boolean(ready && (!authEnabled || authenticated));
 
   const [liveEntries, setLiveEntries] = useState<AuditFlowLogEntry[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
@@ -58,7 +60,7 @@ export function AuditFlowLogs({ runId, runStatus }: AuditFlowLogsProps) {
     queryKey: ["audit-flow-logs", runId],
     queryFn: () => api.getAuditFlowLogs(runId),
     enabled: canLoad,
-    refetchInterval: isActiveStatus(runStatus) ? 1500 : 5000,
+    refetchInterval: !isActiveStatus(runStatus) || wsConnected ? false : 1500,
     staleTime: 0,
   });
 
@@ -94,7 +96,7 @@ export function AuditFlowLogs({ runId, runStatus }: AuditFlowLogsProps) {
         reconnectAttempt = 0;
         setWsConnected(true);
         setWsError(null);
-        authenticateWebSocket(ws, token, authEnabled);
+        authenticateWebSocket(ws, tokenRef.current, authEnabled);
       };
 
       ws.onmessage = (event) => {
@@ -133,7 +135,7 @@ export function AuditFlowLogs({ runId, runStatus }: AuditFlowLogsProps) {
         wsRef.current = null;
       }
     };
-  }, [appendEntries, authEnabled, canLoad, runId, runStatus, t, token]);
+  }, [appendEntries, authEnabled, canLoad, runId, runStatus, t]);
 
   useEffect(() => {
     const container = containerRef.current;

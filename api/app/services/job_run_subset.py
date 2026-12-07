@@ -9,7 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.auth import AuthUser
 from app.models import Job, JobRun, JobStatus
-from app.services.object_rbac import assert_can_access
+from app.services.object_rbac import assert_job_run_access
 from secaudit_core.job_run_subset import (
     SubsetKind,
     classify_host_outcomes,
@@ -30,7 +30,7 @@ async def load_source_run(db: AsyncSession, user: AuthUser, run_id: int) -> tupl
     run = result.scalar_one_or_none()
     if not run or not run.job:
         raise HTTPException(status_code=404, detail="Job run not found")
-    assert_can_access(user, run.job.owner_sub, detail="Job run not found")
+    await assert_job_run_access(db, user, run_id)
     if run.status not in _TERMINAL:
         raise HTTPException(
             status_code=400,

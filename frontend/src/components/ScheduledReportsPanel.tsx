@@ -24,6 +24,9 @@ import {
 type ScheduleForm = {
   name: string;
   job_id: number | null;
+  scope_site: string;
+  scope_environment: string;
+  profile_id: number | null;
   is_active: boolean;
   schedule: ScheduleConfig;
   report_format: ScheduledReportFormat;
@@ -41,6 +44,9 @@ const FORMATS: ScheduledReportFormat[] = ["pdf", "html", "both"];
 const emptyForm = (): ScheduleForm => ({
   name: "",
   job_id: null,
+  scope_site: "",
+  scope_environment: "",
+  profile_id: null,
   is_active: true,
   schedule: { ...DEFAULT_SCHEDULE },
   report_format: "pdf",
@@ -61,6 +67,9 @@ function formFromSchedule(schedule: ScheduledReport): ScheduleForm {
   return {
     name: schedule.name,
     job_id: schedule.job_id,
+    scope_site: schedule.scope_site ?? "",
+    scope_environment: schedule.scope_environment ?? "",
+    profile_id: schedule.profile_id ?? null,
     is_active: schedule.is_active,
     schedule: parseCronExpression(schedule.cron_expression),
     report_format: schedule.report_format,
@@ -90,7 +99,10 @@ function buildPayload(form: ScheduleForm, locale: string) {
 
   return {
     name: form.name,
-    job_id: form.job_id!,
+    job_id: form.job_id,
+    scope_site: form.scope_site.trim() || null,
+    scope_environment: form.scope_environment.trim() || null,
+    profile_id: form.profile_id,
     cron_expression: buildCronExpression(form.schedule),
     is_active: form.is_active,
     report_format: form.report_format,
@@ -129,6 +141,7 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
     queryFn: api.scheduledReports,
   });
   const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs() });
+  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
 
   const jobNameById = useMemo(() => {
     const map = new Map<number, string>();
@@ -228,7 +241,13 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
   };
 
   const submit = () => {
-    if (!form.name.trim() || form.job_id == null) return;
+    const hasScope = Boolean(
+      form.job_id != null || form.scope_site.trim() || form.scope_environment.trim() || form.profile_id != null
+    );
+    if (!form.name.trim() || !hasScope) {
+      toast.error(t("scheduledReports.scopeRequired"));
+      return;
+    }
     if (!form.to_addresses.trim() && !isEditing) {
       toast.error(t("scheduledReports.recipientsRequired"));
       return;
@@ -285,10 +304,52 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
                     }
                     disabled={isSaving}
                   >
-                    <option value="">{t("scheduledReports.selectJob")}</option>
+                    <option value="">{t("scheduledReports.jobOptional")}</option>
                     {jobs.data?.map((job) => (
                       <option key={job.id} value={job.id}>
                         {job.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <p className="pf-form__hint">{t("scheduledReports.scopeHint")}</p>
+              <div className="pf-form__row">
+                <div className="pf-form__group">
+                  <label htmlFor="schedule-site">{t("scheduledReports.site")}</label>
+                  <input
+                    id="schedule-site"
+                    className="pf-input"
+                    value={form.scope_site}
+                    onChange={(e) => setForm({ ...form, scope_site: e.target.value })}
+                    disabled={isSaving}
+                  />
+                </div>
+                <div className="pf-form__group">
+                  <label htmlFor="schedule-environment">{t("scheduledReports.environment")}</label>
+                  <input
+                    id="schedule-environment"
+                    className="pf-input"
+                    value={form.scope_environment}
+                    onChange={(e) => setForm({ ...form, scope_environment: e.target.value })}
+                    disabled={isSaving}
+                  />
+                </div>
+                <div className="pf-form__group">
+                  <label htmlFor="schedule-profile">{t("scheduledReports.profile")}</label>
+                  <select
+                    id="schedule-profile"
+                    className="pf-select"
+                    value={form.profile_id ?? ""}
+                    onChange={(e) =>
+                      setForm({ ...form, profile_id: e.target.value ? Number(e.target.value) : null })
+                    }
+                    disabled={isSaving}
+                  >
+                    <option value="">{t("scheduledReports.anyProfile")}</option>
+                    {profiles.data?.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.profile_name}
                       </option>
                     ))}
                   </select>
@@ -506,7 +567,20 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
                             <Badge variant="neutral">{t("scheduledReports.deliveryEmail")}</Badge>
                           </div>
                         </td>
-                        <td>{jobNameById.get(schedule.job_id) ?? `#${schedule.job_id}`}</td>
+                        <td>
+                          {schedule.job_id != null
+                            ? jobNameById.get(schedule.job_id) ?? `#${schedule.job_id}`
+                            : [
+                                schedule.scope_site,
+                                schedule.scope_environment,
+                                schedule.profile_id != null
+                                  ? profiles.data?.find((profile) => profile.id === schedule.profile_id)
+                                      ?.profile_name ?? `#${schedule.profile_id}`
+                                  : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" · ") || t("scheduledReports.scopeRequired")}
+                        </td>
                         <td>{formatScheduleLabel(schedule.cron_expression, scheduleLabels)}</td>
                         <td>
                           <Badge variant={schedule.is_active ? "success" : "neutral"}>

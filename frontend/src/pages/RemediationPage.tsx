@@ -1,7 +1,14 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Navigate, useSearchParams } from "react-router-dom";
-import { api, type CheckScript, type DynamicHostFilter, type RemediationJob } from "../api/client";
+import {
+  api,
+  type CheckScript,
+  type DynamicHostFilter,
+  type RemediationApproval,
+  type RemediationImpact,
+  type RemediationJob,
+} from "../api/client";
 import {
   DynamicHostFilterFields,
   EMPTY_DYNAMIC_FILTER,
@@ -10,9 +17,9 @@ import {
 } from "../components/DynamicHostFilterFields";
 import { useAuth } from "../auth/AuthProvider";
 import { HostPicker } from "../components/HostPicker";
+import { useHostsByIds } from "../hooks/useHostsByIds";
 import {
   OperationsPageHeader,
-  hostMatchesOperationsPlatform,
   jobMatchesOperationsPlatform,
   operationsScopeForPlatform,
   parseOperationsPlatform,
@@ -38,6 +45,7 @@ import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { sliceOpsList, OPS_LIST_MAX } from "../utils/opsListLimit";
 import { RUN_STATUS_KEYS, checkStatusVariant, runStatusLabel, runStatusVariant } from "../utils/statusVariant";
+import { RemediationImpactSummary } from "../components/RemediationImpactSummary";
 import {
   buildCronExpression,
   DEFAULT_SCHEDULE,
@@ -60,9 +68,9 @@ export function RemediationPage({
   platform?: OperationsPlatform;
 } = {}) {
   const { t, dateLocale } = useTranslation();
-  const { confirm } = useConfirm();
+  const { confirm, prompt } = useConfirm();
   const toast = useToast();
-  const { isAdmin, canSeeObjectOwners, canExecute, canAccessRemediation } = useAuth();
+  const { isAdmin, canSeeObjectOwners, canExecute, canAccessRemediation, username } = useAuth();
   const scheduleLabels = useScheduleLabels();
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -146,7 +154,6 @@ export function RemediationPage({
     queryFn: () => api.remediations(operationsScope),
   });
   const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
-  const hosts = useQuery({ queryKey: ["hosts", operationsScope], queryFn: () => api.hosts({ limit: 200 }) });
   const [jobSearch, setJobSearch] = useState("");
   const [jobProfileFilter, setJobProfileFilter] = useState("all");
   const [jobScheduleFilter, setJobScheduleFilter] = useState<"all" | "scheduled" | "manual">("all");
@@ -158,7 +165,15 @@ export function RemediationPage({
   const runs = useQuery({
     queryKey: ["remediation-runs", operationsScope, OPS_LIST_MAX],
     queryFn: () => api.remediationRuns({ offset: 0, limit: OPS_LIST_MAX }),
-    refetchInterval: 10000,
+    refetchInterval: (query) => {
+      const items = query.state.data?.items ?? [];
+      // A run waiting for approval is pending by design; nothing moves until someone decides.
+      const hasActive = items.some(
+        (run) =>
+          run.status === "running" || (run.status === "pending" && run.approval?.status !== "pending")
+      );
+      return hasActive ? 3000 : false;
+    },
   });
 
   useEffect(() => {
@@ -171,20 +186,26 @@ export function RemediationPage({
     setRunsListExpanded(false);
   }, [operationsPlatform]);
 
+  const jobHostIds = useMemo(
+    () => (jobs.data ?? []).flatMap((job) => job.host_ids ?? []),
+    [jobs.data]
+  );
+  const jobHosts = useHostsByIds(jobHostIds);
+
   const jobList = useMemo(() => {
     const all = jobs.data ?? [];
     const profileCategoryById = new Map(
       (profiles.data ?? []).map((profile) => [profile.id, profile.category_name] as const)
     );
     const hostOsById = new Map(
-      (hosts.data?.items ?? []).map((host) => [host.id, host.os_type] as const)
+      (jobHosts.data?.items ?? []).map((host) => [host.id, host.os_type] as const)
     );
     return all.filter(
       (job) =>
         job.id === urlEditJobId ||
         jobMatchesOperationsPlatform(job, operationsPlatform, { profileCategoryById, hostOsById })
     );
-  }, [jobs.data, profiles.data, hosts.data, operationsPlatform, urlEditJobId]);
+  }, [jobs.data, profiles.data, jobHosts.data, operationsPlatform, urlEditJobId]);
 
   const sortedJobs = useMemo(
     () => [...jobList].sort((a, b) => b.id - a.id),
@@ -251,9 +272,6 @@ export function RemediationPage({
   const availableProfiles = (profiles.data ?? []).filter((profile) =>
     profileMatchesOperationsPlatform(profile.category_name, operationsPlatform)
   );
-  const availableHosts = (hosts.data?.items ?? []).filter((host) =>
-    hostMatchesOperationsPlatform(host.os_type, operationsPlatform)
-  );
 
   const activeProfileId = profileId !== "" ? profileId : null;
   const profileDetail = useQuery({
@@ -303,15 +321,31 @@ export function RemediationPage({
     queryFn: () => api.getRemediationRun(selectedRunId!),
     enabled: selectedRunId != null,
     refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      return status === "pending" || status === "running" ? 3000 : false;
+      const run = query.state.data;
+      const active =
+        run != null &&
+        (run.status === "running" || (run.status === "pending" && run.approval?.status !== "pending"));
+      return active ? 3000 : false;
     },
   });
 
-  const hostNameById = useMemo(
-    () => new Map((hosts.data?.items ?? []).map((host) => [host.id, host.name] as const)),
-    [hosts.data]
+  // Shares the Settings → System cache; tells whether the requester may approve their own request.
+  const systemHealth = useQuery({
+    queryKey: ["system-health"],
+    queryFn: api.systemHealth,
+    enabled: isAdmin,
+  });
+
+  const resultHostIds = useMemo(
+    () => (runDetail.data?.results ?? []).map((result) => result.host_id),
+    [runDetail.data]
   );
+  const namedHosts = useHostsByIds(resultHostIds);
+  const hostNameById = useMemo(() => {
+    const map = new Map<number, string>();
+    namedHosts.data?.items.forEach((host) => map.set(host.id, host.name));
+    return map;
+  }, [namedHosts.data]);
 
   const editorScript = useMemo(() => {
     if (editorScriptId == null) return null;
@@ -394,16 +428,38 @@ export function RemediationPage({
       setSelectedJobId(run.remediation_job_id);
       queryClient.invalidateQueries({ queryKey: ["remediation-runs"] });
       queryClient.invalidateQueries({ queryKey: ["remediation-run"] });
-      toast.success(t("toast.remediationRunStarted"));
+      toast.success(
+        run.approval?.status === "pending"
+          ? t("toast.remediationApprovalRequested")
+          : t("toast.remediationRunStarted")
+      );
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });
 
   const rollbackMutation = useMutation({
     mutationFn: (runId: number) => api.rollbackRemediationRun(runId),
-    onSuccess: () => {
+    onSuccess: (detail) => {
       queryClient.invalidateQueries({ queryKey: ["remediation-run"] });
-      toast.success(t("remediation.rollbackQueued"));
+      queryClient.invalidateQueries({ queryKey: ["remediation-runs"] });
+      toast.success(
+        detail.approval?.kind === "rollback" && detail.approval.status === "pending"
+          ? t("toast.remediationRollbackApprovalRequested")
+          : t("remediation.rollbackQueued")
+      );
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
+  });
+
+  const decideApprovalMutation = useMutation({
+    mutationFn: ({ approve, changeTicket }: { approve: boolean; changeTicket?: string | null }) =>
+      api.decideRemediationApproval(selectedRunId!, { approve, change_ticket: changeTicket ?? null }),
+    onSuccess: (_detail, { approve }) => {
+      queryClient.invalidateQueries({ queryKey: ["remediation-run"] });
+      queryClient.invalidateQueries({ queryKey: ["remediation-runs"] });
+      toast.success(
+        approve ? t("toast.remediationApprovalApproved") : t("toast.remediationApprovalRejected")
+      );
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });
@@ -571,9 +627,26 @@ export function RemediationPage({
   };
 
   const handleRunJob = async (job: RemediationJob) => {
+    let impact: RemediationImpact | null = null;
+    try {
+      impact = await api.getRemediationImpact(job.id);
+    } catch {
+      // The preview is advisory: the launch still asks for confirmation without it.
+    }
+    // Dry-runs and network snapshot jobs change nothing on the host.
+    const showImpact = Boolean(impact) && !job.check_mode && job.scope !== "network";
     const ok = await confirm({
       title: t("remediation.runConfirmTitle"),
-      message: t("remediation.runConfirmMessage"),
+      message: [
+        t("remediation.runConfirmMessage"),
+        impact?.requires_approval ? t("remediation.runConfirmApprovalHint") : "",
+      ]
+        .filter(Boolean)
+        .join(" "),
+      content:
+        showImpact && impact ? (
+          <RemediationImpactSummary scope={{ hosts: impact.hosts }} impact={impact} />
+        ) : undefined,
       subtitle: job.name,
       variant: "warning",
       confirmLabel: t("remediation.runConfirmButton"),
@@ -584,6 +657,41 @@ export function RemediationPage({
       runMutation.mutate(job.id);
     }
   };
+
+  const handleDecideApproval = async (approval: RemediationApproval, approve: boolean) => {
+    let changeTicket: string | null = null;
+    if (approve && approval.kind === "run" && !runDetail.data?.change_ticket) {
+      // A scheduled request has no ticket; prod hosts need one before the run may start.
+      changeTicket = await prompt({
+        title: t("waivers.approve"),
+        message: t("remediation.approvalTicketPrompt"),
+        label: t("remediation.changeTicket"),
+        placeholder: t("remediation.changeTicketPlaceholder"),
+        required: false,
+        confirmLabel: t("waivers.approve"),
+      });
+      if (changeTicket === null) return;
+    } else if (approve) {
+      const ok = await confirm({
+        title: t("waivers.approve"),
+        message:
+          approval.kind === "rollback"
+            ? t("remediation.rollback")
+            : t("remediation.runConfirmMessage"),
+        subtitle: selectedJob?.name,
+        variant: "warning",
+        confirmLabel: t("waivers.approve"),
+      });
+      if (!ok) return;
+    }
+    decideApprovalMutation.mutate({ approve, changeTicket });
+  };
+
+  const approval = runDetail.data?.approval;
+  // Unless System settings switched to one administrator, the backend refuses self-approval.
+  const selfApprovalBlocked = systemHealth.data?.remediation_approval_required !== false;
+  const formatWhen = (value?: string | null) =>
+    value ? new Date(value).toLocaleString(dateLocale) : t("common.dash");
 
   const changeTicketField = canExecute ? (
     <div className="pf-remediation-ticket">
@@ -711,7 +819,7 @@ export function RemediationPage({
             <DynamicHostFilterFields value={dynamicFilter} onChange={setDynamicFilter} idPrefix="remediation-dynamic" />
           ) : (
             <HostPicker
-              hosts={availableHosts}
+              platform={operationsPlatform}
               selectedIds={hostIds}
               onToggle={(id) =>
                 setHostIds((prev) => (prev.includes(id) ? prev.filter((h) => h !== id) : [...prev, id]))
@@ -1144,6 +1252,16 @@ export function RemediationPage({
                     <td className="pf-table__mono">{run.remediation_job_id}</td>
                     <td>
                       <Badge variant={runStatusVariant(run.status)}>{runStatusLabel(t, run.status)}</Badge>
+                      {run.approval?.status === "pending" ? (
+                        <>
+                          {" "}
+                          <Badge variant="warning">
+                            {run.approval.kind === "rollback"
+                              ? t("remediation.approvalRollbackPending")
+                              : t("remediation.approvalPending")}
+                          </Badge>
+                        </>
+                      ) : null}
                       {run.backup_status && run.backup_status !== "none" ? (
                         <>
                           {" "}
@@ -1344,7 +1462,8 @@ export function RemediationPage({
               ) : null}
               {!isNetwork &&
               runDetail.data.backup_status === "ok" &&
-              (runDetail.data.status === "completed" || runDetail.data.status === "failed") ? (
+              (runDetail.data.status === "completed" || runDetail.data.status === "failed") &&
+              !(approval?.kind === "rollback" && approval.status === "pending") ? (
                 <div className="pf-backup-panel__actions">
                   <Button
                     variant="secondary"
@@ -1357,6 +1476,64 @@ export function RemediationPage({
                 </div>
               ) : null}
             </div>
+            {approval ? (
+              <div className="pf-remediation-approval">
+                <Badge
+                  variant={
+                    approval.status === "pending"
+                      ? "warning"
+                      : approval.status === "approved"
+                        ? "success"
+                        : "danger"
+                  }
+                >
+                  {approval.status === "pending"
+                    ? t(
+                        approval.kind === "rollback"
+                          ? "remediation.approvalRollbackPending"
+                          : "remediation.approvalPending"
+                      )
+                    : t(
+                        approval.status === "approved"
+                          ? "remediation.approvalApproved"
+                          : "remediation.approvalRejected",
+                        { name: approval.decided_by ?? "", when: formatWhen(approval.decided_at) }
+                      )}
+                </Badge>
+                <span className="pf-form__hint">
+                  {t("remediation.approvalRequested", {
+                    name: approval.requested_by,
+                    when: formatWhen(approval.requested_at),
+                  })}
+                </span>
+                {approval.status === "pending" && canExecute ? (
+                  <div className="pf-backup-panel__actions">
+                    <Button
+                      variant="primary"
+                      className="pf-btn--sm"
+                      disabled={
+                        (approval.requested_by === username && selfApprovalBlocked) ||
+                        decideApprovalMutation.isPending
+                      }
+                      onClick={() => void handleDecideApproval(approval, true)}
+                    >
+                      {t("waivers.approve")}
+                    </Button>
+                    <Button
+                      variant="danger-secondary"
+                      className="pf-btn--sm"
+                      disabled={decideApprovalMutation.isPending}
+                      onClick={() => void handleDecideApproval(approval, false)}
+                    >
+                      {t("waivers.reject")}
+                    </Button>
+                    {approval.requested_by === username && selfApprovalBlocked ? (
+                      <span className="pf-form__hint">{t("remediation.approvalSelfDenied")}</span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
             {(runDetail.data.backup_artifacts ?? []).length > 0 ? (
               <div className="pf-table-wrap">
                 <table className="pf-table">

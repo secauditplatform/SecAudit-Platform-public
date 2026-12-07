@@ -13,6 +13,15 @@ from secaudit_core.enums import CheckStatus, WaiverStatus
 from secaudit_core.models import ComplianceWaiver
 
 
+def revoked_fk_clear(**cleared: object) -> dict:
+    """Clear a host or job FK that is about to disappear.
+
+    ``None`` in ``waiver_matches_check`` means every host or job, so the row
+    must stop matching before that FK is nulled.
+    """
+    return {"is_active": False, "status": WaiverStatus.REVOKED, **cleared}
+
+
 def waiver_is_effective(
     waiver: ComplianceWaiver,
     *,
@@ -41,6 +50,19 @@ def host_scope_view(host: object) -> tuple[str | None, str | None, set[str]]:
     return (str(site) if site else None, str(environment) if environment else None, tags)
 
 
+def waiver_rule_names(waiver: ComplianceWaiver) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    primary = (waiver.rule_tech_name or "").strip()
+    extra = getattr(waiver, "rule_tech_names", None) or []
+    for raw in [primary, *list(extra)]:
+        text = str(raw).strip()
+        if text and text not in seen:
+            seen.add(text)
+            names.append(text)
+    return names
+
+
 def waiver_matches_check(
     waiver: ComplianceWaiver,
     *,
@@ -54,21 +76,24 @@ def waiver_matches_check(
 ) -> bool:
     if waiver.profile_id != profile_id:
         return False
-    if waiver.rule_tech_name != rule_tech_name:
+    if rule_tech_name not in waiver_rule_names(waiver):
         return False
     if waiver.host_id is not None and waiver.host_id != host_id:
         return False
     if waiver.job_id is not None and waiver.job_id != job_id:
         return False
-    needs_host = bool(waiver.scope_site or waiver.scope_environment or waiver.scope_tag)
+    scope_site = getattr(waiver, "scope_site", None)
+    scope_environment = getattr(waiver, "scope_environment", None)
+    scope_tag = getattr(waiver, "scope_tag", None)
+    needs_host = bool(scope_site or scope_environment or scope_tag)
     if needs_host and host_site is None and host_environment is None and not host_tags:
-        if waiver.scope_site or waiver.scope_environment or waiver.scope_tag:
+        if scope_site or scope_environment or scope_tag:
             return False
-    if waiver.scope_site and waiver.scope_site != (host_site or ""):
+    if scope_site and scope_site != (host_site or ""):
         return False
-    if waiver.scope_environment and waiver.scope_environment != (host_environment or ""):
+    if scope_environment and scope_environment != (host_environment or ""):
         return False
-    if waiver.scope_tag and waiver.scope_tag not in (host_tags or set()):
+    if scope_tag and scope_tag not in (host_tags or set()):
         return False
     return True
 

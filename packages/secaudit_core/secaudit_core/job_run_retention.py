@@ -74,6 +74,10 @@ def purge_old_job_runs(
         .where(JobRun.source_run_id.in_(delete_ids))
         .values(source_run_id=None)
     )
+    # Rows cascade with the run; their ZIP files would otherwise stay on disk.
+    from secaudit_core.retention import delete_report_artifacts_for_runs
+
+    report_cleanup = delete_report_artifacts_for_runs(db, delete_ids)
     db.execute(delete(CheckResult).where(CheckResult.job_run_id.in_(delete_ids)))
     db.execute(delete(JobRun).where(JobRun.id.in_(delete_ids)))
 
@@ -92,6 +96,7 @@ def purge_old_job_runs(
                 "deleted_ids": delete_ids,
                 "count": len(delete_ids),
                 "protected_skipped": len(candidate_ids) - len(delete_ids),
+                "report_artifact_files": report_cleanup["files"],
             },
         )
     )

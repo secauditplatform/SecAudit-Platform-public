@@ -1,0 +1,117 @@
+{{- if .Values.backup.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "secaudit.fullname" . }}-backup
+  labels:
+    {{- include "secaudit.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels:
+            {{- include "secaudit.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          initContainers:
+            - name: dump
+              image: {{ .Values.backup.postgresImage }}
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  export PGPASSWORD="$POSTGRES_PASSWORD"
+                  export HOME=/tmp
+                  pg_dump -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -f /work/postgres_secaudit.dump
+                  if [ -f /data/profiles/reports/evidence_ed25519.pem ]; then
+                    cp /data/profiles/reports/evidence_ed25519.pem /work/evidence_ed25519.pem
+                  fi
+                  if [ -d /data/profiles ]; then
+                    tar czf /work/profiles_data.tar.gz -C /data/profiles .
+                  fi
+                  {{- if .Values.backup.pitr }}
+                  rm -rf /work/pitr
+                  pg_basebackup -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -D /work/pitr -Ft -X fetch -z
+                  {{- end }}
+              env:
+                - name: POSTGRES_HOST
+                  value: {{ .Values.externalDatabase.host | quote }}
+                - name: POSTGRES_PORT
+                  value: {{ .Values.externalDatabase.port | quote }}
+                - name: POSTGRES_DB
+                  value: {{ .Values.externalDatabase.database | quote }}
+                - name: POSTGRES_USER
+                  value: {{ .Values.externalDatabase.username | quote }}
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "secaudit.secretName" . }}
+                      key: POSTGRES_PASSWORD
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                {{- if or .Values.profiles.persistence.enabled .Values.profiles.existingClaim }}
+                - name: profiles
+                  mountPath: /data/profiles
+                  readOnly: true
+                {{- end }}
+          containers:
+            - name: encrypt
+              image: {{ include "secaudit.apiImage" . }}
+              imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+              command: ["sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  ts=$(date -u +%Y%m%d_%H%M%S)
+                  python /opt/secaudit/platform_backup.py encrypt-dir \
+                    --src /work \
+                    --dst "/backup/platform-${ts}.enc" \
+                    --public-out "/backup/evidence-${ts}.pub.pem" \
+                    --keep-days "$KEEP_DAYS" \
+                    --keep-dir /backup
+              env:
+                - name: KEEP_DAYS
+                  value: {{ .Values.backup.keepDays | quote }}
+                - name: SECAUDIT_BACKUP_PASSPHRASE
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ .Values.backup.existingSecret | default (printf "%s-backup" (include "secaudit.fullname" .)) }}
+                      key: passphrase
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              volumeMounts:
+                - name: work
+                  mountPath: /work
+                - name: backup
+                  mountPath: /backup
+          volumes:
+            - name: work
+              emptyDir: {}
+            - name: backup
+              persistentVolumeClaim:
+                claimName: {{ .Values.backup.persistence.existingClaim | default (printf "%s-backup" (include "secaudit.fullname" .)) }}
+            {{- if or .Values.profiles.persistence.enabled .Values.profiles.existingClaim }}
+            - name: profiles
+              persistentVolumeClaim:
+                claimName: {{ include "secaudit.profilesClaim" . }}
+            {{- end }}
+{{- end }}

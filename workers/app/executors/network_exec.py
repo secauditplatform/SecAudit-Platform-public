@@ -37,7 +37,7 @@ def run_network_commands(
 ) -> list[NetworkCommandResult]:
     profile = vendor_profile(vendor)
     try:
-        from netmiko import ConnectHandler
+        from app.probe_transport import open_netmiko
     except ImportError as exc:
         raise RuntimeError("netmiko is required for remote network checks") from exc
 
@@ -85,7 +85,11 @@ def run_network_commands(
                 connect_params["alt_key_file"] = str(known_hosts_path)
 
         results: list[NetworkCommandResult] = []
-        with ConnectHandler(**connect_params) as connection:
+        try:
+            connection_cm = open_netmiko(**connect_params)
+        except ImportError as exc:
+            raise RuntimeError("netmiko is required for remote network checks") from exc
+        with connection_cm as connection:
             if enable_password and profile.uses_enable:
                 connection.enable()
             for command in commands:

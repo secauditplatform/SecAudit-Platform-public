@@ -27,7 +27,7 @@ from app.models import (
     Profile,
     ScriptKind,
 )
-from app.services.object_rbac import apply_owner_scope, assert_can_access
+from app.services.object_rbac import apply_host_scope, apply_owner_scope, assert_host_visible
 from secaudit_core.audit_map import (
     MAP_VIEWS,
     UNASSIGNED_SITE,
@@ -46,7 +46,7 @@ async def _visible_hosts(
     tag: str | None,
 ) -> list[Host]:
     stmt = select(Host).options(selectinload(Host.tags).selectinload(HostTagLink.tag))
-    stmt = apply_owner_scope(stmt, Host.owner_sub, user)
+    stmt = apply_host_scope(apply_owner_scope(stmt, Host.owner_sub, user), user)
     stmt = stmt.where(Host.is_ephemeral.is_(False))
     if environment and environment.strip():
         stmt = stmt.where(Host.environment == environment.strip())
@@ -82,7 +82,7 @@ async def _require_host(db: AsyncSession, user: AuthUser, host_id: int) -> Host:
     host = await db.get(Host, host_id)
     if host is None or host.is_ephemeral:
         raise HTTPException(status_code=404, detail="Host not found")
-    assert_can_access(user, host.owner_sub, detail="Host not found")
+    await assert_host_visible(db, user, host)
     return host
 
 

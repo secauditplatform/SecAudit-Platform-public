@@ -205,7 +205,7 @@ def render_run_sarif(
     severity_by_rule: dict[str, str],
     waived_by_check_id: dict[int, object] | None = None,
     profile_name: str = "",
-    tool_version: str = "2.0.0",
+    tool_version: str = "2.1.0",
     status_filter: str | None = None,
     severity_filter: str | None = None,
     host_id_filter: int | None = None,
@@ -765,9 +765,9 @@ def waivers_affecting_run(
             key=lambda waiver: (
                 1 if waiver.host_id is not None else 0,
                 1 if waiver.job_id is not None else 0,
-                1 if waiver.scope_tag else 0,
-                1 if waiver.scope_site else 0,
-                1 if waiver.scope_environment else 0,
+                1 if getattr(waiver, "scope_tag", None) else 0,
+                1 if getattr(waiver, "scope_site", None) else 0,
+                1 if getattr(waiver, "scope_environment", None) else 0,
                 waiver.id,
             ),
             reverse=True,
@@ -797,11 +797,11 @@ def build_evidence_documents(
         if key in totals:
             totals[key] += 1
 
-    planned_ids = {
-        int(host_id)
-        for host_id in (job_run.host_ids or [])
-        if host_id is not None
-    } or {check.host_id for check in checks}
+        planned_ids = {
+            int(host_id)
+            for host_id in (getattr(job_run, "host_ids", None) or [])
+            if host_id is not None
+        } or {check.host_id for check in checks}
     host_rows = [
         {"id": host_id, "name": hosts[host_id].name if host_id in hosts else None}
         for host_id in sorted(planned_ids)

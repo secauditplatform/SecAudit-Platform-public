@@ -1,7 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
-import { api, type ComplianceWaiver, type WaiverStatus } from "../api/client";
+import { Link } from "react-router-dom";
+import { api, type ComplianceWaiver, type WaiverHistoryEntry, type WaiverStatus } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
+import {
+  findProfileRule,
+  hasProfileRuleMetadata,
+  ProfileRuleMetadata,
+  ProfileRuleSeverityChip,
+  profileRuleDisplayName,
+} from "../components/ProfileRuleDetail";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { useConfirm } from "../components/ui/ConfirmDialog";
@@ -11,6 +19,7 @@ import { Panel } from "../components/ui/Panel";
 import { Spinner } from "../components/ui/Spinner";
 import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { useHostsByIds } from "../hooks/useHostsByIds";
 
 const STATUS_OPTIONS: Array<WaiverStatus | "all"> = [
   "all",
@@ -43,11 +52,51 @@ function isWaiverExpired(row: ComplianceWaiver): boolean {
   return new Date(row.expires_at).getTime() < Date.now();
 }
 
+function waiverRules(row: ComplianceWaiver): string[] {
+  const names = (row.rule_tech_names ?? []).map((item) => item.trim()).filter(Boolean);
+  if (names.length) return names;
+  return row.rule_tech_name ? [row.rule_tech_name] : [];
+}
+
+function historyKind(action: string): "success" | "danger" | "warning" | "info" {
+  const name = action.replace(/^waiver\./, "");
+  if (name === "approve" || name === "renew" || name === "create" || name === "bulk_approve") return "success";
+  if (name === "reject" || name === "revoke" || name === "delete" || name === "bulk_reject") return "danger";
+  if (name === "reopen" || name === "update" || name === "update_approved") return "warning";
+  return "info";
+}
+
+function historyDetail(item: WaiverHistoryEntry, formatWhen: (value: string) => string): string {
+  const meta = item.metadata_json ?? {};
+  const parts: string[] = [];
+  const ticket = typeof meta.change_ticket === "string" ? meta.change_ticket.trim() : "";
+  const reason = typeof meta.reason === "string" ? meta.reason.trim() : "";
+  const expires = typeof meta.expires_at === "string" ? meta.expires_at : "";
+  if (ticket) parts.push(ticket);
+  if (expires) {
+    const parsed = new Date(expires);
+    parts.push(Number.isNaN(parsed.getTime()) ? expires : formatWhen(expires));
+  }
+  if (reason) parts.push(reason.length > 160 ? `${reason.slice(0, 157)}…` : reason);
+  return parts.join(" · ");
+}
+
+const emptyWaiverDraft = {
+  profileId: "",
+  rules: "",
+  site: "",
+  environment: "",
+  tag: "",
+  reason: "",
+  ticket: "",
+  expires: "",
+};
+
 export function WaiversPage() {
   const { t, dateLocale } = useTranslation();
   const toast = useToast();
   const queryClient = useQueryClient();
-  const { confirm } = useConfirm();
+  const { confirm, prompt } = useConfirm();
   const { isAdmin, canOperate, roles } = useAuth();
   const canApprove = isAdmin || roles.includes("security_approver");
   const canDelete = canOperate;
@@ -60,6 +109,10 @@ export function WaiversPage() {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [bulkChangeTicket, setBulkChangeTicket] = useState("");
   const [bulkRejectReason, setBulkRejectReason] = useState("");
+  const [showCreate, setShowCreate] = useState(false);
+  const [draft, setDraft] = useState(emptyWaiverDraft);
+  const [historyId, setHistoryId] = useState<number | null>(null);
+  const [openCheck, setOpenCheck] = useState<string | null>(null);
 
   const apiProfileId = profileFilter === "all" ? undefined : Number(profileFilter);
   const apiHostId =
@@ -78,7 +131,14 @@ export function WaiversPage() {
   });
 
   const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
-  const hosts = useQuery({ queryKey: ["hosts", "waivers-filter"], queryFn: () => api.hosts({ limit: 200 }) });
+  const waiverHostIds = useMemo(() => {
+    const ids: number[] = [];
+    for (const row of waivers.data ?? []) {
+      if (row.host_id != null) ids.push(row.host_id);
+    }
+    return ids;
+  }, [waivers.data]);
+  const hosts = useHostsByIds(waiverHostIds);
 
   const profileLabel = useMemo(() => {
     const map = new Map<number, string>();
@@ -115,7 +175,7 @@ export function WaiversPage() {
       const profileName = profileLabel.get(row.profile_id) ?? "";
       const hostName = row.host_id != null ? hostLabel.get(row.host_id) ?? String(row.host_id) : "";
       const haystack = [
-        row.rule_tech_name,
+        waiverRules(row).join(" "),
         row.reason,
         row.change_ticket ?? "",
         row.requested_by,
@@ -152,6 +212,111 @@ export function WaiversPage() {
     expiryFilter !== "all";
 
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["waivers"] });
+
+  const exportParams = {
+    profile_id: apiProfileId,
+    host_id: apiHostId,
+    status: statusFilter === "all" ? undefined : statusFilter,
+  };
+
+  const history = useQuery({
+    queryKey: ["waiver-history", historyId],
+    queryFn: () => api.waiverHistory(historyId!),
+    enabled: historyId != null,
+  });
+  const historyProfileId = (waivers.data ?? []).find((row) => row.id === historyId)?.profile_id;
+  const historyJobId = (waivers.data ?? []).find((row) => row.id === historyId)?.job_id ?? null;
+  const historyProfileRules = useQuery({
+    queryKey: ["profile-rules", historyProfileId],
+    queryFn: () => api.getProfileRules(historyProfileId!),
+    enabled: historyProfileId != null,
+  });
+  const historyJobs = useQuery({
+    queryKey: ["jobs"],
+    queryFn: () => api.jobs(),
+    enabled: historyJobId != null,
+  });
+  const historyRuns = useQuery({
+    queryKey: ["job-runs", "waiver-history", historyJobId],
+    queryFn: () => api.jobRuns({ job_id: historyJobId!, limit: 20 }),
+    enabled: historyJobId != null,
+  });
+
+  const createMutation = useMutation({
+    mutationFn: api.createWaiver,
+    onSuccess: () => {
+      toast.success(t("waivers.created"));
+      setDraft(emptyWaiverDraft);
+      setShowCreate(false);
+      invalidate();
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
+  });
+
+  const renewMutation = useMutation({
+    mutationFn: ({ id, expiresAt }: { id: number; expiresAt: string }) => api.renewWaiver(id, expiresAt),
+    onSuccess: () => {
+      toast.success(t("waivers.renewed"));
+      invalidate();
+      if (historyId != null) {
+        queryClient.invalidateQueries({ queryKey: ["waiver-history", historyId] });
+      }
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
+  });
+
+  const submitCreate = () => {
+    const rules = draft.rules
+      .split(/\r?\n/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+    if (!draft.profileId || rules.length === 0) {
+      toast.error(t("waivers.rulesRequired"));
+      return;
+    }
+    if (!draft.reason.trim()) {
+      toast.error(t("waivers.reasonPrompt"));
+      return;
+    }
+    createMutation.mutate({
+      profile_id: Number(draft.profileId),
+      rule_tech_name: rules[0],
+      rule_tech_names: rules,
+      scope_site: draft.site.trim() || null,
+      scope_environment: draft.environment.trim() || null,
+      scope_tag: draft.tag.trim() || null,
+      reason: draft.reason.trim(),
+      change_ticket: draft.ticket.trim() || null,
+      expires_at: draft.expires ? new Date(`${draft.expires}T23:59:59`).toISOString() : null,
+    });
+  };
+
+  const handleRenew = async (row: ComplianceWaiver) => {
+    const raw = await prompt({
+      title: t("waivers.renewTitle"),
+      subtitle: waiverRules(row).join(", "),
+      message: t("waivers.renewLabel"),
+      label: t("waivers.renewLabel"),
+      placeholder: "2026-12-31",
+      confirmLabel: t("waivers.renew"),
+    });
+    if (!raw) return;
+    const parsed = raw.includes("T") ? new Date(raw) : new Date(`${raw.trim()}T23:59:59`);
+    if (Number.isNaN(parsed.getTime())) {
+      toast.error(t("waivers.renewLabel"));
+      return;
+    }
+    renewMutation.mutate({ id: row.id, expiresAt: parsed.toISOString() });
+  };
+
+  const downloadExport = async (kind: "csv" | "pdf") => {
+    try {
+      if (kind === "csv") await api.downloadWaiversCsv(exportParams);
+      else await api.downloadWaiversPdf(exportParams);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("toast.genericError"));
+    }
+  };
 
   const clearSelection = () => setSelectedIds(new Set());
 
@@ -331,12 +496,136 @@ export function WaiversPage() {
   };
 
   const totalRows = waivers.data?.length ?? 0;
+  const historyRow = (waivers.data ?? []).find((row) => row.id === historyId);
+  const historyRunsList = historyRuns.data?.items ?? [];
+  const historyResultRun =
+    historyRunsList.find((item) => item.status === "completed") ??
+    historyRunsList.find((item) => item.status === "failed");
+  const historyJobTo = historyResultRun
+    ? `/reports?run=${historyResultRun.id}&focus=checks`
+    : historyRow?.job_id != null
+      ? `/jobs?job=${historyRow.job_id}`
+      : "";
 
   return (
     <>
       <PageHeader title={t("waivers.title")} description={t("waivers.description")} />
 
-      <Panel title={t("waivers.list")} noPadding>
+      <Panel
+        title={t("waivers.list")}
+        noPadding
+        toolbar={
+          <>
+            <Button variant="secondary" className="pf-btn--sm" type="button" onClick={() => void downloadExport("csv")}>
+              {t("waivers.exportCsv")}
+            </Button>
+            <Button variant="secondary" className="pf-btn--sm" type="button" onClick={() => void downloadExport("pdf")}>
+              {t("waivers.exportPdf")}
+            </Button>
+            {canOperate ? (
+              <Button className="pf-btn--sm" type="button" onClick={() => setShowCreate((open) => !open)}>
+                {t("waivers.create")}
+              </Button>
+            ) : null}
+          </>
+        }
+      >
+        {showCreate && canOperate ? (
+        <div className="pf-filters">
+          <div className="pf-form__row">
+            <div className="pf-form__group">
+              <label htmlFor="waiver-profile">{t("waivers.profile")}</label>
+              <select
+                id="waiver-profile"
+                className="pf-select"
+                value={draft.profileId}
+                onChange={(e) => setDraft({ ...draft, profileId: e.target.value })}
+              >
+                <option value="">{t("waivers.chooseProfile")}</option>
+                {profiles.data?.map((profile) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.profile_name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="pf-form__group">
+              <label htmlFor="waiver-expires">{t("waivers.expires")}</label>
+              <input
+                id="waiver-expires"
+                className="pf-input"
+                type="date"
+                value={draft.expires}
+                onChange={(e) => setDraft({ ...draft, expires: e.target.value })}
+              />
+            </div>
+          </div>
+          <div className="pf-form__group">
+            <label htmlFor="waiver-rules">{t("waivers.rules")}</label>
+            <textarea
+              id="waiver-rules"
+              className="pf-input"
+              rows={4}
+              value={draft.rules}
+              placeholder={t("waivers.rulesPlaceholder")}
+              onChange={(e) => setDraft({ ...draft, rules: e.target.value })}
+            />
+            <p className="pf-form__hint">{t("waivers.rulesHint")}</p>
+          </div>
+          <div className="pf-form__row">
+            <div className="pf-form__group">
+              <label htmlFor="waiver-site">{t("waivers.site")}</label>
+              <input
+                id="waiver-site"
+                className="pf-input"
+                value={draft.site}
+                onChange={(e) => setDraft({ ...draft, site: e.target.value })}
+              />
+            </div>
+            <div className="pf-form__group">
+              <label htmlFor="waiver-environment">{t("waivers.environment")}</label>
+              <input
+                id="waiver-environment"
+                className="pf-input"
+                value={draft.environment}
+                onChange={(e) => setDraft({ ...draft, environment: e.target.value })}
+              />
+            </div>
+            <div className="pf-form__group">
+              <label htmlFor="waiver-tag">{t("waivers.tag")}</label>
+              <input
+                id="waiver-tag"
+                className="pf-input"
+                value={draft.tag}
+                onChange={(e) => setDraft({ ...draft, tag: e.target.value })}
+              />
+            </div>
+          </div>
+          <div className="pf-form__group">
+            <label htmlFor="waiver-reason">{t("waivers.reason")}</label>
+            <textarea
+              id="waiver-reason"
+              className="pf-input"
+              rows={2}
+              value={draft.reason}
+              onChange={(e) => setDraft({ ...draft, reason: e.target.value })}
+            />
+          </div>
+          <div className="pf-form__group">
+            <label htmlFor="waiver-ticket">{t("waivers.changeTicket")}</label>
+            <input
+              id="waiver-ticket"
+              className="pf-input"
+              value={draft.ticket}
+              placeholder={t("waivers.changeTicketPlaceholder")}
+              onChange={(e) => setDraft({ ...draft, ticket: e.target.value })}
+            />
+          </div>
+          <Button className="pf-btn--sm" type="button" onClick={submitCreate} loading={createMutation.isPending}>
+            {t("common.save")}
+          </Button>
+        </div>
+        ) : null}
         <div className="pf-filters">
           <div className="pf-filters__grid pf-filters__grid--waivers">
             <div className="pf-filters__group">
@@ -518,7 +807,7 @@ export function WaiversPage() {
                 {filteredRows.map((row: ComplianceWaiver) => {
                   const isPending = row.status === "pending" && row.is_active;
                   return (
-                    <tr key={row.id}>
+                    <tr key={row.id} className={historyId === row.id ? "pf-table__row--selected" : undefined}>
                       {canApprove ? (
                         <td className="pf-table__check">
                           {isPending ? (
@@ -533,7 +822,7 @@ export function WaiversPage() {
                           ) : null}
                         </td>
                       ) : null}
-                      <td className="pf-table__mono">{row.rule_tech_name}</td>
+                      <td className="pf-table__mono">{waiverRules(row).join(", ")}</td>
                       <td>{profileLabel.get(row.profile_id) ?? `#${row.profile_id}`}</td>
                       <td className="pf-table__mono">
                         {row.host_id != null
@@ -613,15 +902,36 @@ export function WaiversPage() {
                             </Button>
                           )}
                           {canApprove && row.status === "approved" && row.is_active && (
-                            <Button
-                              variant="danger-secondary"
-                              className="pf-btn--sm"
-                              onClick={() => revokeMutation.mutate(row.id)}
-                              disabled={revokeMutation.isPending}
-                            >
-                              {t("waivers.revoke")}
-                            </Button>
+                            <>
+                              <Button
+                                variant="secondary"
+                                className="pf-btn--sm"
+                                onClick={() => void handleRenew(row)}
+                                disabled={renewMutation.isPending}
+                              >
+                                {t("waivers.renew")}
+                              </Button>
+                              <Button
+                                variant="danger-secondary"
+                                className="pf-btn--sm"
+                                onClick={() => revokeMutation.mutate(row.id)}
+                                disabled={revokeMutation.isPending}
+                              >
+                                {t("waivers.revoke")}
+                              </Button>
+                            </>
                           )}
+                          <Button
+                            variant="secondary"
+                            className="pf-btn--sm"
+                            aria-pressed={historyId === row.id}
+                            onClick={() => {
+                              setOpenCheck(null);
+                              setHistoryId(historyId === row.id ? null : row.id);
+                            }}
+                          >
+                            {t("waivers.history")}
+                          </Button>
                           {canDelete ? (
                             <Button
                               variant="danger-secondary"
@@ -642,6 +952,119 @@ export function WaiversPage() {
           </div>
         )}
       </Panel>
+      {historyId != null && historyRow ? (
+        <Panel title={t("waivers.history")}>
+          <div className="pf-waiver-history__subject">
+            <div className="pf-waiver-history__facts">
+              <Link className="pf-waiver-history__fact" to={`/profiles?id=${historyRow.profile_id}`}>
+                <span className="pf-waiver-history__kicker">{t("waivers.profile")}</span>
+                <span className="pf-waiver-history__fact-name">
+                  {profileLabel.get(historyRow.profile_id) ?? `#${historyRow.profile_id}`}
+                </span>
+              </Link>
+              {historyRow.job_id != null ? (
+                <Link className="pf-waiver-history__fact" to={historyJobTo}>
+                  <span className="pf-waiver-history__kicker">{t("scheduledReports.job")}</span>
+                  <span className="pf-waiver-history__fact-name">
+                    {historyJobs.data?.find((job) => job.id === historyRow.job_id)?.name ??
+                      `#${historyRow.job_id}`}
+                  </span>
+                </Link>
+              ) : null}
+            </div>
+            {historyProfileRules.isLoading ? (
+              <Spinner />
+            ) : historyProfileRules.isError ? (
+              <p className="pf-waiver-history__missing">
+                {(historyProfileRules.error as Error).message}
+              </p>
+            ) : (
+              <div className="pf-profile-rules">
+                {waiverRules(historyRow).map((name, index) => {
+                  const rule = findProfileRule(historyProfileRules.data, name);
+                  const expanded = openCheck === name;
+                  const displayName = rule ? profileRuleDisplayName(rule) : name;
+                  const canExpand = Boolean(rule && hasProfileRuleMetadata(rule));
+                  return (
+                    <div
+                      key={name}
+                      className={`pf-profile-rule${expanded ? " pf-profile-rule--expanded" : ""}`}
+                    >
+                      <div className="pf-profile-rule__head">
+                        <button
+                          type="button"
+                          className="pf-profile-rule__toggle pf-profile-rule__toggle--lead"
+                          onClick={() => setOpenCheck(expanded ? null : name)}
+                          aria-expanded={expanded}
+                          disabled={!canExpand}
+                        >
+                          <span className="pf-profile-rule__chevron" aria-hidden />
+                          <span className="pf-profile-rule__number">{index + 1}</span>
+                          <span className="pf-profile-rule__title">{displayName}</span>
+                        </button>
+                        <span className="pf-profile-rule__tags">
+                          {name !== displayName ? (
+                            <span className="pf-profile-rule__id pf-table__mono">{name}</span>
+                          ) : null}
+                          {rule ? <ProfileRuleSeverityChip rule={rule} /> : null}
+                        </span>
+                      </div>
+                      {!rule ? (
+                        <p className="pf-waiver-history__missing">{t("waivers.historyCheckMissing")}</p>
+                      ) : null}
+                      {expanded && rule ? (
+                        <div className="pf-profile-rule__body">
+                          <ProfileRuleMetadata
+                            rule={rule}
+                            labels={{
+                              description: t("profiles.ruleDescription"),
+                              risk: t("profiles.ruleRisk"),
+                              location: t("profiles.ruleLocation"),
+                              backupPaths: t("profiles.ruleBackupPaths"),
+                              scapRuleId: t("profiles.scapRuleId"),
+                            }}
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          {history.isLoading ? (
+            <Spinner />
+          ) : history.data?.length ? (
+            <ol className="pf-waiver-history">
+              {history.data.map((item) => {
+                const kind = historyKind(item.action);
+                const actionKey = `waivers.historyAction.${item.action.replace(/^waiver\./, "")}`;
+                const actionLabel = t(actionKey);
+                const detail = historyDetail(item, (value) => new Date(value).toLocaleString(dateLocale));
+                return (
+                  <li key={item.id} className="pf-waiver-history__item">
+                    <span className={`pf-waiver-history__dot pf-waiver-history__dot--${kind}`} aria-hidden />
+                    <div className="pf-waiver-history__body">
+                      <div className="pf-waiver-history__head">
+                        <Badge variant={kind}>{actionLabel === actionKey ? item.action : actionLabel}</Badge>
+                        <span className="pf-waiver-history__meta">
+                          <span className="pf-waiver-history__actor">{item.actor_username}</span>
+                          <time className="pf-waiver-history__time" dateTime={item.created_at}>
+                            {new Date(item.created_at).toLocaleString(dateLocale)}
+                          </time>
+                        </span>
+                      </div>
+                      {detail ? <p className="pf-waiver-history__detail">{detail}</p> : null}
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          ) : (
+            <p className="pf-waiver-history__empty">{t("waivers.historyEmpty")}</p>
+          )}
+        </Panel>
+      ) : null}
     </>
   );
 }

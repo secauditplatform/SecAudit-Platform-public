@@ -22,6 +22,8 @@ export type ConfirmOptions = {
   confirmLabel?: string;
   cancelLabel?: string;
   icon?: ReactNode;
+  /** Rich body under the message, e.g. a summary of what the launch will do. */
+  content?: ReactNode;
 };
 
 export type ConfirmChoice = {
@@ -119,7 +121,10 @@ function ConfirmDialogView({
           </div>
         </header>
         <div className="pf-login-body pf-login-body--confirm">
-          <div className={alertClass(variant)}>{request.message}</div>
+          <div className={`${alertClass(variant)}${request.content ? " pf-confirm-message--start" : ""}`}>
+            {request.message}
+          </div>
+          {request.content}
           <div className="pf-confirm-actions">
             <Button
               variant={variant === "danger" ? "link-danger" : "primary"}

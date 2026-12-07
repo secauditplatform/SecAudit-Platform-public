@@ -38,6 +38,7 @@ from app.schemas import (
     ProfilesCatalogSyncStatus,
 )
 from app.services.scap import preview_xccdf_profiles_from_uploads
+from app.services.upload_limits import read_upload_limited
 from app.services.profiles import (
     ProfileActiveRunsError,
     ProfileDependencyError,
@@ -351,7 +352,7 @@ async def preview_scap_profiles(
 ) -> list[ScapProfilePreview]:
     uploads: list[tuple[str, bytes]] = []
     for upload in files:
-        uploads.append((upload.filename or "file", await upload.read()))
+        uploads.append((upload.filename or "file", await read_upload_limited(upload)))
     profiles = preview_xccdf_profiles_from_uploads(uploads)
     return [ScapProfilePreview.model_validate(item) for item in profiles]
 
@@ -695,7 +696,7 @@ async def upload_check_scripts(
     user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
 ) -> list[CheckScriptRead]:
     uploads = [
-        (upload.filename or "script", await upload.read()) for upload in files
+        (upload.filename or "script", await read_upload_limited(upload)) for upload in files
     ]
     try:
         scripts = await profile_service.add_check_scripts(
@@ -833,7 +834,7 @@ async def import_profile_upload(
 ) -> ProfileRead:
     uploads: list[tuple[str, bytes]] = []
     for upload in files:
-        content = await upload.read()
+        content = await read_upload_limited(upload)
         filename = upload.filename or "file"
         uploads.append((filename, content))
 
@@ -841,7 +842,7 @@ async def import_profile_upload(
     if compliance_playbook is not None and compliance_playbook.filename:
         compliance_payload = (
             compliance_playbook.filename,
-            await compliance_playbook.read(),
+            await read_upload_limited(compliance_playbook),
         )
 
     try:

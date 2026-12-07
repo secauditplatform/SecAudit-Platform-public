@@ -9,6 +9,7 @@ x-redis-sentinel: &redis-sentinel
 services:
   postgres:
     image: postgres:16-alpine
+    entrypoint: ["sh", "/pitr-entrypoint.sh"]
     environment:
       POSTGRES_DB: secaudit
       POSTGRES_USER: secaudit
@@ -17,6 +18,8 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - postgres_wal:/var/lib/postgresql/wal_archive
+      - ./infra/postgres/pitr-entrypoint.sh:/pitr-entrypoint.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U secaudit -d secaudit"]
       interval: 5s
@@ -412,6 +415,7 @@ services:
 
 volumes:
   postgres_data:
+  postgres_wal:
   frontend_node_modules:
   profiles_data:
   tempo_data:

@@ -48,6 +48,7 @@ RUN apk add --no-cache curl \
     && touch /tmp/nginx/nginx.pid \
     && chown secaudit:secaudit /tmp/nginx/nginx.pid
 COPY nginx.conf /etc/nginx/nginx.conf
+COPY nginx-security-headers.conf /etc/nginx/security-headers.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 USER 1000:1000
 EXPOSE 8080

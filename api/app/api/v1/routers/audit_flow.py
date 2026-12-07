@@ -52,7 +52,13 @@ from app.services.audit_flow import (
 from app.services.audit_log import log_audit_event
 from app.services.dispatch import commit_and_try_dispatch, enqueue_run_dispatch
 from app.services.task_outbox import try_dispatch_outbox_immediate
-from app.services.object_rbac import apply_audit_flow_scope, apply_owner_scope, assert_can_access, assign_owner
+from app.services.object_rbac import (
+    apply_audit_flow_scope,
+    apply_owner_scope,
+    assert_audit_flow_run_access,
+    assert_can_access,
+    assign_owner,
+)
 from app.services.scan_limits import resolve_max_cidr_prefix_len
 from secaudit_core.audit_flow_scope import normalize_inventory_scope
 from secaudit_core.audit_flow_state import (
@@ -178,7 +184,7 @@ async def get_audit_flow_run(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     payload = await present_run(db, run)
     await db.commit()
     payload["progress"] = get_audit_flow_progress(settings.redis_url, run_id)
@@ -194,7 +200,7 @@ async def get_audit_flow_run_logs(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     client = async_redis(settings.redis_url, settings=settings)
     try:
         raw = await client.lrange(f"audit_flow_run_logs:{run_id}", 0, 499)
@@ -218,7 +224,7 @@ async def cancel_audit_flow_run(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     if run.status in {AuditFlowStatus.PENDING, AuditFlowStatus.SCANNING, AuditFlowStatus.RUNNING}:
         run.status = AuditFlowStatus.CANCELLED
         run.finished_at = datetime.now(UTC)
@@ -239,7 +245,7 @@ async def patch_audit_flow_hosts(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     if run.status not in EDITABLE_STATUSES:
         raise HTTPException(status_code=409, detail="Hosts can only be edited after the scan finishes")
     by_id = {h.id: h for h in run.hosts}
@@ -318,7 +324,7 @@ async def add_audit_flow_credential(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     if run.status not in EDITABLE_STATUSES:
         raise HTTPException(status_code=409, detail="Credentials can only be added after the scan finishes")
     if len(run.credentials) >= 20:
@@ -384,7 +390,7 @@ async def add_audit_flow_catalog_credential(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     if run.status not in EDITABLE_STATUSES:
         raise HTTPException(status_code=409, detail="Credentials can only be added after the scan finishes")
     cat = await db.get(Credential, data.credential_id)
@@ -448,7 +454,7 @@ async def reprobe_audit_flow(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     if run.status not in EDITABLE_STATUSES:
         raise HTTPException(status_code=409, detail="Hosts can only be re-probed after the scan finishes")
     payload = data or AuditFlowReprobe()
@@ -492,7 +498,7 @@ async def execute_audit_flow(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     try:
         run, outbox_ids = await execute_run(db, user, run)
     except ValueError as exc:
@@ -531,7 +537,7 @@ async def delete_audit_flow_run(
     run = await load_run(db, run_id)
     if not run:
         raise HTTPException(status_code=404, detail="AuditFlow run not found")
-    assert_can_access(user, run.owner_sub)
+    await assert_audit_flow_run_access(db, user, run_id)
     await delete_run_artifacts(db, run)
     await db.delete(run)
     await db.commit()

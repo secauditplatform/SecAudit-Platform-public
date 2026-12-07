@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { AuditorRouteGuard } from "../auth/AuditorRouteGuard";
 import { useAuth } from "../auth/AuthProvider";
@@ -6,6 +6,7 @@ import { Breadcrumbs } from "./Breadcrumbs";
 import { GlobalSearch } from "./GlobalSearch";
 import { ScrollToTop, scrollAppToTop } from "./ScrollToTop";
 import { SettingsPanel } from "./SettingsPanel";
+import { Spinner } from "./ui/Spinner";
 import { APP_REPO_URL, APP_VERSION } from "../constants/version";
 import { useTranslation } from "../i18n/I18nProvider";
 import {
@@ -210,7 +211,9 @@ export function Layout() {
           <div className="pf-main__inner">
             <Breadcrumbs />
             <AuditorRouteGuard>
-              <Outlet />
+              <Suspense fallback={<Spinner />}>
+                <Outlet />
+              </Suspense>
             </AuditorRouteGuard>
           </div>
         </main>

@@ -895,6 +895,16 @@ export function ReportsRunsPanel({
                     <Badge variant={checkStatusVariant(run.status)}>
                       {runStatusLabel(t, run.status)}
                     </Badge>
+                    {run.approval?.status === "pending" ? (
+                      <>
+                        {" "}
+                        <Badge variant="warning">
+                          {run.approval.kind === "rollback"
+                            ? t("remediation.approvalRollbackPending")
+                            : t("remediation.approvalPending")}
+                        </Badge>
+                      </>
+                    ) : null}
                   </td>
                   <td>
                     {run.started_at

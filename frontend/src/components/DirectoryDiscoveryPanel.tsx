@@ -24,7 +24,7 @@ const EMPTY_FORM: DirectoryForm = {
   port: 389,
   use_ssl: false,
   start_tls: true,
-  verify_tls: false,
+  verify_tls: true,
   base_dn: "",
   bind_dn: "",
   bind_password: "",

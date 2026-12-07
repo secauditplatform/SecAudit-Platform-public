@@ -114,6 +114,7 @@ async def _probe_all(
 ) -> SnmpProbeReport:
     report = SnmpProbeReport(hits=[])
     semaphore = asyncio.Semaphore(_CONCURRENCY)
+    engine = SnmpEngine()
 
     async def one(ip: str) -> None:
         if cancelled and cancelled():
@@ -122,6 +123,7 @@ async def _probe_all(
             if cancelled and cancelled():
                 raise ScanCancelledError()
             outcome, identity = await _probe_one(
+                engine,
                 ip,
                 version=version,
                 port=port,
@@ -139,11 +141,15 @@ async def _probe_all(
         else:
             report.timeouts += 1
 
-    await asyncio.gather(*(one(ip) for ip in addresses))
-    return report
+    try:
+        await asyncio.gather(*(one(ip) for ip in addresses))
+        return report
+    finally:
+        engine.close_dispatcher()
 
 
 async def _probe_one(
+    engine: SnmpEngine,
     ip: str,
     *,
     version: str,
@@ -155,7 +161,6 @@ async def _probe_one(
     priv_protocol: str | None,
     priv_key: str | None,
 ) -> tuple[str, SnmpIdentity | None]:
-    engine = SnmpEngine()
     try:
         target = await _target(ip, port)
         auth = _auth_data(
@@ -178,8 +183,6 @@ async def _probe_one(
         raise
     except Exception:
         return "timeout", None
-    finally:
-        engine.close_dispatcher()
 
     if error_indication:
         text = str(error_indication).lower()

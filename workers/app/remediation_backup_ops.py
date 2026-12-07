@@ -149,7 +149,12 @@ def restore_host_via_script(
     package_dir: Path,
     execute_script,
 ) -> list[dict]:
-    """Run remediation_restore with SECAUDIT_BACKUP_B64 from stored script_stdout artifact."""
+    """Run remediation_restore for this host.
+
+    With a stored script_stdout artifact it is replayed via SECAUDIT_BACKUP_B64.
+    Catalog restore scripts are self-sufficient otherwise: they read the journal
+    the remediation script left on the host, so a missing artifact is not a skip.
+    """
     _backup, restore_script = resolve_backup_restore_scripts(
         db, profile_id=job.profile_id, execution_type=job.execution_type
     )
@@ -167,10 +172,18 @@ def restore_host_via_script(
         .scalars()
         .all()
     )
-    if not artifacts:
-        return [{"host_id": host.id, "status": "skip", "message": "No backup artifacts"}]
 
     results: list[dict] = []
+    if not artifacts:
+        try:
+            execute_script(restore_script)
+            results.append({"host_id": host.id, "status": "ok", "restored_from": "host_journal"})
+        except Exception as exc:
+            results.append(
+                {"host_id": host.id, "status": "error", "message": str(exc)[:300]}
+            )
+        return results
+
     for artifact in artifacts:
         try:
             content = load_backup_bytes(

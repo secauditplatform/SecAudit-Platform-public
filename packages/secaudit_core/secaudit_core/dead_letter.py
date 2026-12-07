@@ -67,7 +67,7 @@ def record_dead_letter(
         kwargs_json=_serialize_json(safe_kwargs) if safe_kwargs else None,
         exception_type=type(exc).__name__,
         exception_message=redact_sensitive(str(exc))[:4000],
-        traceback_text=(traceback_text or "")[:16000] or None,
+        traceback_text=(redact_sensitive(traceback_text or "")[:16000] or None),
         retry_count=retry_count,
         status=DeadLetterStatus.PENDING,
     )

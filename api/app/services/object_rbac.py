@@ -14,7 +14,6 @@ from app.core.config import settings
 from secaudit_core.access_scope import AccessScope
 from secaudit_core.enums import UserRole
 from secaudit_core.object_rbac import (
-    applies_engineer_scope,
     can_access_owned_resource,
     ownership_sub_for_create,
 )
@@ -70,6 +69,36 @@ def apply_job_scope(stmt: Select[tuple[T]], user: AuthUser) -> Select[tuple[T]]:
     return stmt.where(Job.id.not_in(outside))
 
 
+def apply_job_template_scope(stmt: Select[tuple[T]], user: AuthUser) -> Select[tuple[T]]:
+    """Hide a job template that targets any host outside the operator's scope.
+
+    Dynamic-filter templates have no host links and stay visible — same as jobs.
+    """
+    if operator_scope(user) is None:
+        return stmt
+    from app.models import Host, JobTemplate, JobTemplateHost
+
+    visible = apply_host_scope(select(Host.id), user)
+    outside = select(JobTemplateHost.template_id).where(JobTemplateHost.host_id.not_in(visible))
+    return stmt.where(JobTemplate.id.not_in(outside))
+
+
+async def assert_job_template_in_scope(
+    db: AsyncSession, user: AuthUser, template_id: int, *, detail: str = "Job template not found"
+) -> None:
+    if operator_scope(user) is None:
+        return
+    from app.models import JobTemplate
+
+    found = await db.execute(
+        apply_job_template_scope(
+            select(JobTemplate.id).where(JobTemplate.id == template_id), user
+        )
+    )
+    if found.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail=detail)
+
+
 def apply_audit_flow_scope(stmt: Select[tuple[T]], user: AuthUser) -> Select[tuple[T]]:
     if operator_scope(user) is None:
         return stmt
@@ -118,8 +147,7 @@ def apply_waiver_scope(stmt: Select[tuple[T]], user: AuthUser) -> Select[tuple[T
 
 
 def apply_owner_scope(stmt: Select[tuple[T]], column: InstrumentedAttribute, user: AuthUser) -> Select[tuple[T]]:
-    if applies_engineer_scope(user.roles, enabled=rbac_enabled()):
-        stmt = stmt.where(column == user.sub)
+    del column, user
     return stmt
 
 
@@ -140,15 +168,7 @@ def apply_credential_list_scope(stmt: Select[tuple[T]], user: AuthUser) -> Selec
             or_(Credential.id.in_(linked_host), Credential.id.in_(linked_table), Credential.owner_sub == user.sub)
         )
 
-    if not applies_engineer_scope(user.roles, enabled=rbac_enabled()):
-        return stmt
-
-    shared_ids = (
-        select(Host.credential_id)
-        .where(Host.owner_sub == user.sub, Host.credential_id.isnot(None))
-        .distinct()
-    )
-    return stmt.where(or_(Credential.owner_sub == user.sub, Credential.id.in_(shared_ids)))
+    return stmt
 
 
 async def assert_host_visible(db: AsyncSession, user: AuthUser, host, *, detail: str = "Host not found") -> None:
@@ -201,21 +221,7 @@ async def assert_credential_visible(db: AsyncSession, user: AuthUser, credential
             return credential
         raise HTTPException(status_code=404, detail="Credential not found")
 
-    if not applies_engineer_scope(user.roles, enabled=rbac_enabled()):
-        return credential
-
-    if credential.owner_sub == user.sub:
-        return credential
-
-    linked = await db.execute(
-        select(Host.id)
-        .where(Host.credential_id == credential_id, Host.owner_sub == user.sub)
-        .limit(1)
-    )
-    if linked.scalar_one_or_none() is not None:
-        return credential
-
-    raise HTTPException(status_code=404, detail="Credential not found")
+    return credential
 
 
 def assign_owner(obj: object, user: AuthUser) -> None:
@@ -224,20 +230,15 @@ def assign_owner(obj: object, user: AuthUser) -> None:
 
 
 def assign_notification_channel_owner(channel: object, user: AuthUser) -> None:
-    """Engineers own personal channels; admin/operator channels are platform-wide (owner_sub NULL)."""
-    if not hasattr(channel, "owner_sub"):
-        return
-    if applies_engineer_scope(user.roles, enabled=rbac_enabled()):
-        channel.owner_sub = ownership_sub_for_create(user.sub)  # type: ignore[attr-defined]
+    """Channels are platform-wide. The removed engineer role no longer claims them."""
+    del channel, user
 
 
 def assign_host_target_scope(obj: object, user: AuthUser) -> None:
-    """Persist whether dynamic host targeting must stay within the job owner."""
+    """Dynamic host targeting is not limited to the job owner."""
+    del user
     if hasattr(obj, "enforce_host_owner_scope"):
-        obj.enforce_host_owner_scope = applies_engineer_scope(  # type: ignore[attr-defined]
-            user.roles,
-            enabled=rbac_enabled(),
-        )
+        obj.enforce_host_owner_scope = False  # type: ignore[attr-defined]
 
 
 async def assert_hosts_accessible(db, user: AuthUser, host_ids: list[int]) -> None:

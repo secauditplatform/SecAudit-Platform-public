@@ -36,6 +36,7 @@ from app.services.drift import (
     set_job_baseline,
 )
 from app.services.object_rbac import assert_job_access, assert_job_run_access
+from app.services.audit_log import log_audit_event
 from app.services.remediation_workflow import build_remediation_suggestion
 from app.services.report_ux import (
     build_run_package_zip,
@@ -405,6 +406,26 @@ def _artifact_read(row: ReportArtifact) -> ReportArtifactRead:
     )
 
 
+@router.get("/evidence-public-key")
+async def get_evidence_public_key(
+    user: AuthUser = Depends(require_reports),
+) -> Response:
+    """Evidence Pack signing public key — served separately from the signed ZIP."""
+    from secaudit_core.evidence_signing import load_or_create_private_key, public_key_pem
+
+    try:
+        key = load_or_create_private_key(settings.evidence_signing_key_path)
+        return Response(
+            content=public_key_pem(key),
+            media_type="application/x-pem-file",
+            headers={"Content-Disposition": 'attachment; filename="evidence-signing-public.pem"'},
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500, detail="Evidence signing key is unavailable"
+        ) from exc
+
+
 @router.get("/runs/{run_id}/report.pack.zip")
 async def get_run_report_pack(
     run_id: int,
@@ -493,6 +514,7 @@ async def get_run_report_pack(
 
     csv_content, _filename = await fetch_run_csv(db, run_id)
     evidence_run, evidence_waivers, evidence_profile = await load_run_evidence(db, job_run, hosts)
+    signing_failure: list[str] = []
     pack_bytes = build_run_package_zip(
         run_id=run_id,
         html=html,
@@ -503,7 +525,19 @@ async def get_run_report_pack(
         evidence_run=evidence_run,
         evidence_waivers=evidence_waivers,
         evidence_profile=evidence_profile,
+        on_signing_failure=signing_failure.append,
     )
+    if signing_failure:
+        await log_audit_event(
+            db,
+            request,
+            user,
+            action="report.evidence_signing_failed",
+            resource_type="job_run",
+            resource_id=run_id,
+            outcome="failed",
+            metadata={"error": signing_failure[0][:500]},
+        )
     return Response(
         content=pack_bytes,
         media_type="application/zip",

@@ -36,7 +36,31 @@ _MAIN_BASH = re.compile(
     r"(?P<tail>^[ \t]*\})",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
+_ANY_BASH_FN = re.compile(
+    r"(?P<head>^[ \t]*(?:function[ \t]+)?(?:[\w-]+)[ \t]*\(\)[ \t]*\{[ \t]*\n)"
+    r"(?P<body>.*?)"
+    r"(?P<tail>^[ \t]*\})",
+    re.IGNORECASE | re.MULTILINE | re.DOTALL,
+)
 _HELPER_MARK = "secaudit_rule_enabled"
+# Rule-scope proof: per-rule gates and the calls that claim a rule was applied.
+_BASH_GATE = re.compile(r"\bsecaudit_rule_enabled\s+[\"']?([\w.-]+)")
+_BASH_LOOP_GATE = re.compile(
+    r"\bfor\s+(\w+)\s+in\s+(\d[\d\s]*);\s*do\b(?:(?!\bdone\b).)*?\bsecaudit_rule_enabled\s+[\"']?\$\1\b",
+    re.DOTALL,
+)
+# [\w-]+done never matches the loop keyword, so a following word is a real report argument.
+_BASH_APPLIED = re.compile(
+    r"\b[\w-]+done[ \t]+[\"']?([\w.-]+)"
+    r"|\bsec_audit_rule_end[ \t]+[\"']?([\w.-]+)"
+    r"|\b[\w-]*finish[ \t]+[\"']?([\w.-]+)[ \t]+done\b"
+)
+_PS_GATE = re.compile(r"Test-SecAuditRuleEnabled\s+-Id\s+[\"']?([\w.-]+)", re.IGNORECASE)
+# Every -Id mention outside a gate: a queued value is applied even if only reported.
+_PS_APPLIED = re.compile(r"-Id\s+[\"']?([\w.-]+)", re.IGNORECASE)
+_PY_GATE = re.compile(r"(?<!def )\bsecaudit_rule_enabled\(\s*[\"']?([\w.-]+)")
+# Only literal rule numbers count: a variable argument (num) is gated where its function is called.
+_PY_APPLIED = re.compile(r"(?<!def )\b[\w-]*(?:done|applied)\(\s*[\"']?(RULE\d+|\d+)")
 
 _BASH_HELPER = r'''
 # --- SecAudit rule allowlist (SECAUDIT_RULES / SECAUDIT_REMEDIATE_RULES) ---
@@ -68,12 +92,15 @@ function Test-SecAuditRuleEnabled {
     $raw = $env:SECAUDIT_RULES
     if ([string]::IsNullOrWhiteSpace($raw)) { $raw = $env:SECAUDIT_REMEDIATE_RULES }
     if ([string]::IsNullOrWhiteSpace($raw)) { return $true }
-    $want = $Id.Trim().ToUpperInvariant()
-    if ($want -match '^RULE0*(\d+)$') { $want = "RULE$([int]$Matches[1])" }
+    $want = ([string]$Id).Trim().ToUpperInvariant()
+    # $Matches stays null after the collectors run, and indexing it aborts the audit.
+    $ruleMatch = [regex]::Match($want, '^RULE0*(\d+)$')
+    if ($ruleMatch.Success) { $want = "RULE$([int]$ruleMatch.Groups[1].Value)" }
     foreach ($token in ($raw -split ',')) {
         $t = $token.Trim().ToUpperInvariant()
         if ([string]::IsNullOrWhiteSpace($t)) { continue }
-        if ($t -match '^RULE0*(\d+)$') { $t = "RULE$([int]$Matches[1])" }
+        $ruleMatch = [regex]::Match($t, '^RULE0*(\d+)$')
+        if ($ruleMatch.Success) { $t = "RULE$([int]$ruleMatch.Groups[1].Value)" }
         if ($t -eq $want) { return $true }
     }
     return $false
@@ -144,10 +171,24 @@ def _ensure_bash_helper(text: str) -> str:
     return "".join(lines[:insert_at]) + "\n" + helper + "".join(lines[insert_at:])
 
 
+# Leading comments and an optional parameter block: param() must stay the first statement.
+_PS_LEADING = re.compile(
+    r"(?:(?:[ \t]*(?:#[^\r\n]*|<#.*?#>)[ \t]*\r?\n)*)(?P<param>[ \t]*param[ \t]*\(.*?\)[ \t]*\r?\n)?",
+    re.DOTALL,
+)
+
+
 def _ensure_ps_helper(text: str) -> str:
     if "Test-SecAuditRuleEnabled" in text:
         return text
-    return _PS_HELPER.lstrip("\n") + "\n" + text
+    helper = _PS_HELPER.lstrip("\n") + "\n"
+    # Pasted above param(), the helper turns the parameter block into an unknown command
+    # and the script silently drops -DryRun.
+    head = _PS_LEADING.match(text)
+    if head and head.group("param"):
+        newline = "\r\n" if "\r\n" in text else "\n"
+        return text[: head.end("param")] + newline + helper + text[head.end("param") :]
+    return helper + text
 
 
 def _ensure_py_helper(text: str) -> str:
@@ -249,31 +290,50 @@ def _subset_bash_rule_comment_blocks(text: str, allowed: set[str]) -> str | None
     return assembled
 
 
-def _subset_bash_main_rule_end(text: str, allowed: set[str]) -> str | None:
-    match = _MAIN_BASH.search(text)
-    if not match or not _RULE_END_CALL.search(match.group("body")):
-        return None
-    body = match.group("body")
-    # Split into statement groups ending with sec_audit_rule_end N
+def _rule_end_groups(body: str, allowed: set[str]) -> tuple[list[str], str]:
+    """Split a function body into statement groups that end with sec_audit_rule_end N."""
     parts: list[str] = []
     buf: list[str] = []
-    kept = 0
     for line in body.splitlines(keepends=True):
         buf.append(line)
         end = _RULE_END_CALL.search(line)
         if end:
-            chunk = "".join(buf)
             if _id_allowed(end.group(1), allowed):
-                parts.append(chunk)
-                kept += 1
+                parts.append("".join(buf))
             buf = []
     # trailing non-rule lines (e.g. blank before closing)
-    trailing = "".join(buf)
+    return parts, "".join(buf)
+
+
+def _subset_bash_main_rule_end(text: str, allowed: set[str]) -> str | None:
+    match = _MAIN_BASH.search(text)
+    if not match or not _RULE_END_CALL.search(match.group("body")):
+        return None
+    parts, trailing = _rule_end_groups(match.group("body"), allowed)
     new_body = "".join(parts) + trailing
-    if kept == 0:
+    if not parts:
         new_body = '    printf "%s\\n" "[secaudit] no selected rules matched script units"\n'
-    rebuilt = text[: match.start("body")] + new_body + text[match.end("body") :]
-    return rebuilt
+    return text[: match.start("body")] + new_body + text[match.end("body") :]
+
+
+def _subset_bash_fn_rule_end(text: str, allowed: set[str]) -> str | None:
+    """Same groups inside section runners: remediation units may live in any function."""
+    out: list[str] = []
+    last = 0
+    hit = False
+    for match in _ANY_BASH_FN.finditer(text):
+        body = match.group("body")
+        if not _RULE_END_CALL.search(body):
+            continue
+        hit = True
+        parts, trailing = _rule_end_groups(body, allowed)
+        # An empty brace group is a bash syntax error: keep a no-op.
+        out.append(text[last : match.start("body")] + ("".join(parts) or "    :\n") + trailing)
+        last = match.end("body")
+    if not hit:
+        return None
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _subset_ps_rule_blocks(text: str, allowed: set[str]) -> str | None:
@@ -334,7 +394,6 @@ def subset_script(
     kind: str = "audit",
 ) -> str:
     """Return script text limited to selected rules, or original when allowlist is open."""
-    del kind  # reserved for future remediation-specific hints
     normalized = normalize_allowed_ids(allowed)
     if normalized is None:
         return text
@@ -354,11 +413,72 @@ def subset_script(
 
     # shell / unknown → bash strategies
     text = _ensure_bash_helper(text)
-    for strategy in (_subset_bash_main_rule_end, _subset_bash_rule_comment_blocks):
+    strategies = [_subset_bash_main_rule_end]
+    if kind == "remediation":
+        strategies.append(_subset_bash_fn_rule_end)
+    strategies.append(_subset_bash_rule_comment_blocks)
+    for strategy in strategies:
         subset = strategy(text, normalized)
         if subset is not None:
             return _ensure_bash_helper(subset)
     return text
+
+
+def _rule_keys(tokens) -> set[str]:
+    """Canonical rule ids: bare number for RULEn, upper-cased otherwise."""
+    keys: set[str] = set()
+    for token in tokens:
+        text = str(token).strip().upper()
+        match = re.fullmatch(r"RULE0*(\d+)", text)
+        keys.add(str(int(match.group(1))) if match else text)
+    return keys
+
+
+def script_isolates_rules(
+    text: str,
+    allowed: set[str] | list[str] | None,
+    *,
+    path: str | Path | None = None,
+) -> bool:
+    """Whether the script shows a rule allowlist limiting it to the selected rules.
+
+    SECAUDIT_REMEDIATE_RULES only reaches a rule through its own gate: section-runner scripts
+    that merely silence their report lines still apply every rule. The assembled script must
+    keep a gate or a rule unit, and every rule it still reports as applied must be selected
+    or gated.
+    """
+    normalized = normalize_allowed_ids(allowed)
+    if normalized is None:
+        return True
+    assembled = subset_script(text, normalized, path=path, kind="remediation")
+    code = "\n".join(
+        line for line in assembled.splitlines() if not line.lstrip().startswith("#")
+    )
+    suffix = Path(path).suffix.lower() if path else ""
+    if suffix == ".ps1":
+        # Comment-based help may quote -Id examples that never run.
+        code = re.sub(r"<#.*?#>", "", code, flags=re.DOTALL)
+        gate_tokens, applied = _PS_GATE.findall(code), _PS_APPLIED.findall(code)
+    elif suffix == ".py":
+        gate_tokens, applied = _PY_GATE.findall(code), _PY_APPLIED.findall(code)
+    else:
+        gate_tokens = _BASH_GATE.findall(code)
+        gate_tokens += [
+            number
+            for match in _BASH_LOOP_GATE.finditer(code)
+            for number in match.group(2).split()
+        ]
+        applied = [a or b or c for a, b, c in _BASH_APPLIED.findall(code)]
+    gates = _rule_keys(gate_tokens)
+    selected = _rule_keys(allowed or [])
+    units = gates or _RULE_END_CALL.search(text) or "SECAUDIT_RULE_BEGIN" in text.upper()
+    return bool(units) and _rule_keys(applied) <= gates | selected
+
+
+def script_file_isolates_rules(script_path: Path, allowed: set[str] | list[str] | None) -> bool:
+    return script_isolates_rules(
+        script_path.read_text(encoding="utf-8", errors="replace"), allowed, path=script_path
+    )
 
 
 def materialize_subset_script(

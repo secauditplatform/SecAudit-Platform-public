@@ -58,6 +58,16 @@ async function errorMessageFromResponse(response: Response): Promise<string> {
   return message;
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function request<T>(path: string, options?: RequestInit, allowRefresh = true): Promise<T> {
   const isFormData = options?.body instanceof FormData;
   const headers = new Headers(options?.headers);
@@ -77,7 +87,7 @@ async function request<T>(path: string, options?: RequestInit, allowRefresh = tr
     return request<T>(path, options, false);
   }
   if (!response.ok) {
-    throw new Error(await errorMessageFromResponse(response));
+    throw new ApiError(response.status, await errorMessageFromResponse(response));
   }
   if (response.status === 204) {
     return undefined as T;
@@ -116,6 +126,7 @@ export interface RemediationFromRunResult {
   baseline_run_id: number | null;
   source_run_id: number;
   source_job_id: number;
+  approval_pending?: boolean;
 }
 
 export interface RemediationWorkflow {
@@ -168,7 +179,7 @@ async function downloadFile(path: string, filename: string, locale?: string): Pr
   const response = await fetch(`${API_BASE}${path}`, { headers });
   if (!response.ok) {
     const detail = await response.text();
-    throw new Error(detail || `HTTP ${response.status}`);
+    throw new ApiError(response.status, detail || `HTTP ${response.status}`);
   }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
@@ -390,6 +401,8 @@ export interface ProfileDetail extends Profile {
   remediation_restore_scripts?: CheckScript[];
 }
 
+export type RemediationRisk = "safe" | "service_restart" | "reboot_required";
+
 export interface ProfileRule {
   num: string | null;
   tech_name: string;
@@ -398,9 +411,11 @@ export interface ProfileRule {
   explanation?: string | null;
   impact?: string | null;
   scope?: string | null;
+  backup_paths?: string[] | null;
   check_script?: string | null;
   scap_rule_id?: string | null;
   criticality?: string | null;
+  remediation_risk?: RemediationRisk | null;
 }
 
 export interface ProfileRuleUpdate {
@@ -408,6 +423,8 @@ export interface ProfileRuleUpdate {
   explanation?: string | null;
   impact?: string | null;
   scope?: string | null;
+  backup_paths?: string | null;
+  remediation_risk?: RemediationRisk | null;
 }
 
 export interface ProfileRuleChangelogEntry {
@@ -518,7 +535,9 @@ export type NotificationEventType =
   | "audit_failed"
   | "finding_failed"
   | "finding_regressed"
-  | "finding_resolved";
+  | "finding_resolved"
+  | "inventory_host_new"
+  | "inventory_port_new";
 
 export interface NotificationChannel {
   id: number;
@@ -545,7 +564,10 @@ export type ScheduledReportDelivery = "email" | "s3";
 export interface ScheduledReport {
   id: number;
   name: string;
-  job_id: number;
+  job_id: number | null;
+  scope_site?: string | null;
+  scope_environment?: string | null;
+  profile_id?: number | null;
   cron_expression: string;
   is_active: boolean;
   report_format: ScheduledReportFormat;
@@ -1018,6 +1040,7 @@ export interface ComplianceWaiver {
   id: number;
   profile_id: number;
   rule_tech_name: string;
+  rule_tech_names?: string[] | null;
   host_id?: number | null;
   job_id?: number | null;
   scope_site?: string | null;
@@ -1037,6 +1060,15 @@ export interface ComplianceWaiver {
   owner_sub?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface WaiverHistoryEntry {
+  id: number;
+  created_at: string;
+  actor_username: string;
+  action: string;
+  outcome: string;
+  metadata_json?: Record<string, unknown> | null;
 }
 
 export interface WaiversBulkActionResult {
@@ -1317,6 +1349,8 @@ export interface RemediationJob {
   remediation_script_id?: number | null;
   execution_type: "ssh" | "winrm" | "python" | "ansible";
   scope?: OperationsScope;
+  // True = dry run: the job reports what it would fix and changes nothing on the host.
+  check_mode: boolean;
   dynamic_filter?: DynamicHostFilter | null;
   cron_expression?: string | null;
   is_scheduled: boolean;
@@ -1329,6 +1363,27 @@ export interface RemediationJob {
   has_webhook_url?: boolean;
 }
 
+export interface RemediationApproval {
+  id: number;
+  kind: "run" | "rollback";
+  status: "pending" | "approved" | "rejected";
+  host_id?: number | null;
+  requested_by: string;
+  requested_at: string;
+  change_ticket?: string | null;
+  decided_by?: string | null;
+  decided_at?: string | null;
+}
+
+export interface RemediationImpact {
+  hosts: number;
+  safe: number;
+  service_restart: number;
+  reboot_required: number;
+  unknown: number;
+  requires_approval: boolean;
+}
+
 export interface RemediationRun {
   id: number;
   remediation_job_id: number;
@@ -1339,6 +1394,7 @@ export interface RemediationRun {
   change_ticket?: string | null;
   backup_status?: string;
   created_at: string;
+  approval?: RemediationApproval | null;
 }
 
 export interface RemediationResult {
@@ -1409,6 +1465,8 @@ export interface SystemHealth {
   components: Record<string, SystemHealthComponent>;
   queues: Record<string, number>;
   retention_days: number;
+  // False = one administrator may run remediation alone and approve their own request.
+  remediation_approval_required: boolean;
 }
 
 export interface AuditMetricPoint {
@@ -1691,11 +1749,17 @@ export interface AagArtifact {
 export const api = {
   health: () => request<{ status: string; app_name: string }>("/health"),
   systemHealth: () => request<SystemHealth>("/health/system"),
-  updateSystemHealthSettings: (payload: { retention_days: number }) =>
-    request<{ retention_days: number }>("/health/system/settings", {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    }),
+  updateSystemHealthSettings: (payload: {
+    retention_days?: number;
+    remediation_approval_required?: boolean;
+  }) =>
+    request<{ retention_days: number; remediation_approval_required: boolean }>(
+      "/health/system/settings",
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      },
+    ),
   exportAuditLogs: (format: "csv" | "json" = "csv") =>
     downloadFile(`/audit-logs/export${buildQuery({ format })}`, `audit-logs.${format}`),
   categories: () => request<Category[]>("/categories"),
@@ -1742,7 +1806,7 @@ export const api = {
     );
     if (!response.ok) {
       const detail = await response.text();
-      throw new Error(detail || `HTTP ${response.status}`);
+      throw new ApiError(response.status, detail || `HTTP ${response.status}`);
     }
     if (!response.body) {
       throw new Error("Streaming response body is empty");
@@ -2045,7 +2109,10 @@ export const api = {
   scheduledReports: () => request<ScheduledReport[]>("/scheduled-reports"),
   createScheduledReport: (data: {
     name: string;
-    job_id: number;
+    job_id?: number | null;
+    scope_site?: string | null;
+    scope_environment?: string | null;
+    profile_id?: number | null;
     cron_expression: string;
     is_active?: boolean;
     report_format?: ScheduledReportFormat;
@@ -2057,7 +2124,10 @@ export const api = {
     id: number,
     data: {
       name?: string;
-      job_id?: number;
+      job_id?: number | null;
+      scope_site?: string | null;
+      scope_environment?: string | null;
+      profile_id?: number | null;
       cron_expression?: string;
       is_active?: boolean;
       report_format?: ScheduledReportFormat;
@@ -2205,15 +2275,25 @@ export const api = {
     params?: ListParams & {
       site?: string;
       environment?: string;
-      tag?: string;
+      tag?: string | string[];
       os_type?: string;
+      platform?: "linux" | "windows" | "unix" | "network";
       criticality?: string;
       active_only?: boolean;
       is_active?: boolean;
       search?: string;
       ids?: number[];
     },
-  ) => request<PaginatedResponse<Host>>(`/hosts${buildQuery({ ...params, ids: params?.ids?.join(",") })}`),
+  ) => {
+    const { tag, ids, ...rest } = params ?? {};
+    const tags = (Array.isArray(tag) ? tag : tag ? tag.split(",") : [])
+      .map((item) => item.trim())
+      .filter(Boolean);
+    const query = new URLSearchParams(buildQuery({ ...rest, ids: ids?.join(",") }).replace(/^\?/, ""));
+    for (const item of tags) query.append("tag", item);
+    const qs = query.toString();
+    return request<PaginatedResponse<Host>>(`/hosts${qs ? `?${qs}` : ""}`);
+  },
   hostsSummary: () => request<HostsSummary>("/hosts/summary"),
   getHost: (id: number) => request<Host>(`/hosts/${id}`),
   hostTags: () => request<{ id: number; name: string; created_at: string }[]>("/hosts/tags"),
@@ -2386,8 +2466,14 @@ export const api = {
       clear_webhook_url?: boolean;
     }
   ) => request<Job>(`/jobs/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
-  jobRuns: (params?: ListParams) =>
-    request<PaginatedResponse<JobRun>>(`/jobs/runs${listQuery(params)}`),
+  jobRuns: (params?: ListParams & { job_id?: number }) =>
+    request<PaginatedResponse<JobRun>>(
+      `/jobs/runs${buildQuery({
+        offset: params?.offset,
+        limit: params?.limit,
+        job_id: params?.job_id,
+      })}`
+    ),
   runJob: (jobId: number) => request<JobRun>(`/jobs/${jobId}/run`, { method: "POST" }),
   getJobRunRerunTargets: (runId: number) =>
     request<JobRunRerunTargets>(`/jobs/runs/${runId}/rerun-targets`),
@@ -2447,6 +2533,7 @@ export const api = {
     rule_tech_names?: string[];
     check_mode?: boolean;
     auto_recheck_failed?: boolean;
+    change_ticket?: string | null;
   }) =>
     request<RemediationFromRunResult>("/remediations/from-run", {
       method: "POST",
@@ -2594,7 +2681,7 @@ export const api = {
     }
     if (!response.ok) {
       const detail = await response.text();
-      throw new Error(detail || `HTTP ${response.status}`);
+      throw new ApiError(response.status, detail || `HTTP ${response.status}`);
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -2633,6 +2720,7 @@ export const api = {
   createWaiver: (data: {
     profile_id: number;
     rule_tech_name: string;
+    rule_tech_names?: string[] | null;
     host_id?: number | null;
     job_id?: number | null;
     scope_site?: string | null;
@@ -2674,6 +2762,16 @@ export const api = {
   reopenWaiver: (id: number) =>
     request<ComplianceWaiver>(`/waivers/${id}/reopen`, { method: "POST" }),
   deleteWaiver: (id: number) => request<void>(`/waivers/${id}`, { method: "DELETE" }),
+  renewWaiver: (id: number, expiresAt: string) =>
+    request<ComplianceWaiver>(`/waivers/${id}/renew`, {
+      method: "POST",
+      body: JSON.stringify({ expires_at: expiresAt }),
+    }),
+  waiverHistory: (id: number) => request<WaiverHistoryEntry[]>(`/waivers/${id}/history`),
+  downloadWaiversCsv: (params?: { profile_id?: number; host_id?: number; status?: string }) =>
+    downloadFile(`/waivers/export.csv${buildQuery(params ?? {})}`, "waivers.csv"),
+  downloadWaiversPdf: (params?: { profile_id?: number; host_id?: number; status?: string }) =>
+    downloadFile(`/waivers/export.pdf${buildQuery(params ?? {})}`, "waivers.pdf"),
   createRemediation: (data: {
     name: string;
     profile_id: number;
@@ -2710,6 +2808,13 @@ export const api = {
     request<RemediationRun>(`/remediations/${jobId}/run`, {
       method: "POST",
       body: JSON.stringify(data ?? {}),
+    }),
+  getRemediationImpact: (jobId: number) =>
+    request<RemediationImpact>(`/remediations/${jobId}/impact`),
+  decideRemediationApproval: (runId: number, data: { approve: boolean; change_ticket?: string | null }) =>
+    request<RemediationRunDetail>(`/remediations/runs/${runId}/approval`, {
+      method: "POST",
+      body: JSON.stringify(data),
     }),
   stopRemediationRun: (runId: number) =>
     request<RemediationRun>(`/remediations/runs/${runId}/stop`, { method: "POST" }),
@@ -2769,7 +2874,7 @@ export const api = {
       body: form,
     });
     if (!response.ok) {
-      throw new Error(await response.text());
+      throw new ApiError(response.status, await response.text());
     }
     return response.json();
   },

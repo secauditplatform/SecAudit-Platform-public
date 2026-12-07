@@ -121,9 +121,6 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
   const templates = useQuery({ queryKey: ["job-templates"], queryFn: api.jobTemplates });
   const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
   const playbooks = useQuery({ queryKey: ["playbooks"], queryFn: () => api.playbooks() });
-  const hosts = useQuery({ queryKey: ["hosts"], queryFn: () => api.hosts({ limit: 200 }) });
-
-  const availableHosts = hosts.data?.items ?? [];
   const hasTemplates = Boolean(templates.data?.length);
   const isEditing = editingId !== null;
   const cronPreview = formatScheduleLabel(buildCronExpression(form.scheduleConfig), scheduleLabels);
@@ -338,7 +335,6 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
               />
             ) : (
               <HostPicker
-                hosts={availableHosts}
                 selectedIds={form.hostIds}
                 onToggle={toggleHost}
                 onSelectAll={(hostIds) => setForm({ ...form, hostIds })}

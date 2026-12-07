@@ -48,20 +48,26 @@ def service_env_from_credential(
     return env
 
 
-def service_script_cli_suffix(env: dict[str, str] | None) -> str:
-    """Deprecated: service passwords must not appear on remote argv.
-
-    Credentials are injected via environment (``shell_export_prefix`` /
-    ``powershell_env_prefix`` / env file). Always returns an empty string.
-    """
-    return ""
-
-
 def shell_export_prefix(env: dict[str, str] | None) -> str:
+    """Build inline ``export`` statements. Prefer ``shell_env_file_body`` over SSH argv."""
     if not env:
         return ""
     exports = [f"export {key}={shlex.quote(value)}" for key, value in env.items()]
     return "; ".join(exports) + "; "
+
+
+def shell_env_file_body(env: dict[str, str] | None) -> str:
+    """Shell env file content (sourced remotely; values never appear on argv)."""
+    if not env:
+        return ""
+    lines = [f"export {key}={shlex.quote(value)}" for key, value in env.items()]
+    return "\n".join(lines) + "\n"
+
+
+def shell_source_env_prefix(env_path: str) -> str:
+    """``set -a; . path; set +a;`` so sourced exports apply to the script."""
+    q_path = shlex.quote(env_path)
+    return f"set -a; . {q_path}; set +a; "
 
 
 def powershell_env_prefix(env: dict[str, str] | None) -> str:

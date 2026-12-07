@@ -15,7 +15,7 @@ from app.schemas import (
     AuditFlowInventoryDriftSummary,
 )
 from app.services.audit_flow import load_run
-from app.services.object_rbac import assert_can_access
+from app.services.object_rbac import assert_audit_flow_run_access
 
 InventoryChange = Literal["appeared", "disappeared", "unchanged", "changed"]
 
@@ -120,11 +120,11 @@ async def fetch_audit_flow_inventory_drift(
     left = await load_run(db, left_run_id)
     if not left:
         raise HTTPException(status_code=404, detail="Left AuditFlow run not found")
-    assert_can_access(user, left.owner_sub)
+    await assert_audit_flow_run_access(db, user, left_run_id)
 
     right = await load_run(db, right_run_id)
     if not right:
         raise HTTPException(status_code=404, detail="Right AuditFlow run not found")
-    assert_can_access(user, right.owner_sub)
+    await assert_audit_flow_run_access(db, user, right_run_id)
 
     return compare_audit_flow_hosts(left, right)

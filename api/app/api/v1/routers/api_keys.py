@@ -102,9 +102,13 @@ async def update_api_key(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="expires_at must be in the future")
         row.expires_at = expires
     if "is_active" in updates and updates["is_active"] is not None:
-        row.is_active = bool(updates["is_active"])
-        if row.is_active and row.revoked_at is not None:
-            row.revoked_at = None
+        want_active = bool(updates["is_active"])
+        if want_active and row.revoked_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot reactivate a revoked API key; create a new key instead",
+            )
+        row.is_active = want_active
     await log_audit_event(
         db,
         request,

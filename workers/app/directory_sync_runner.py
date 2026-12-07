@@ -19,7 +19,8 @@ from secaudit_core.directory_discovery import (
     validate_computer_filter,
 )
 from secaudit_core.models import DirectorySource, DirectorySync, Host, HostTag, HostTagLink, InventoryScanResult, JobStatus
-from secaudit_core.run_state import claim_pending_run, transition_running_run
+from secaudit_core.run_state import claim_pending_run, release_running_run_for_retry, transition_running_run
+from secaudit_core.transient import is_transient_error, reraise_if_transient
 from secaudit_core.secrets import decrypt_secret
 from secaudit_core.settings import SecAuditSettings
 
@@ -82,10 +83,18 @@ def run_directory_sync(sync_id: int, *, database_url: str, settings: SecAuditSet
         with session_local() as db:
             _fail(db, sync_id, str(exc))
         return
-    except Exception:
+    except Exception as exc:
+        message = (str(exc).strip() or "Directory search failed")[:2000]
         with session_local() as db:
-            _fail(db, sync_id, "Directory search failed")
-        return
+            if is_transient_error(exc) and release_running_run_for_retry(db, DirectorySync, sync_id):
+                sync = db.get(DirectorySync, sync_id)
+                if sync is not None:
+                    sync.error_message = message
+                    db.commit()
+                reraise_if_transient(exc)
+                return
+            _fail(db, sync_id, message)
+        raise RuntimeError(message) from exc
 
     computers = discovered.computers
 

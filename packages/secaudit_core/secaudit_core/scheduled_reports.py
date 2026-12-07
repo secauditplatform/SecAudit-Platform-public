@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from secaudit_core.enums import JobStatus, ScheduledReportDelivery, ScheduledReportFormat
-from secaudit_core.models import JobRun, ScheduledReport, ScheduledReportDeliveryAttempt
+from secaudit_core.models import Host, Job, JobHost, JobRun, ScheduledReport, ScheduledReportDeliveryAttempt
 from secaudit_core.reports import (
     fetch_run_report_context_sync,
     render_run_report_html,
@@ -37,6 +37,57 @@ def find_latest_completed_run(db: Session, job_id: int) -> JobRun | None:
         .order_by(JobRun.finished_at.desc().nullslast(), JobRun.id.desc())
         .limit(1)
     ).scalar_one_or_none()
+
+
+def schedule_has_target(schedule: ScheduledReport) -> bool:
+    return bool(
+        schedule.job_id is not None
+        or schedule.scope_site
+        or schedule.scope_environment
+        or schedule.profile_id is not None
+    )
+
+
+def _scoped_completed_runs(schedule: ScheduledReport):
+    stmt = (
+        select(JobRun)
+        .join(Job, JobRun.job_id == Job.id)
+        .where(JobRun.status == JobStatus.COMPLETED)
+    )
+    if schedule.profile_id is not None:
+        stmt = stmt.where(Job.profile_id == schedule.profile_id)
+    if schedule.scope_site or schedule.scope_environment:
+        host_jobs = select(JobHost.job_id).join(Host, Host.id == JobHost.host_id)
+        if schedule.scope_site:
+            host_jobs = host_jobs.where(Host.site == schedule.scope_site)
+        if schedule.scope_environment:
+            host_jobs = host_jobs.where(Host.environment == schedule.scope_environment)
+        stmt = stmt.where(Job.id.in_(host_jobs))
+    return stmt
+
+
+def find_latest_completed_run_for_schedule(db: Session, schedule: ScheduledReport) -> JobRun | None:
+    # A set job_id wins. Site and environment match hosts linked on the job.
+    if schedule.job_id is not None:
+        return find_latest_completed_run(db, schedule.job_id)
+    if not (schedule.scope_site or schedule.scope_environment or schedule.profile_id is not None):
+        return None
+    return db.execute(
+        _scoped_completed_runs(schedule)
+        .order_by(JobRun.finished_at.desc().nullslast(), JobRun.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+
+
+def run_in_schedule(db: Session, schedule: ScheduledReport, job_run: JobRun) -> bool:
+    if schedule.job_id is not None:
+        return job_run.job_id == schedule.job_id
+    if not (schedule.scope_site or schedule.scope_environment or schedule.profile_id is not None):
+        return False
+    found = db.execute(
+        _scoped_completed_runs(schedule).where(JobRun.id == job_run.id).limit(1)
+    ).scalar_one_or_none()
+    return found is not None
 
 
 def build_report_attachments(
@@ -316,12 +367,12 @@ def deliver_scheduled_report(
     job_run: JobRun | None = None
     if target_run_id is not None:
         job_run = db.get(JobRun, target_run_id)
-        if not job_run or job_run.job_id != schedule.job_id:
+        if not job_run or not run_in_schedule(db, schedule, job_run):
             return {"delivered": False, "reason": "run_not_found"}
         if job_run.status != JobStatus.COMPLETED:
             return {"delivered": False, "reason": "run_not_completed"}
     else:
-        job_run = find_latest_completed_run(db, schedule.job_id)
+        job_run = find_latest_completed_run_for_schedule(db, schedule)
         if not job_run:
             return {"delivered": False, "reason": "no_completed_runs"}
 
@@ -353,7 +404,7 @@ def deliver_scheduled_report(
         return {"delivered": False, "reason": "report_context_unavailable"}
 
     _, profile, hosts = context
-    job_name = job_run.job.name if job_run.job else f"Job #{schedule.job_id}"
+    job_name = job_run.job.name if job_run.job else schedule.name
     schedule_locale = (schedule.config_json or {}).get("locale")
     locale_code = str(schedule_locale).strip() if schedule_locale else ""
     attachments = build_report_attachments(

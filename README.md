@@ -26,6 +26,16 @@ It is built for security and infrastructure teams that need a controlled, audita
 - **Security built in** — Keycloak OIDC or local users, object-level RBAC, encrypted credentials, audit trail, and SIEM export.
 - **Production-ready packaging** — develop on lab Compose; deploy with hardened Compose or Helm on your infrastructure.
 
+## What's new in v2.1.0
+
+v2.1.0 keeps a selected remediation inside the rules it was given, and gives the stand one encrypted backup for Windows and Linux.
+
+- **A selected-rule remediation cannot apply every rule** — the launch is refused when the script has no per-rule gate. Ansible still limits the run with tags. The launch dialog shows the host count, service restarts, and reboots before confirm.
+- **Platform backup is the same command on both OSes** — `backup.ps1` and `backup.sh` write one AES-256-GCM archive. The passphrase comes only from `SECAUDIT_BACKUP_PASSPHRASE`. PostgreSQL can be restored to a point in time from the base backup and WAL. The evidence private key stays inside the archive; the public key is copied to `backups/escrow/`.
+- **A rule names the files it changes** — `backup_paths` is the snapshot list (absolute paths and registry keys). Free-text `scope` is not turned into paths.
+- **A scan that already started is not started again** — AuditFlow moves a run to scanning only from pending, so a redelivered task does not repeat the sweep. Directory sync keeps the real error and retries a transient failure. A new directory source verifies TLS when StartTLS is on. Auto-execute opens one compliance job per profile. A later template run can notify on a new host or a new port.
+- **Runs stay inside the scope they were given** — a one-shot Python check does not keep a long-lived interpreter, and an SSH retry is only for an authentication failure. A waiver can name several rules, and a scheduled report can be limited to a site, environment, or profile. Notification delivery is recorded, and host lists page past 200.
+
 ## What's new in v2.0.0
 
 v2.0.0 lets an operator tune a check, run only the rules that matter, and put a host back after remediation.

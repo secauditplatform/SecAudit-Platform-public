@@ -1,6 +1,6 @@
 import asyncio
 
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.core.auth import AuthUser, require_roles
 from app.core.config import settings
@@ -26,7 +26,12 @@ from secaudit_core.celery_observability import (
     queue_depths,
     worker_heartbeat_age_seconds,
 )
-from secaudit_core.runtime_settings import get_job_run_retention_days, set_job_run_retention_days
+from secaudit_core.remediation_approval import approval_required
+from secaudit_core.runtime_settings import (
+    get_job_run_retention_days,
+    set_job_run_retention_days,
+    set_remediation_approval_required,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter()
@@ -80,6 +85,10 @@ def _effective_retention_days() -> int:
     )
 
 
+def _effective_remediation_approval_required() -> bool:
+    return approval_required(settings)
+
+
 @router.get("/health/system", response_model=SystemHealthResponse)
 async def system_health(
     _: AuthUser = Depends(require_roles(UserRole.ADMIN)),
@@ -90,6 +99,7 @@ async def system_health(
     beat_age = await asyncio.to_thread(beat_heartbeat_age_seconds, settings.redis_url)
     depths = await asyncio.to_thread(queue_depths, settings.redis_url)
     retention_days = await asyncio.to_thread(_effective_retention_days)
+    approval_required = await asyncio.to_thread(_effective_remediation_approval_required)
 
     beat_max_age = max(180, int(settings.beat_lock_ttl_seconds) * 3)
     components = {
@@ -112,6 +122,7 @@ async def system_health(
         components=components,
         queues=depths,
         retention_days=retention_days,
+        remediation_approval_required=approval_required,
     )
 
 
@@ -122,19 +133,44 @@ async def update_system_health_settings(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
 ) -> SystemHealthSettingsRead:
-    previous = await asyncio.to_thread(_effective_retention_days)
-    retention_days = await asyncio.to_thread(
-        set_job_run_retention_days,
-        settings.redis_url,
-        payload.retention_days,
+    if payload.retention_days is None and payload.remediation_approval_required is None:
+        raise HTTPException(status_code=400, detail="No settings to update")
+    if payload.retention_days is not None:
+        previous = await asyncio.to_thread(_effective_retention_days)
+        retention_days = await asyncio.to_thread(
+            set_job_run_retention_days,
+            settings.redis_url,
+            payload.retention_days,
+        )
+        await log_audit_event(
+            db,
+            request,
+            user,
+            action="system.retention.update",
+            resource_type="system",
+            resource_id="job_run_retention_days",
+            metadata={"previous": previous, "retention_days": retention_days},
+        )
+    if payload.remediation_approval_required is not None:
+        previous = await asyncio.to_thread(_effective_remediation_approval_required)
+        required = await asyncio.to_thread(
+            set_remediation_approval_required,
+            settings.redis_url,
+            payload.remediation_approval_required,
+        )
+        await log_audit_event(
+            db,
+            request,
+            user,
+            action="system.remediation_approval.update",
+            resource_type="system",
+            resource_id="remediation_approval_required",
+            metadata={"previous": previous, "remediation_approval_required": required},
+        )
+    # Report what is in effect now, including the knob this call did not touch.
+    retention_days = await asyncio.to_thread(_effective_retention_days)
+    approval_required = await asyncio.to_thread(_effective_remediation_approval_required)
+    return SystemHealthSettingsRead(
+        retention_days=retention_days,
+        remediation_approval_required=approval_required,
     )
-    await log_audit_event(
-        db,
-        request,
-        user,
-        action="system.retention.update",
-        resource_type="system",
-        resource_id="job_run_retention_days",
-        metadata={"previous": previous, "retention_days": retention_days},
-    )
-    return SystemHealthSettingsRead(retention_days=retention_days)

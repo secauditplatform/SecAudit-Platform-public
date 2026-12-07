@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import QRCode from "qrcode";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
 import { useTranslation } from "../i18n/I18nProvider";
@@ -39,12 +38,15 @@ export function MfaSettings() {
       setQrDataUrl(null);
       return;
     }
-    void QRCode.toDataURL(otpauthUri, {
-      errorCorrectionLevel: "M",
-      margin: 1,
-      width: 160,
-      color: { dark: "#111827", light: "#ffffff" },
-    })
+    void import("qrcode")
+      .then((mod) =>
+        mod.default.toDataURL(otpauthUri, {
+          errorCorrectionLevel: "M",
+          margin: 1,
+          width: 160,
+          color: { dark: "#111827", light: "#ffffff" },
+        }),
+      )
       .then((url) => {
         if (!cancelled) setQrDataUrl(url);
       })

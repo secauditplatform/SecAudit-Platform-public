@@ -111,7 +111,8 @@ config:
   secretsBackend: "fernet"
   corsOrigins: "https://secaudit.example.com"
   # Pod/ingress CIDR of the frontend proxy; empty disables X-Forwarded-For trust.
-  trustedProxies: ""
+  # Default covers typical cluster pod + service CIDRs — override per cluster.
+  trustedProxies: "10.0.0.0/8,172.16.0.0/12"
   frontendBaseUrl: "https://secaudit.example.com"
   profilesAutoSeed: "false"
   sshStrictHostKeyChecking: "true"
@@ -193,3 +194,20 @@ serviceAccount:
   create: true
   name: ""
   annotations: {}
+
+# Encrypted logical backup of Postgres + the profiles volume + the evidence key.
+# Compose PITR (WAL archive) is separate and always on in docker-compose.yml.
+backup:
+  enabled: false
+  schedule: "0 2 * * *"
+  keepDays: 14
+  # Required when enabled and existingSecret is empty. Do not commit a real passphrase.
+  passphrase: ""
+  existingSecret: ""
+  # pg_basebackup inside the cluster. The database role must be allowed to replicate.
+  pitr: false
+  postgresImage: postgres:16-alpine
+  persistence:
+    size: 50Gi
+    storageClass: ""
+    existingClaim: ""

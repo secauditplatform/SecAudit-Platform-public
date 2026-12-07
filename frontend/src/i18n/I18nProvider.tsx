@@ -1,42 +1,42 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { getLocaleMeta, isLocale, type Locale } from "./locales";
-import { ar } from "./locales/ar";
-import { bn } from "./locales/bn";
-import { de } from "./locales/de";
-import { en } from "./locales/en";
-import { es } from "./locales/es";
-import { fr } from "./locales/fr";
-import { hi } from "./locales/hi";
-import { ja } from "./locales/ja";
-import { ko } from "./locales/ko";
-import { pt } from "./locales/pt";
-import { ru, type TranslationDict } from "./locales/ru";
-import { zh } from "./locales/zh";
+import type { TranslationDict } from "./locales/ru";
 
 export type { Locale };
 
 const STORAGE_KEY = "secaudit_locale";
 
-const dictionaries: Record<Locale, TranslationDict> = {
-  ru,
-  en,
-  zh,
-  es,
-  hi,
-  ar,
-  bn,
-  pt,
-  ja,
-  fr,
-  de,
-  ko,
+const loaders: Record<Locale, () => Promise<TranslationDict>> = {
+  en: () => import("./locales/en").then((mod) => mod.en),
+  ru: () => import("./locales/ru").then((mod) => mod.ru),
+  ar: () => import("./locales/ar").then((mod) => mod.ar),
+  bn: () => import("./locales/bn").then((mod) => mod.bn),
+  zh: () => import("./locales/zh").then((mod) => mod.zh),
+  fr: () => import("./locales/fr").then((mod) => mod.fr),
+  de: () => import("./locales/de").then((mod) => mod.de),
+  hi: () => import("./locales/hi").then((mod) => mod.hi),
+  ja: () => import("./locales/ja").then((mod) => mod.ja),
+  ko: () => import("./locales/ko").then((mod) => mod.ko),
+  pt: () => import("./locales/pt").then((mod) => mod.pt),
+  es: () => import("./locales/es").then((mod) => mod.es),
 };
+
+const dictionaryCache = new Map<Locale, TranslationDict>();
 
 function detectLocale(): Locale {
   const stored = localStorage.getItem(STORAGE_KEY);
   if (isLocale(stored)) return stored;
   // Platform default is English; users can switch via the language picker.
   return "en";
+}
+
+function loadLocale(locale: Locale): Promise<TranslationDict> {
+  const cached = dictionaryCache.get(locale);
+  if (cached) return Promise.resolve(cached);
+  return loaders[locale]().then((dict) => {
+    dictionaryCache.set(locale, dict);
+    return dict;
+  });
 }
 
 type Params = Record<string, string | number>;
@@ -76,9 +76,20 @@ function applyDocumentLocale(locale: Locale) {
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [locale, setLocaleState] = useState<Locale>(detectLocale);
+  const [dict, setDict] = useState<TranslationDict | null>(() => dictionaryCache.get(detectLocale()) ?? null);
 
   useEffect(() => {
     applyDocumentLocale(locale);
+  }, [locale]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadLocale(locale).then((loaded) => {
+      if (!cancelled) setDict(loaded);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [locale]);
 
   const setLocale = useCallback((next: Locale) => {
@@ -88,19 +99,27 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo<I18nContextValue>(() => {
-    const dict = dictionaries[locale];
+    const active = dictionaryCache.get(locale) ?? dict;
     const meta = getLocaleMeta(locale);
     return {
       locale,
       setLocale,
       dateLocale: meta?.dateLocale ?? "en-US",
       t: (key: string, params?: Params) => {
+        if (!active) return key;
+        const en = dictionaryCache.get("en");
+        const ru = dictionaryCache.get("ru");
         const text =
-          getNested(dict, key) ?? getNested(en, key) ?? getNested(ru, key) ?? key;
+          getNested(active, key) ??
+          (en ? getNested(en, key) : undefined) ??
+          (ru ? getNested(ru, key) : undefined) ??
+          key;
         return interpolate(text, params);
       },
     };
-  }, [locale, setLocale]);
+  }, [dict, locale, setLocale]);
+
+  if (!dict) return null;
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
 }

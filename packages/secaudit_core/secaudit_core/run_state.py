@@ -15,12 +15,32 @@ TERMINAL_RUN_STATUSES = frozenset(
 )
 
 
-def claim_pending_run(db: Session, model: Any, run_id: int) -> bool:
+def claim_pending_run(
+    db: Session,
+    model: Any,
+    run_id: int,
+    *,
+    celery_task_id: str | None = None,
+) -> bool:
     """Atomically claim a dispatchable run. Redeliveries return False."""
+    values: dict[str, Any] = {"status": JobStatus.RUNNING, "started_at": datetime.now(UTC)}
+    if celery_task_id:
+        # Same transaction as the claim so worker-lost reconcile can trust it.
+        values["celery_task_id"] = celery_task_id
+    result = db.execute(
+        update(model).where(model.id == run_id, model.status == JobStatus.PENDING).values(**values)
+    )
+    db.commit()
+    db.expire_all()
+    return result.rowcount == 1
+
+
+def rebind_run_task_id(db: Session, model: Any, run_id: int, celery_task_id: str | None) -> bool:
+    """Point a RUNNING run at the task that is executing it right now."""
     result = db.execute(
         update(model)
-        .where(model.id == run_id, model.status == JobStatus.PENDING)
-        .values(status=JobStatus.RUNNING, started_at=datetime.now(UTC))
+        .where(model.id == run_id, model.status == JobStatus.RUNNING)
+        .values(celery_task_id=celery_task_id)
     )
     db.commit()
     db.expire_all()

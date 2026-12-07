@@ -6,6 +6,7 @@ import {
   findProfileRule,
   hasProfileRuleMetadata,
   ProfileRuleMetadata,
+  ProfileRuleRemediationRiskChip,
   ProfileRuleSeverityChip,
   profileRuleDisplayName,
 } from "./ProfileRuleDetail";
@@ -16,6 +17,7 @@ import { Spinner } from "./ui/Spinner";
 import { useConfirm } from "./ui/ConfirmDialog";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { RemediationImpactSummary } from "./RemediationImpactSummary";
 import {
   getProfileRuleSeverityBucket,
   type ProfileSeverityBucket,
@@ -134,6 +136,7 @@ export function RemediationWorkflowPanel({
   const [activeRule, setActiveRule] = useState<string | null>(null);
   const [checkMode, setCheckMode] = useState(false);
   const [autoRecheck, setAutoRecheck] = useState(true);
+  const [changeTicket, setChangeTicket] = useState("");
   const rulesSeededRunRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -261,6 +264,7 @@ export function RemediationWorkflowPanel({
       rule_tech_names?: string[];
       check_mode?: boolean;
       auto_recheck_failed?: boolean;
+      change_ticket?: string | null;
     }) => api.createRemediationFromRun(payload),
     onSuccess: (result) => {
       const next: WorkflowState = {
@@ -278,7 +282,11 @@ export function RemediationWorkflowPanel({
       void queryClient.invalidateQueries({ queryKey: ["remediation-runs"] });
       void queryClient.invalidateQueries({ queryKey: ["job-baseline", jobId] });
       toast.success(
-        checkMode ? t("workflow.remediationDryRunStarted") : t("workflow.remediationStarted")
+        result.approval_pending
+          ? t("toast.remediationApprovalRequested")
+          : checkMode
+            ? t("workflow.remediationDryRunStarted")
+            : t("workflow.remediationStarted")
       );
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -448,6 +456,7 @@ export function RemediationWorkflowPanel({
       description: t("profiles.ruleDescription"),
       risk: t("profiles.ruleRisk"),
       location: t("profiles.ruleLocation"),
+      backupPaths: t("profiles.ruleBackupPaths"),
       scapRuleId: t("profiles.scapRuleId"),
     }),
     [t]
@@ -464,6 +473,18 @@ export function RemediationWorkflowPanel({
     ? data.failed_checks.filter((item) => selectedRules.includes(item.rule_tech_name)).length
     : 0;
 
+  // Fix steps the selected rules will run, by remediation risk. Unassessed rules count apart.
+  const impact = useMemo(() => {
+    const counts = { hosts: selectedHostCount, service_restart: 0, reboot_required: 0, unknown: 0 };
+    for (const item of data?.failed_checks ?? []) {
+      if (!selectedRules.includes(item.rule_tech_name)) continue;
+      const risk = findProfileRule(effectiveRules, item.rule_tech_name)?.remediation_risk;
+      if (risk === "service_restart" || risk === "reboot_required") counts[risk] += 1;
+      else if (risk !== "safe") counts.unknown += 1;
+    }
+    return counts;
+  }, [data, selectedRules, effectiveRules, selectedHostCount]);
+
   const toggleRule = (rule: string) => {
     setSelectedRules((prev) =>
       prev.includes(rule) ? prev.filter((item) => item !== rule) : [...prev, rule]
@@ -474,11 +495,14 @@ export function RemediationWorkflowPanel({
     if (!data || selectedRules.length === 0) return;
     const ok = await confirm({
       title: checkMode ? t("workflow.confirmDryRunTitle") : t("workflow.confirmTitle"),
-      message: t("workflow.confirmMessageScoped", {
-        failed: selectedFailCount,
-        hosts: selectedHostCount,
-        rules: selectedRules.length,
-      }),
+      message: t("workflow.confirmMessageScoped"),
+      // A dry run changes nothing, so it has no impact to preview.
+      content: (
+        <RemediationImpactSummary
+          scope={{ rules: selectedRules.length, hosts: selectedHostCount, failed: selectedFailCount }}
+          impact={checkMode ? undefined : impact}
+        />
+      ),
       confirmLabel: checkMode ? t("workflow.confirmDryRun") : t("workflow.confirmRun"),
       variant: "default",
     });
@@ -491,6 +515,7 @@ export function RemediationWorkflowPanel({
       rule_tech_names: selectedRules,
       check_mode: checkMode,
       auto_recheck_failed: !checkMode && autoRecheck,
+      change_ticket: changeTicket.trim() || null,
     });
   };
 
@@ -717,6 +742,7 @@ export function RemediationWorkflowPanel({
                                   <span className="pf-profile-rule__id pf-table__mono">{row.rule}</span>
                                 ) : null}
                                 {meta ? <ProfileRuleSeverityChip rule={meta} /> : null}
+                                {meta ? <ProfileRuleRemediationRiskChip rule={meta} /> : null}
                                 {row.hosts.map((host) => (
                                   <span
                                     key={`${row.rule}:${host.id}`}
@@ -785,6 +811,19 @@ export function RemediationWorkflowPanel({
                     <span className="pf-workflow-rail__toggle-hint">{t("workflow.autoRecheckHint")}</span>
                   </span>
                 </label>
+              </div>
+
+              <div className="pf-form__group pf-workflow-rail__ticket">
+                <label htmlFor="workflow-change-ticket">{t("remediation.changeTicket")}</label>
+                <input
+                  id="workflow-change-ticket"
+                  className="pf-input"
+                  value={changeTicket}
+                  onChange={(event) => setChangeTicket(event.target.value)}
+                  placeholder={t("remediation.changeTicketPlaceholder")}
+                  autoComplete="off"
+                />
+                <p className="pf-form__hint">{t("remediation.changeTicketHint")}</p>
               </div>
 
               <div className="pf-workflow-rail__footer">

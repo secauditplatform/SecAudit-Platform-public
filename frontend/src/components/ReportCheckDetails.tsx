@@ -11,6 +11,7 @@ import {
 } from "./ProfileRuleDetail";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
+import { Pagination, usePagination } from "./ui/Pagination";
 import { Panel } from "./ui/Panel";
 import { SortableTh } from "./ui/SortableTh";
 
@@ -93,6 +94,7 @@ export function ReportCheckDetails({
       description: t("profiles.ruleDescription"),
       risk: t("profiles.ruleRisk"),
       location: t("profiles.ruleLocation"),
+      backupPaths: t("profiles.ruleBackupPaths"),
       scapRuleId: t("profiles.scapRuleId"),
     }),
     [t]
@@ -138,6 +140,12 @@ export function ReportCheckDetails({
     { key: "host", direction: "asc" },
     sortAccessor
   );
+  const checksPage = usePagination(sortedRows);
+  const filterKey = `${resetKey}|${filters.host}|${filters.rule}|${filters.status}|${filters.severity}|${filters.message}`;
+
+  useEffect(() => {
+    checksPage.setPage(1);
+  }, [filterKey, checksPage.setPage]);
 
   const hasActiveFilters =
     filters.host !== "all" ||
@@ -343,7 +351,7 @@ export function ReportCheckDetails({
             </tr>
           </thead>
           <tbody>
-            {sortedRows.length === 0 ? (
+            {checksPage.items.length === 0 ? (
               <tr>
                 <td colSpan={6}>
                   <div className="pf-check-details__empty">
@@ -353,7 +361,7 @@ export function ReportCheckDetails({
                 </td>
               </tr>
             ) : (
-              sortedRows.map((row) => {
+              checksPage.items.map((row) => {
                 const ruleMeta = findProfileRule(profileRules, row.rule_tech_name);
                 const hasDetails = hasProfileRuleMetadata(ruleMeta);
                 const expanded = expandedCheckId === row.id;
@@ -473,6 +481,12 @@ export function ReportCheckDetails({
           </tbody>
         </table>
       </div>
+      <Pagination
+        page={checksPage.page}
+        pageSize={checksPage.pageSize}
+        total={checksPage.total}
+        onPageChange={checksPage.setPage}
+      />
     </Panel>
   );
 }

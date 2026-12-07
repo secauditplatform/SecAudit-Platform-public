@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -31,9 +31,7 @@ from app.services.playbook_templates import list_playbook_templates
 from app.services.playbook_validate import validate_playbook_content
 from app.services.playbooks import PlaybookService
 from app.services.audit_log import log_audit_event
-from secaudit_core.object_rbac import applies_engineer_scope
 from secaudit_core.profile_packages import normalize_playbook_version
-from app.services.object_rbac import rbac_enabled
 
 router = APIRouter()
 playbook_service = PlaybookService()
@@ -68,13 +66,6 @@ async def list_playbooks(
         stmt = stmt.where(Playbook.platform == platform)
     if kind is not None:
         stmt = stmt.where(Playbook.kind == PlaybookKind(kind))
-    if applies_engineer_scope(user.roles, enabled=rbac_enabled()):
-        stmt = stmt.where(
-            or_(
-                Playbook.owner_sub == user.sub,
-                Playbook.kind == PlaybookKind.COMPLIANCE_TEMPLATE,
-            )
-        )
     result = await db.execute(stmt)
     return [_playbook_read(item) for item in result.scalars().all()]
 

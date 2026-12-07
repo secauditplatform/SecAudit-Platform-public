@@ -4,15 +4,20 @@ from collections.abc import Mapping
 from typing import Any
 
 from fastapi import Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthUser
 from app.core.client_ip import client_ip
 from app.core.config import settings
 from app.core.database import async_session
-from app.models import AuditLog, TaskOutbox
-from secaudit_core.enums import OutboxStatus
-from secaudit_core.siem_export import audit_log_to_dict, build_audit_siem_payload
+from app.models import AuditLog, NotificationChannel, TaskOutbox
+from secaudit_core.enums import NotificationChannelType, OutboxStatus
+from secaudit_core.siem_export import (
+    audit_log_to_dict,
+    audit_trigger_events,
+    build_audit_siem_payload,
+)
 from secaudit_core.sensitive_data import redact_sensitive
 from secaudit_core.task_outbox import deterministic_task_id
 
@@ -70,6 +75,26 @@ def _build_audit_event(
     )
 
 
+async def _siem_channel_present(session: AsyncSession, trigger_events: list[str]) -> bool:
+    """True when an active platform SIEM channel subscribes to these audit events.
+
+    Without such a channel every audit event would enqueue an outbox row that
+    dispatch always skips — pure churn for the beat worker to drain.
+    """
+    channels = (
+        await session.execute(
+            select(NotificationChannel).where(
+                NotificationChannel.is_active.is_(True),
+                NotificationChannel.channel_type == NotificationChannelType.SIEM,
+            )
+        )
+    ).scalars().all()
+    return any(
+        channel.owner_sub is None and set(channel.events or []).intersection(trigger_events)
+        for channel in channels
+    )
+
+
 async def log_audit_event(
     db: AsyncSession | None,
     request: Request | None,
@@ -97,7 +122,10 @@ async def log_audit_event(
     async def _add_event_and_outbox(session: AsyncSession) -> None:
         session.add(event)
         await session.flush()
-        if settings.notifications_enabled:
+        trigger_events = audit_trigger_events(event.outcome)
+        if settings.notifications_enabled and await _siem_channel_present(
+            session, trigger_events
+        ):
             payload = build_audit_siem_payload(audit_event=audit_log_to_dict(event))
             outbox = TaskOutbox(
                 task_name="app.tasks.maintenance.send_notification",

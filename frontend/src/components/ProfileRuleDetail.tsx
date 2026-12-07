@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import type { ProfileRule } from "../api/client";
+import type { ProfileRule, RemediationRisk } from "../api/client";
+import { useTranslation } from "../i18n/I18nProvider";
 import {
   formatProfileRuleSeverityLabel,
   getProfileRuleSeverityBucket,
@@ -8,7 +9,7 @@ import {
 
 export type ProfileRuleMetadataFields = Pick<
   ProfileRule,
-  "title" | "explanation" | "impact" | "scope" | "scap_rule_id" | "criticality"
+  "title" | "explanation" | "impact" | "scope" | "backup_paths" | "scap_rule_id" | "criticality" | "remediation_risk"
 >;
 
 export function ProfileRuleMetaRow({
@@ -48,12 +49,44 @@ export function ProfileRuleSeverityChip({
   );
 }
 
+const REMEDIATION_RISK_LABEL_KEY: Record<RemediationRisk, string> = {
+  safe: "remediationRiskSafe",
+  service_restart: "remediationRiskServiceRestart",
+  reboot_required: "remediationRiskReboot",
+};
+
+const REMEDIATION_RISK_CHIP_VARIANT: Record<RemediationRisk, string> = {
+  safe: "low",
+  service_restart: "medium",
+  reboot_required: "high",
+};
+
+/** What the fix step costs the host. A rule without an assessment renders no chip. */
+export function ProfileRuleRemediationRiskChip({
+  rule,
+}: {
+  rule?: Pick<ProfileRule, "remediation_risk"> | null;
+}) {
+  const { t } = useTranslation();
+  const risk = rule?.remediation_risk;
+  if (!risk || !(risk in REMEDIATION_RISK_LABEL_KEY)) return null;
+
+  return (
+    <span
+      className={`pf-profile-rule__severity-chip pf-profile-rule__severity-chip--${REMEDIATION_RISK_CHIP_VARIANT[risk]}`}
+    >
+      {t(`profiles.${REMEDIATION_RISK_LABEL_KEY[risk]}`)}
+    </span>
+  );
+}
+
 /** True when the expanded body has fields beyond the accordion title. */
 export function hasProfileRuleMetadata(rule?: ProfileRuleMetadataFields | null): boolean {
   return Boolean(
     rule?.explanation?.trim() ||
       rule?.impact?.trim() ||
       rule?.scope?.trim() ||
+      (rule?.backup_paths?.length ?? 0) > 0 ||
       rule?.scap_rule_id?.trim()
   );
 }
@@ -92,13 +125,15 @@ export function ProfileRuleMetadata({
     description: string;
     risk: string;
     location: string;
+    backupPaths?: string;
     scapRuleId?: string;
   };
   toolbar?: ReactNode;
 }) {
   const hasImpact = Boolean(rule?.impact?.trim());
   const hasScope = Boolean(rule?.scope?.trim());
-  const hasSide = hasImpact || hasScope;
+  const hasBackupPaths = (rule?.backup_paths?.length ?? 0) > 0;
+  const hasSide = hasImpact || hasScope || hasBackupPaths;
 
   return (
     <div className="pf-profile-rule__meta">
@@ -108,6 +143,11 @@ export function ProfileRuleMetadata({
         <div className="pf-profile-rule__meta-aside">
           <ProfileRuleMetaRow kind="risk" label={labels.risk} value={rule?.impact} />
           <ProfileRuleMetaRow kind="location" label={labels.location} value={rule?.scope} />
+          <ProfileRuleMetaRow
+            kind="location"
+            label={labels.backupPaths}
+            value={rule?.backup_paths?.filter(Boolean).join(", ")}
+          />
         </div>
       ) : null}
       {labels.scapRuleId ? (

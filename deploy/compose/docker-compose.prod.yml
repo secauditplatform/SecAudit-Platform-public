@@ -40,6 +40,8 @@ x-app-env: &app-env
   KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-secaudit-api}
   CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
   FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:?FRONTEND_BASE_URL is required}
+  # Docker bridge / compose network CIDRs so X-Forwarded-For from frontend/nginx is trusted.
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
   PROFILES_PATH: /profiles
   PROFILES_STORAGE_PATH: /data/profiles
   PROFILES_AUTO_SEED: ${PROFILES_AUTO_SEED:-false}

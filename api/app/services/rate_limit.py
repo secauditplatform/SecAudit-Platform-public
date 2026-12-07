@@ -19,12 +19,18 @@ async def enforce_rate_limit(
     scope: str,
     max_attempts: int,
     window_seconds: int,
+    username: str | None = None,
 ) -> None:
     if max_attempts <= 0 or window_seconds <= 0:
         return
 
-    ip = client_ip(request)
-    key = f"secaudit:ratelimit:{scope}:{ip}"
+    # Prefer per-username counters so shared proxy egress IPs do not throttle everyone.
+    subject = (username or "").strip().lower()
+    if subject:
+        key = f"secaudit:ratelimit:{scope}:user:{subject}"
+    else:
+        ip = client_ip(request)
+        key = f"secaudit:ratelimit:{scope}:ip:{ip}"
 
     try:
         client = async_redis(settings.redis_url, settings=settings)

@@ -8,6 +8,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from secaudit_core.audit_flow_present import job_run_ids_for_host
+from secaudit_core.waivers import revoked_fk_clear
 from secaudit_core.models import (
     AuditFlowRun,
     CheckResult,
@@ -43,7 +44,11 @@ def _cleanup_ephemeral_host_refs(db: Session, host_id: int) -> None:
     db.execute(delete(RemediationJobHost).where(RemediationJobHost.host_id == host_id))
     db.execute(delete(JobTemplateHost).where(JobTemplateHost.host_id == host_id))
     db.execute(delete(HostTagLink).where(HostTagLink.host_id == host_id))
-    db.execute(update(ComplianceWaiver).where(ComplianceWaiver.host_id == host_id).values(host_id=None))
+    db.execute(
+        update(ComplianceWaiver)
+        .where(ComplianceWaiver.host_id == host_id)
+        .values(**revoked_fk_clear(host_id=None))
+    )
     db.execute(
         update(InventoryScanResult).where(InventoryScanResult.host_id == host_id).values(host_id=None)
     )
@@ -102,7 +107,9 @@ def delete_run_artifacts_sync(db: Session, run: AuditFlowRun) -> None:
         drop_jobs = [job_id for job_id in job_ids if job_id not in leftover]
         if drop_jobs:
             db.execute(
-                update(ComplianceWaiver).where(ComplianceWaiver.job_id.in_(drop_jobs)).values(job_id=None)
+                update(ComplianceWaiver)
+                .where(ComplianceWaiver.job_id.in_(drop_jobs))
+                .values(**revoked_fk_clear(job_id=None))
             )
             db.execute(delete(JobHost).where(JobHost.job_id.in_(drop_jobs)))
             db.execute(delete(Job).where(Job.id.in_(drop_jobs)))

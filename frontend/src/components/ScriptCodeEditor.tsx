@@ -1,4 +1,4 @@
-import Editor from "@monaco-editor/react";
+import { MonacoEditor } from "./MonacoEditor";
 import { monacoEditorOptionsForViewport, useIsMobileViewport } from "./PlaybookYamlEditor";
 
 export function scriptEditorLanguage(executionType: string): string {
@@ -32,7 +32,7 @@ export function ScriptCodeEditor({
 }: ScriptCodeEditorProps) {
   const isMobile = useIsMobileViewport();
   return (
-    <Editor
+    <MonacoEditor
       height={height}
       language={scriptEditorLanguage(executionType)}
       theme="vs-dark"

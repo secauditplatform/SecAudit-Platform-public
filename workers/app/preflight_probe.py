@@ -38,6 +38,28 @@ def _ssh_exec(
     return code, text
 
 
+def _pin_ssh_client(client, *, hostname: str, known_hosts_entry: str | None, strict: bool) -> str | None:
+    """Return an error code, or None once the client will reject a foreign key."""
+    import paramiko
+
+    pinned = (known_hosts_entry or "").strip()
+    if not pinned:
+        if strict:
+            return "host_key_unpinned"
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        return None
+    from secaudit_core.ssh_fingerprint import retarget_known_hosts_entry
+
+    text = retarget_known_hosts_entry(pinned, hostname) or pinned
+    from app.probe_transport import add_known_hosts
+
+    loaded = add_known_hosts(client, text)
+    if not loaded:
+        return "host_key_invalid"
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    return None
+
+
 def _probe_ssh_stack(
     *,
     hostname: str,
@@ -50,13 +72,21 @@ def _probe_ssh_stack(
     check_extras: bool,
     become_method: str | None = None,
     become_password: str | None = None,
+    strict_host_keys: bool = False,
 ) -> list[dict[str, Any]]:
     import paramiko
 
     checks: list[dict[str, Any]] = []
-    _ = known_hosts_entry  # probe accepts any host key; inventory pinning is separate
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    pin_error = _pin_ssh_client(
+        client,
+        hostname=hostname,
+        known_hosts_entry=known_hosts_entry,
+        strict=strict_host_keys,
+    )
+    if pin_error:
+        checks.append(_check("auth", "fail", pin_error))
+        return checks
     try:
         kwargs: dict[str, Any] = {
             "hostname": hostname,
@@ -69,19 +99,13 @@ def _probe_ssh_stack(
             "look_for_keys": False,
         }
         if private_key:
-            from io import StringIO
+            from app.probe_transport import load_paramiko_pkey
 
-            pkey = None
-            for loader in (
-                paramiko.Ed25519Key,
-                paramiko.ECDSAKey,
-                paramiko.RSAKey,
-            ):
-                try:
-                    pkey = loader.from_private_key(StringIO(private_key), password=key_passphrase)
-                    break
-                except Exception:
-                    continue
+            pkey = load_paramiko_pkey(
+                private_key,
+                key_passphrase,
+                (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey),
+            )
             if pkey is None:
                 checks.append(_check("auth", "fail", "invalid_private_key"))
                 return checks
@@ -92,6 +116,16 @@ def _probe_ssh_stack(
         checks.append(_check("auth", "ok", "ssh"))
     except paramiko.AuthenticationException:
         checks.append(_check("auth", "fail", "auth_failed"))
+        return checks
+    except paramiko.BadHostKeyException:
+        checks.append(_check("auth", "fail", "host_key_mismatch"))
+        return checks
+    except paramiko.SSHException as exc:
+        text = str(exc)
+        if "known_hosts" in text or "Host key" in text:
+            checks.append(_check("auth", "fail", "host_key_mismatch"))
+            return checks
+        checks.append(_check("auth", "fail", text[:240] or "ssh_error"))
         return checks
     except Exception as exc:
         checks.append(_check("auth", "fail", str(exc)[:240] or "ssh_error"))
@@ -147,21 +181,21 @@ def _probe_ssh_stack(
 def _probe_winrm(*, hostname: str, port: int, username: str, password: str) -> list[dict[str, Any]]:
     import winrm
 
+    from app.executors.winrm_exec import iter_winrm_targets
+
     checks: list[dict[str, Any]] = []
     host = hostname if ":" not in hostname else f"[{hostname}]"
-    endpoints = []
-    if port in (5986, 443):
-        endpoints.append(f"https://{host}:{port or 5986}/wsman")
-    endpoints.append(f"http://{host}:{port if port not in (5986, 443) else 5985}/wsman")
+    validation = SecAuditSettings().winrm_server_cert_validation_effective
+    endpoints = [
+        f"{'https' if use_ssl else 'http'}://{host}:{target_port}/wsman"
+        for target_port, use_ssl in iter_winrm_targets(port)
+    ]
     last_error = "auth_failed"
     for endpoint in endpoints:
         try:
-            session = winrm.Session(
-                endpoint,
-                auth=(username, password),
-                transport="ntlm",
-                server_cert_validation="ignore",
-            )
+            from app.probe_transport import open_winrm
+
+            session = open_winrm(endpoint, username, password, validation=validation)
             result = session.run_ps(
                 "$u = [Security.Principal.WindowsIdentity]::GetCurrent(); "
                 "$p = New-Object Security.Principal.WindowsPrincipal($u); "
@@ -226,20 +260,19 @@ def _probe_snmp(*, hostname: str, port: int, cred, settings: SecAuditSettings) -
 def _probe_netmiko(*, hostname: str, port: int, username: str, password: str) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     try:
-        from netmiko import ConnectHandler
+        from app.probe_transport import open_netmiko
     except ImportError:
         checks.append(_check("auth", "skip", "netmiko_unavailable"))
         return checks
     for device_type in ("cisco_ios", "mikrotik_routeros", "juniper_junos", "arista_eos", "huawei"):
         try:
-            with ConnectHandler(
+            with open_netmiko(
                 device_type=device_type,
                 host=hostname,
                 port=port or 22,
                 username=username,
                 password=password,
                 timeout=8,
-                conn_timeout=8,
                 auth_timeout=8,
                 banner_timeout=8,
             ) as connection:
@@ -252,6 +285,9 @@ def _probe_netmiko(*, hostname: str, port: int, username: str, password: str) ->
                 if output:
                     checks.append(_check("facts", "ok", output.splitlines()[0][:120]))
                 return checks
+        except ImportError:
+            checks.append(_check("auth", "skip", "netmiko_unavailable"))
+            return checks
         except Exception:
             continue
     checks.append(_check("auth", "fail", "netmiko_auth_failed"))
@@ -327,9 +363,17 @@ def run_preflight_probe(
                 check_extras=extras,
                 become_method=getattr(credential, "become_method", None),
                 become_password=become_password,
+                strict_host_keys=settings.ssh_strict_host_key_checking_effective,
             )
         )
-        if platform == "network" and checks and checks[-1].get("name") == "auth" and checks[-1].get("status") == "fail":
+        auth_fail = next((item for item in reversed(checks) if item.get("name") == "auth"), None)
+        host_key_rejected = str((auth_fail or {}).get("detail") or "").startswith("host_key")
+        if (
+            platform == "network"
+            and auth_fail
+            and auth_fail.get("status") == "fail"
+            and not host_key_rejected
+        ):
             # Fall back to Netmiko for network appliances after SSH login miss.
             checks.extend(
                 _probe_netmiko(

@@ -13,6 +13,15 @@ from secaudit_core.redis_client import sync_redis
 if TYPE_CHECKING:
     from redis import Redis
 
+# Compare token, then push the TTL out again. Non-owners get a 0 return.
+_EXTEND_SCRIPT = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("expire", KEYS[1], ARGV[2])
+else
+    return 0
+end
+"""
+
 
 def host_lock_key(host_id: int) -> str:
     return f"host_lock:{int(host_id)}"
@@ -43,6 +52,19 @@ def acquire_host_lock(
             client.close()
             return None, None
         time.sleep(max(0.05, float(poll_interval)))
+
+
+def extend_host_lock(
+    client: Redis,
+    host_id: int,
+    token: str,
+    *,
+    ttl_seconds: int = 1800,
+) -> bool:
+    """Extend the TTL of a lock we still own. Returns False once ownership is lost."""
+    return bool(
+        client.eval(_EXTEND_SCRIPT, 1, host_lock_key(host_id), token, max(1, int(ttl_seconds)))
+    )
 
 
 def release_host_lock(

@@ -142,6 +142,7 @@ export const AUDITOR_NAV_GROUPS: NavGroupConfig[] = [
     items: [
       { id: "trends", to: "/trends", labelKey: "nav.trends" },
       { id: "reports", to: "/reports", labelKey: "nav.reports" },
+      { id: "waivers", to: "/waivers", labelKey: "nav.waivers" },
     ],
   },
   {

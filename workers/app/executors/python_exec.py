@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -7,7 +8,7 @@ import threading
 from pathlib import Path
 
 import asyncssh
-from secaudit_core.service_credentials import shell_export_prefix
+from secaudit_core.service_credentials import shell_env_file_body, shell_source_env_prefix
 from secaudit_core.settings import SecAuditSettings
 from secaudit_core.ssh_connect import build_ssh_connect_kwargs
 from secaudit_core.tracing import start_span
@@ -241,7 +242,9 @@ async def _run_python_async(
         known_hosts_entry=known_hosts_entry,
         key_passphrase=key_passphrase,
     )
-    env_prefix = shell_export_prefix(extra_env)
+    remote_env = unique_remote_script_path("env", ".env") if extra_env else None
+    env_prefix = shell_source_env_prefix(remote_env) if remote_env else ""
+    cleanup = f"{remote_path} {remote_env}" if remote_env else remote_path
 
     async with asyncssh.connect(**connect_kwargs) as conn:
         watcher = asyncio.create_task(_watch_cancel(conn, cancel_event))
@@ -250,18 +253,26 @@ async def _run_python_async(
             async with conn.start_sftp_client() as sftp:
                 async with sftp.open(remote_path, "w") as remote_file:
                     await remote_file.write(script_content)
+                if remote_env and extra_env:
+                    body = shell_env_file_body(extra_env)
+                    async with sftp.open(remote_env, "w") as env_file:
+                        await env_file.write(body)
+                    await sftp.chmod(remote_env, 0o600)
 
             raise_if_cancelled()
+            q_script = shlex.quote(remote_path)
+            # Pick the interpreter once. A failing python3 must not run the script again under python.
             result = await conn.run(
-                f"trap 'rm -f {remote_path}' EXIT; "
+                f"trap 'rm -f {cleanup}' EXIT; "
                 f"{env_prefix}"
-                f"timeout --foreground {timeout} "
-                f"sh -c 'python3 {remote_path} 2>&1 || python {remote_path} 2>&1'; "
-                f"EXIT_CODE=$?; "
+                "interp=$(command -v python3 || command -v python); "
+                "if [ -z \"$interp\" ]; then echo 'python interpreter not found' >&2; exit 127; fi; "
+                f"timeout --foreground {timeout} \"$interp\" {q_script} 2>&1; "
+                "EXIT_CODE=$?; "
                 f"if [ $EXIT_CODE -eq 124 ]; then "
                 f"echo 'Remote script timed out after {timeout}s' >&2; "
-                f"fi; "
-                f"exit $EXIT_CODE",
+                "fi; "
+                "exit $EXIT_CODE",
                 timeout=timeout + 30,
                 stdin=asyncssh.DEVNULL,
             )

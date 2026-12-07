@@ -1,17 +1,28 @@
-import { useMemo, useState } from "react";
-import { HostSelectionToolbar } from "./HostSelectionToolbar";
-import { Badge } from "./ui/Badge";
-import type { Host, HostCriticality } from "../api/client";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { api, type Host, type HostCriticality } from "../api/client";
 import { useTranslation } from "../i18n/I18nProvider";
 import { hostCriticalityVariant } from "../utils/statusVariant";
+import { HostSelectionToolbar } from "./HostSelectionToolbar";
+import { Badge } from "./ui/Badge";
+import { Button } from "./ui/Button";
+import { Pagination } from "./ui/Pagination";
+import { Spinner } from "./ui/Spinner";
 
-type HostPickerProps = {
-  hosts: Host[];
+const PICKER_PAGE_SIZE = 50;
+
+export type HostPickerProps = {
+  hosts?: Host[];
+  platform?: "linux" | "windows" | "unix" | "network";
+  activeOnly?: boolean;
+  tag?: string;
   selectedIds: number[];
   onToggle: (id: number) => void;
   onSelectAll: (hostIds: number[]) => void;
   onClearAll: () => void;
   hint?: string;
+  onTotalChange?: (total: number) => void;
+  onHostsLoaded?: (hosts: Host[]) => void;
 };
 
 type PickerFilters = {
@@ -63,73 +74,271 @@ function filterHosts(hosts: Host[], filters: PickerFilters): Host[] {
   });
 }
 
-export function HostPicker({
+function tagList(value: string): string[] {
+  return value
+    .split(",")
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+}
+
+export function HostPicker(props: HostPickerProps) {
+  if (props.hosts !== undefined) return <LocalHostPicker {...props} hosts={props.hosts} />;
+  return <RemoteHostPicker {...props} />;
+}
+
+function LocalHostPicker({
   hosts,
   selectedIds,
   onToggle,
   onSelectAll,
   onClearAll,
   hint,
-}: HostPickerProps) {
+}: HostPickerProps & { hosts: Host[] }) {
   const { t } = useTranslation();
-  const [search, setSearch] = useState("");
-  const [tags, setTags] = useState("");
-  const [site, setSite] = useState("all");
-  const [environment, setEnvironment] = useState("all");
-  const [criticality, setCriticality] = useState<HostCriticality | "all">("all");
-
+  const [filters, setFilters] = useState<PickerFilters>({
+    search: "",
+    tags: "",
+    site: "all",
+    environment: "all",
+    criticality: "all",
+  });
   const siteOptions = useMemo(() => uniqueSorted(hosts.map((host) => host.site)), [hosts]);
   const environmentOptions = useMemo(
     () => uniqueSorted(hosts.map((host) => host.environment)),
     [hosts]
   );
-
-  const filteredHosts = useMemo(
-    () => filterHosts(hosts, { search, tags, site, environment, criticality }),
-    [hosts, search, tags, site, environment, criticality]
-  );
-
+  const filteredHosts = useMemo(() => filterHosts(hosts, filters), [hosts, filters]);
   const hasFilters =
-    search.trim() !== "" ||
-    tags.trim() !== "" ||
-    site !== "all" ||
-    environment !== "all" ||
-    criticality !== "all";
+    filters.search.trim() !== "" ||
+    filters.tags.trim() !== "" ||
+    filters.site !== "all" ||
+    filters.environment !== "all" ||
+    filters.criticality !== "all";
 
   if (hosts.length === 0) {
     return <p className="pf-host-picker__empty">{t("jobs.noHosts")}</p>;
   }
 
   return (
+    <HostPickerFrame
+      filters={filters}
+      onFilters={setFilters}
+      siteOptions={siteOptions}
+      environmentOptions={environmentOptions}
+      selectedIds={selectedIds}
+      visibleHosts={filteredHosts}
+      onToggle={onToggle}
+      onSelectAll={onSelectAll}
+      onClearAll={onClearAll}
+      hint={
+        hint ??
+        (hasFilters
+          ? t("hostSelection.filtered", { shown: filteredHosts.length, total: hosts.length })
+          : undefined)
+      }
+    />
+  );
+}
+
+function RemoteHostPicker({
+  platform,
+  activeOnly,
+  tag,
+  selectedIds,
+  onToggle,
+  onSelectAll,
+  onClearAll,
+  hint,
+  onTotalChange,
+  onHostsLoaded,
+}: HostPickerProps) {
+  const { t } = useTranslation();
+  const [filters, setFilters] = useState<PickerFilters>({
+    search: "",
+    tags: "",
+    site: "all",
+    environment: "all",
+    criticality: "all",
+  });
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [debouncedTags, setDebouncedTags] = useState("");
+  const [page, setPage] = useState(1);
+  const [siteOptions, setSiteOptions] = useState<string[]>([]);
+  const [environmentOptions, setEnvironmentOptions] = useState<string[]>([]);
+  const onTotalRef = useRef(onTotalChange);
+  const onLoadedRef = useRef(onHostsLoaded);
+  onTotalRef.current = onTotalChange;
+  onLoadedRef.current = onHostsLoaded;
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(filters.search.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [filters.search]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedTags(filters.tags), 300);
+    return () => window.clearTimeout(timer);
+  }, [filters.tags]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [debouncedSearch, debouncedTags, filters.site, filters.environment, filters.criticality, platform, activeOnly, tag]);
+
+  const tags = [...(tag ? [tag] : []), ...tagList(debouncedTags)];
+  const hostsQuery = useQuery({
+    queryKey: [
+      "hosts",
+      "picker",
+      page,
+      debouncedSearch,
+      tags.join("\n"),
+      filters.site,
+      filters.environment,
+      filters.criticality,
+      platform ?? "",
+      Boolean(activeOnly),
+    ],
+    queryFn: () =>
+      api.hosts({
+        offset: (page - 1) * PICKER_PAGE_SIZE,
+        limit: PICKER_PAGE_SIZE,
+        search: debouncedSearch || undefined,
+        tag: tags.length > 0 ? tags : undefined,
+        site: filters.site === "all" ? undefined : filters.site,
+        environment: filters.environment === "all" ? undefined : filters.environment,
+        criticality: filters.criticality === "all" ? undefined : filters.criticality,
+        platform,
+        active_only: activeOnly || undefined,
+      }),
+  });
+
+  useEffect(() => {
+    const data = hostsQuery.data;
+    if (!data) return;
+    onTotalRef.current?.(data.total);
+    onLoadedRef.current?.(data.items);
+    setSiteOptions((current) => uniqueSorted([...current, ...data.items.map((host) => host.site)]));
+    setEnvironmentOptions((current) =>
+      uniqueSorted([...current, ...data.items.map((host) => host.environment)])
+    );
+  }, [hostsQuery.data]);
+
+  const visibleHosts = hostsQuery.data?.items ?? [];
+  const total = hostsQuery.data?.total ?? 0;
+  const hasFilters =
+    debouncedSearch !== "" ||
+    debouncedTags.trim() !== "" ||
+    Boolean(tag) ||
+    filters.site !== "all" ||
+    filters.environment !== "all" ||
+    filters.criticality !== "all";
+
+  if (hostsQuery.isError && !hostsQuery.data) {
+    return (
+      <div className="pf-host-picker__empty">
+        <p>{hostsQuery.error instanceof Error ? hostsQuery.error.message : t("common.listLoadError")}</p>
+        <Button type="button" variant="secondary" className="pf-btn--sm" onClick={() => void hostsQuery.refetch()}>
+          {t("common.retry")}
+        </Button>
+      </div>
+    );
+  }
+
+  if (!hostsQuery.isFetching && total === 0 && !hasFilters) {
+    return <p className="pf-host-picker__empty">{t("jobs.noHosts")}</p>;
+  }
+
+  return (
+    <HostPickerFrame
+      filters={filters}
+      onFilters={setFilters}
+      siteOptions={filters.site !== "all" ? uniqueSorted([...siteOptions, filters.site]) : siteOptions}
+      environmentOptions={
+        filters.environment !== "all"
+          ? uniqueSorted([...environmentOptions, filters.environment])
+          : environmentOptions
+      }
+      selectedIds={selectedIds}
+      visibleHosts={visibleHosts}
+      onToggle={onToggle}
+      onSelectAll={onSelectAll}
+      onClearAll={onClearAll}
+      hint={
+        hint ??
+        (hasFilters ? t("hostSelection.filtered", { shown: visibleHosts.length, total }) : undefined)
+      }
+      loading={hostsQuery.isFetching && visibleHosts.length === 0}
+      page={page}
+      total={total}
+      onPageChange={setPage}
+    />
+  );
+}
+
+function HostPickerFrame({
+  filters,
+  onFilters,
+  siteOptions,
+  environmentOptions,
+  selectedIds,
+  visibleHosts,
+  onToggle,
+  onSelectAll,
+  onClearAll,
+  hint,
+  loading,
+  page,
+  total,
+  onPageChange,
+}: {
+  filters: PickerFilters;
+  onFilters: (filters: PickerFilters) => void;
+  siteOptions: string[];
+  environmentOptions: string[];
+  selectedIds: number[];
+  visibleHosts: Host[];
+  onToggle: (id: number) => void;
+  onSelectAll: (hostIds: number[]) => void;
+  onClearAll: () => void;
+  hint?: string;
+  loading?: boolean;
+  page?: number;
+  total?: number;
+  onPageChange?: (page: number) => void;
+}) {
+  const { t } = useTranslation();
+  const idPrefix = useId().replace(/:/g, "");
+
+  return (
     <div className="pf-host-picker">
       <div className="pf-host-picker__filters">
         <div className="pf-form__group">
-          <label htmlFor="host-picker-search">{t("jobs.dynamicSearch")}</label>
+          <label htmlFor={`${idPrefix}-search`}>{t("jobs.dynamicSearch")}</label>
           <input
-            id="host-picker-search"
+            id={`${idPrefix}-search`}
             className="pf-input"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            value={filters.search}
+            onChange={(event) => onFilters({ ...filters, search: event.target.value })}
             placeholder={t("jobs.dynamicSearch")}
           />
         </div>
         <div className="pf-form__group">
-          <label htmlFor="host-picker-tags">{t("jobs.dynamicTags")}</label>
+          <label htmlFor={`${idPrefix}-tags`}>{t("jobs.dynamicTags")}</label>
           <input
-            id="host-picker-tags"
+            id={`${idPrefix}-tags`}
             className="pf-input"
-            value={tags}
-            onChange={(e) => setTags(e.target.value)}
+            value={filters.tags}
+            onChange={(event) => onFilters({ ...filters, tags: event.target.value })}
             placeholder={t("jobs.dynamicTags")}
           />
         </div>
         <div className="pf-form__group">
-          <label htmlFor="host-picker-site">{t("hosts.site")}</label>
+          <label htmlFor={`${idPrefix}-site`}>{t("hosts.site")}</label>
           <select
-            id="host-picker-site"
+            id={`${idPrefix}-site`}
             className="pf-select"
-            value={site}
-            onChange={(e) => setSite(e.target.value)}
+            value={filters.site}
+            onChange={(event) => onFilters({ ...filters, site: event.target.value })}
           >
             <option value="all">{t("hosts.listSiteAll")}</option>
             {siteOptions.map((value) => (
@@ -140,12 +349,12 @@ export function HostPicker({
           </select>
         </div>
         <div className="pf-form__group">
-          <label htmlFor="host-picker-environment">{t("hosts.environment")}</label>
+          <label htmlFor={`${idPrefix}-environment`}>{t("hosts.environment")}</label>
           <select
-            id="host-picker-environment"
+            id={`${idPrefix}-environment`}
             className="pf-select"
-            value={environment}
-            onChange={(e) => setEnvironment(e.target.value)}
+            value={filters.environment}
+            onChange={(event) => onFilters({ ...filters, environment: event.target.value })}
           >
             <option value="all">{t("hosts.listEnvironmentAll")}</option>
             {environmentOptions.map((value) => (
@@ -156,12 +365,14 @@ export function HostPicker({
           </select>
         </div>
         <div className="pf-form__group">
-          <label htmlFor="host-picker-criticality">{t("hosts.criticality")}</label>
+          <label htmlFor={`${idPrefix}-criticality`}>{t("hosts.criticality")}</label>
           <select
-            id="host-picker-criticality"
+            id={`${idPrefix}-criticality`}
             className="pf-select"
-            value={criticality}
-            onChange={(e) => setCriticality(e.target.value as HostCriticality | "all")}
+            value={filters.criticality}
+            onChange={(event) =>
+              onFilters({ ...filters, criticality: event.target.value as HostCriticality | "all" })
+            }
           >
             <option value="all">{t("hosts.listCriticalityAll")}</option>
             <option value="low">{t("hosts.criticalityLow")}</option>
@@ -174,24 +385,18 @@ export function HostPicker({
 
       <HostSelectionToolbar
         selectedCount={selectedIds.length}
-        onSelectAll={() => onSelectAll(filteredHosts.map((host) => host.id))}
+        onSelectAll={() => onSelectAll(visibleHosts.map((host) => host.id))}
         onClear={onClearAll}
-        customHint={
-          hint ??
-          (hasFilters
-            ? t("hostSelection.filtered", {
-                shown: filteredHosts.length,
-                total: hosts.length,
-              })
-            : undefined)
-        }
+        customHint={hint}
       />
 
-      {filteredHosts.length === 0 ? (
+      {loading ? (
+        <Spinner />
+      ) : visibleHosts.length === 0 ? (
         <p className="pf-host-picker__empty">{t("hostSelection.noMatches")}</p>
       ) : (
         <div className="pf-host-picker__grid">
-          {filteredHosts.map((host) => {
+          {visibleHosts.map((host) => {
             const selected = selectedIds.includes(host.id);
             return (
               <label
@@ -208,10 +413,7 @@ export function HostPicker({
                   <span className="pf-host-picker__name" title={host.name}>
                     {host.name}
                   </span>
-                  <span
-                    className="pf-host-picker__meta"
-                    title={`${host.hostname}:${host.port}`}
-                  >
+                  <span className="pf-host-picker__meta" title={`${host.hostname}:${host.port}`}>
                     {host.hostname}:{host.port}
                   </span>
                   <span className="pf-host-picker__tags">
@@ -241,6 +443,9 @@ export function HostPicker({
           })}
         </div>
       )}
+      {page != null && total != null && onPageChange ? (
+        <Pagination page={page} pageSize={PICKER_PAGE_SIZE} total={total} onPageChange={onPageChange} />
+      ) : null}
     </div>
   );
 }

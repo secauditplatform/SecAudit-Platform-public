@@ -84,6 +84,7 @@ def _persist_rule_rows(db: Session, profile: Profile, package_dir: Path) -> None
                 description=meta.get("explanation") or meta.get("description"),
                 severity=meta.get("criticality") or meta.get("severity") or meta.get("impact") or meta.get("risk"),
                 scap_rule_id=meta.get("scap_rule_id"),
+                remediation_risk=meta.get("remediation_risk"),
             )
         )
 

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   api,
@@ -383,22 +383,114 @@ function explainTone(status: string): string {
   return "neutral";
 }
 
-function ExplainRecorded({ text, confirmed }: { text: string; confirmed: boolean }) {
-  const { t } = useTranslation();
-  const parts = text.split(/(run_id=\d+|rule=RULE\d+)/g);
-  return (
-    <p className="pf-aag-explain__text">
-      {parts.map((part, index) =>
-        /^(?:run_id=\d+|rule=RULE\d+)$/.test(part) ? (
-          <code key={`${part}-${index}`} className="pf-aag-explain__cite">
-            {part}
-          </code>
+function safeExplainHref(url: string): string | null {
+  const trimmed = url.trim();
+  if (!/^(https?:|mailto:)/i.test(trimmed) || /[\u0000-\u001F\s]/.test(trimmed)) return null;
+  try {
+    const protocol = new URL(trimmed).protocol.toLowerCase();
+    if (protocol === "http:" || protocol === "https:" || protocol === "mailto:") return trimmed;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function explainInline(text: string, keyPrefix: string): ReactNode[] {
+  const pattern = /(run_id=\d+|rule=RULE\d+|`[^`\n]+`|\[[^\]]+\]\([^)\s]+\))/g;
+  const nodes: ReactNode[] = [];
+  let last = 0;
+  let index = 0;
+  for (const match of text.matchAll(pattern)) {
+    const at = match.index ?? 0;
+    if (at > last) nodes.push(text.slice(last, at));
+    const token = match[0];
+    const key = `${keyPrefix}-${index}`;
+    index += 1;
+    if (token.startsWith("`")) {
+      nodes.push(
+        <code key={key} className="pf-aag-explain__code">
+          {token.slice(1, -1)}
+        </code>,
+      );
+    } else if (token.startsWith("run_id=") || token.startsWith("rule=")) {
+      nodes.push(
+        <code key={key} className="pf-aag-explain__cite">
+          {token}
+        </code>,
+      );
+    } else {
+      const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(token);
+      const href = link ? safeExplainHref(link[2]) : null;
+      nodes.push(
+        href && link ? (
+          <a key={key} href={href} target="_blank" rel="noreferrer noopener">
+            {link[1]}
+          </a>
         ) : (
-          <span key={`${part}-${index}`}>{part}</span>
+          <span key={key}>{link ? link[1] : token}</span>
         ),
-      )}
-      {!confirmed ? <span className="pf-aag-result__mark"> {t("aag.uncited")}</span> : null}
-    </p>
+      );
+    }
+    last = at + token.length;
+  }
+  if (last < text.length) nodes.push(text.slice(last));
+  return nodes;
+}
+
+function ExplainMarkdown({ text, confirmed }: { text: string; confirmed?: boolean }) {
+  const { t } = useTranslation();
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const blocks: ReactNode[] = [];
+  let paragraph: string[] = [];
+  let blockIndex = 0;
+  const flush = () => {
+    if (paragraph.length === 0) return;
+    const body = paragraph.join(" ");
+    paragraph = [];
+    blocks.push(<p key={`p-${blockIndex}`}>{explainInline(body, `p-${blockIndex}`)}</p>);
+    blockIndex += 1;
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fence = /^```(.*)$/.exec(line);
+    if (fence) {
+      flush();
+      const lang = (fence[1].trim().split(/\s+/)[0] ?? "").replace(/[^A-Za-z0-9_+-]/g, "");
+      const body: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].startsWith("```")) {
+        body.push(lines[i]);
+        i += 1;
+      }
+      blocks.push(
+        <pre key={`c-${blockIndex}`}>
+          <code className={lang ? `language-${lang}` : undefined}>{body.join("\n")}</code>
+        </pre>,
+      );
+      blockIndex += 1;
+      continue;
+    }
+    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
+    if (heading) {
+      flush();
+      const level = heading[1].length;
+      const Tag = level === 1 ? "h1" : level === 2 ? "h2" : "h3";
+      blocks.push(<Tag key={`h-${blockIndex}`}>{explainInline(heading[2], `h-${blockIndex}`)}</Tag>);
+      blockIndex += 1;
+      continue;
+    }
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+    paragraph.push(line);
+  }
+  flush();
+  return (
+    <div className="pf-aag-explain__text">
+      {blocks}
+      {confirmed === false ? <span className="pf-aag-result__mark"> {t("aag.uncited")}</span> : null}
+    </div>
   );
 }
 
@@ -422,7 +514,7 @@ function ExplainCheck({ section }: { section: AagExplainSection }) {
       {section.what ? (
         <div className="pf-aag-explain__lead">
           <p className="pf-aag-explain__label">{t("aag.explainWhat")}</p>
-          <p className="pf-aag-explain__text">{section.what}</p>
+          <ExplainMarkdown text={section.what} />
         </div>
       ) : null}
       {section.checked || section.did ? (
@@ -430,13 +522,13 @@ function ExplainCheck({ section }: { section: AagExplainSection }) {
           {section.checked ? (
             <div className={`pf-aag-explain__fact${section.did ? "" : " pf-aag-explain__fact--wide"}`}>
               <p className="pf-aag-explain__label">{t("aag.explainChecked")}</p>
-              <p className="pf-aag-explain__text">{section.checked}</p>
+              <ExplainMarkdown text={section.checked} />
             </div>
           ) : null}
           {section.did ? (
             <div className={`pf-aag-explain__fact${section.checked ? "" : " pf-aag-explain__fact--wide"}`}>
               <p className="pf-aag-explain__label">{t("aag.explainDid")}</p>
-              <ExplainRecorded text={section.did} confirmed={section.confirmed} />
+              <ExplainMarkdown text={section.did} confirmed={section.confirmed} />
             </div>
           ) : null}
         </div>
@@ -580,17 +672,24 @@ function AagResultCard({
                   </div>
                 ) : null}
                 {!packageView && sections.length === 0
-                  ? paragraphs.map((paragraph, index) => (
-                      <p key={`${item.id}-${index}`}>
-                        {paragraph.text}{" "}
-                        {!paragraph.confirmed && item.kind === "explain" ? (
-                          <span className="pf-aag-result__mark">{t("aag.uncited")}</span>
-                        ) : null}
-                      </p>
-                    ))
+                  ? paragraphs.map((paragraph, index) =>
+                      item.kind === "explain" ? (
+                        <ExplainMarkdown
+                          key={`${item.id}-${index}`}
+                          text={paragraph.text}
+                          confirmed={paragraph.confirmed}
+                        />
+                      ) : (
+                        <p key={`${item.id}-${index}`}>{paragraph.text}</p>
+                      ),
+                    )
                   : null}
                 {!packageView && sections.length === 0 && paragraphs.length === 0 && item.response_text ? (
-                  <p>{item.response_text}</p>
+                  item.kind === "explain" ? (
+                    <ExplainMarkdown text={item.response_text} confirmed />
+                  ) : (
+                    <p>{item.response_text}</p>
+                  )
                 ) : null}
                 {filterEntries.length > 0 ? (
                   <dl className="pf-aag-result__filter">

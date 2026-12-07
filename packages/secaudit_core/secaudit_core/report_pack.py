@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import zipfile
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from sqlalchemy import select
@@ -46,8 +47,14 @@ def build_run_package_zip(
     evidence_run: dict | None = None,
     evidence_waivers: dict | None = None,
     evidence_profile: dict | None = None,
+    on_signing_failure: Callable[[str], None] | None = None,
 ) -> bytes:
-    """Build a downloadable run pack ZIP (HTML + PDF + CSV + manifest)."""
+    """Build a downloadable run pack ZIP (HTML + PDF + CSV + manifest).
+
+    Signing must never silently downgrade: in production a broken key raises;
+    elsewhere the manifest keeps ``evidence.signature = "failed"`` and
+    ``on_signing_failure`` lets the caller audit the event.
+    """
     html_bytes = html.encode("utf-8") if isinstance(html, str) else html
     csv_bytes = csv_text.encode("utf-8")
     stamped = generated_at or datetime.now(UTC)
@@ -67,6 +74,11 @@ def build_run_package_zip(
     if include_evidence:
         if evidence_run is None or evidence_waivers is None or evidence_profile is None:
             raise ValueError("evidence documents are required when include_evidence is set")
+        from secaudit_core.sensitive_data import redact_sensitive
+
+        evidence_run = redact_sensitive(evidence_run)
+        evidence_waivers = redact_sensitive(evidence_waivers)
+        evidence_profile = redact_sensitive(evidence_profile)
         evidence_members = [
             ("evidence/run.json", _json_bytes(evidence_run)),
             ("evidence/waivers.json", _json_bytes(evidence_waivers)),
@@ -91,35 +103,34 @@ def build_run_package_zip(
         "evidence": evidence_meta,
     }
 
-    key_path = SecAuditSettings().evidence_signing_key_path
+    settings = SecAuditSettings()
+    key_path = settings.evidence_signing_key_path
     signature = b""
-    public_pem = b""
     signed = False
     if include_evidence:
         evidence_meta["signature"] = "ed25519"
         evidence_meta["sig_file"] = "manifest.sig"
-        evidence_meta["public_key_file"] = "evidence/signing_public.pem"
         manifest["evidence"] = evidence_meta
 
     manifest_bytes = _json_bytes(manifest)
     if include_evidence:
         try:
-            signature, public_pem = sign_manifest(manifest_bytes, key_path=key_path)
+            signature, _public_pem = sign_manifest(manifest_bytes, key_path=key_path)
             signed = True
-        except Exception:
-            signed = False
-            evidence_meta.pop("signature", None)
-            evidence_meta.pop("sig_file", None)
-            evidence_meta.pop("public_key_file", None)
+        except Exception as exc:
+            if settings.app_env == "production":
+                raise
+            evidence_meta["signature"] = "failed"
             manifest["evidence"] = evidence_meta
             manifest_bytes = _json_bytes(manifest)
+            if on_signing_failure is not None:
+                on_signing_failure(str(exc))
 
     members.append(("manifest.json", manifest_bytes))
     if include_evidence:
         members.append(("manifest.sha256", (_sha256_hex(manifest_bytes) + "\n").encode("ascii")))
         if signed:
             members.append(("manifest.sig", (signature_b64(signature) + "\n").encode("ascii")))
-            members.append(("evidence/signing_public.pem", public_pem))
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -130,6 +141,14 @@ def build_run_package_zip(
     return buffer.getvalue()
 
 
+def _csv_cell(value: object) -> str:
+    """Neutralize spreadsheet formula injection in exported cells."""
+    text = "" if value is None else str(value)
+    if text and text[0] in "=+-@\t\r":
+        return f"'{text}"
+    return text
+
+
 def _checks_csv(job_run: JobRun, hosts: dict) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -138,7 +157,15 @@ def _checks_csv(job_run: JobRun, hosts: dict) -> str:
         host = hosts.get(check.host_id)
         label = host.name if host is not None else f"host#{check.host_id}"
         status = check.status.value if hasattr(check.status, "value") else str(check.status)
-        writer.writerow([check.host_id, label, check.rule_tech_name, status, check.message or ""])
+        writer.writerow(
+            [
+                check.host_id,
+                _csv_cell(label),
+                _csv_cell(check.rule_tech_name),
+                _csv_cell(status),
+                _csv_cell(check.message or ""),
+            ]
+        )
     return buf.getvalue()
 
 
@@ -238,6 +265,21 @@ def materialize_run_pack(db: Session, run_id: int, *, locale: str = "en") -> byt
         job_run, profile, hosts, locale=locale, waived_check_ids=waived_ids, executive=True
     )
     evidence_run, evidence_waivers, evidence_profile = _evidence_docs_sync(db, job_run, hosts)
+
+    def _audit_signing_failure(error: str) -> None:
+        db.add(
+            AuditLog(
+                actor_username="system:worker",
+                actor_roles=["system"],
+                action="report.evidence_signing_failed",
+                resource_type="job_run",
+                resource_id=str(run_id),
+                outcome="failed",
+                metadata_json={"error": error[:500]},
+            )
+        )
+        db.commit()
+
     return build_run_package_zip(
         run_id=run_id,
         html=html,
@@ -248,4 +290,5 @@ def materialize_run_pack(db: Session, run_id: int, *, locale: str = "en") -> byt
         evidence_run=evidence_run,
         evidence_waivers=evidence_waivers,
         evidence_profile=evidence_profile,
+        on_signing_failure=_audit_signing_failure,
     )

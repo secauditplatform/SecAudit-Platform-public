@@ -179,6 +179,8 @@ class Rule(Base):
     description: Mapped[str | None] = mapped_column(Text)
     severity: Mapped[str | None] = mapped_column(String(32))
     scap_rule_id: Mapped[str | None] = mapped_column(String(256))
+    # RemediationRisk value; null = not assessed.
+    remediation_risk: Mapped[str | None] = mapped_column(String(32))
 
     profile: Mapped["Profile"] = relationship(back_populates="rules")
 
@@ -279,6 +281,25 @@ class NotificationChannel(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class NotificationDelivery(Base):
+    """One attempt to deliver one payload to one channel. Retries skip status=sent."""
+
+    __tablename__ = "notification_deliveries"
+    __table_args__ = (
+        Index("ix_notification_deliveries_dedupe", "target_key", "delivery_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    channel_id: Mapped[int | None] = mapped_column(
+        ForeignKey("notification_channels.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    target_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    delivery_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Credential(Base):
@@ -418,7 +439,7 @@ class DirectorySource(Base):
     port: Mapped[int] = mapped_column(Integer, nullable=False, default=389)
     use_ssl: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     start_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    verify_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    verify_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     base_dn: Mapped[str] = mapped_column(String(512), nullable=False)
     bind_dn: Mapped[str] = mapped_column(String(512), nullable=False)
     encrypted_bind_password: Mapped[str] = mapped_column(Text, nullable=False)
@@ -659,7 +680,8 @@ class JobRun(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    celery_task_id: Mapped[str | None] = mapped_column(String(64))
+    # Comma-separated ids: the run's task plus chord shard ids for sharded runs.
+    celery_task_id: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
     check_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     profile_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
@@ -732,6 +754,7 @@ class ComplianceWaiver(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), nullable=False, index=True)
     rule_tech_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    rule_tech_names: Mapped[list | None] = mapped_column(JSON)
     host_id: Mapped[int | None] = mapped_column(ForeignKey("hosts.id"), nullable=True, index=True)
     job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True, index=True)
     scope_site: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -835,7 +858,8 @@ class RemediationRun(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    celery_task_id: Mapped[str | None] = mapped_column(String(64))
+    # Comma-separated ids: the run's task plus chord shard ids for sharded runs.
+    celery_task_id: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
     change_ticket: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     # none | skipped | ok | failed
@@ -850,6 +874,40 @@ class RemediationRun(Base):
     backup_artifacts: Mapped[list["RemediationBackupArtifact"]] = relationship(
         back_populates="remediation_run", cascade="all, delete-orphan"
     )
+    approvals: Mapped[list["RemediationApproval"]] = relationship(
+        back_populates="remediation_run", cascade="all, delete-orphan", order_by="RemediationApproval.id"
+    )
+
+    @property
+    def approval(self) -> "RemediationApproval | None":
+        # Loaded rows only: an unloaded relationship would lazy-load, which async sessions forbid.
+        approvals = self.__dict__.get("approvals")
+        return approvals[-1] if approvals else None
+
+
+class RemediationApproval(Base):
+    """Four-eyes decision on a remediation run (kind=run) or on rolling it back (kind=rollback)."""
+
+    __tablename__ = "remediation_approvals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    remediation_run_id: Mapped[int] = mapped_column(
+        ForeignKey("remediation_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="run")
+    # Rollback scope; null = the whole run.
+    host_id: Mapped[int | None] = mapped_column(ForeignKey("hosts.id", ondelete="SET NULL"))
+    # pending | approved | rejected
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", index=True
+    )
+    requested_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    change_ticket: Mapped[str | None] = mapped_column(String(128))
+    decided_by: Mapped[str | None] = mapped_column(String(128))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    remediation_run: Mapped["RemediationRun"] = relationship(back_populates="approvals")
 
 
 class RemediationBackupArtifact(Base):
@@ -971,7 +1029,10 @@ class ScheduledReport(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
-    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
+    job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=True)
+    scope_site: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scope_environment: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
     cron_expression: Mapped[str] = mapped_column(String(128), nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     report_format: Mapped[ScheduledReportFormat] = mapped_column(
@@ -994,7 +1055,8 @@ class ScheduledReport(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
-    job: Mapped["Job"] = relationship()
+    job: Mapped["Job | None"] = relationship()
+    profile: Mapped["Profile | None"] = relationship()
     last_delivered_run: Mapped["JobRun | None"] = relationship(foreign_keys=[last_delivered_run_id])
 
 

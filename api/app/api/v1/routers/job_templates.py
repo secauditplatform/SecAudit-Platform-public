@@ -3,17 +3,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.v1.routers.jobs import _job_to_read
-from app.services.dispatch import (
-    commit_and_try_dispatch,
-    correlation_from_request,
-    enqueue_run_dispatch,
-)
+from app.api.v1.routers.jobs import _job_to_read, _validate_profile_version
 from app.core.auth import AuthUser, require_roles
 from app.core.roles import require_operate
-from app.core.config import settings
 from app.core.database import get_db
-from app.models import Host, Job, JobHost, JobRun, JobStatus, JobTemplate, JobTemplateHost, Playbook, Profile, UserRole
+from app.models import Host, Job, JobHost, JobScope, JobTemplate, JobTemplateHost, Playbook, Profile, UserRole
 from app.schemas import (
     DynamicHostFilter,
     JobCreate,
@@ -24,14 +18,18 @@ from app.schemas import (
     JobTemplateUpdate,
 )
 from app.services.audit_log import log_audit_event
+from app.services.network_jobs import load_profile, validate_job_scope
 from app.services.object_rbac import (
+    apply_job_template_scope,
     apply_owner_scope,
     assert_can_access,
     assert_hosts_accessible,
+    assert_job_template_in_scope,
     assign_host_target_scope,
     assign_owner,
 )
-from secaudit_core.notifications import enqueue_run_notification, events_for_terminal_status
+from app.services.run_start import start_job_run
+from secaudit_core.network_scope import profile_is_network
 
 router = APIRouter()
 
@@ -84,6 +82,7 @@ async def list_job_templates(
         )
         .order_by(JobTemplate.name)
     )
+    stmt = apply_job_template_scope(stmt, user)
     stmt = apply_owner_scope(stmt, JobTemplate.owner_sub, user)
     result = await db.execute(stmt)
     return [_template_to_read(item) for item in result.scalars().all()]
@@ -146,6 +145,7 @@ async def get_job_template(
     if not template:
         raise HTTPException(status_code=404, detail="Job template not found")
     assert_can_access(user, template.owner_sub, detail="Job template not found")
+    await assert_job_template_in_scope(db, user, template.id)
     return _template_to_read(template)
 
 
@@ -161,6 +161,7 @@ async def update_job_template(
     if not template:
         raise HTTPException(status_code=404, detail="Job template not found")
     assert_can_access(user, template.owner_sub, detail="Job template not found")
+    await assert_job_template_in_scope(db, user, template.id)
 
     if data.name is not None and data.name != template.name:
         existing = await db.execute(select(JobTemplate).where(JobTemplate.name == data.name))
@@ -218,6 +219,7 @@ async def delete_job_template(
     if not template:
         raise HTTPException(status_code=404, detail="Job template not found")
     assert_can_access(user, template.owner_sub, detail="Job template not found")
+    await assert_job_template_in_scope(db, user, template.id)
 
     template_name = template.name
     await db.delete(template)
@@ -244,6 +246,7 @@ async def apply_job_template(
     if not template:
         raise HTTPException(status_code=404, detail="Job template not found")
     assert_can_access(user, template.owner_sub, detail="Job template not found")
+    await assert_job_template_in_scope(db, user, template.id)
     if not template.is_active:
         raise HTTPException(status_code=409, detail="Job template is inactive")
 
@@ -264,6 +267,17 @@ async def apply_job_template(
             detail="host_ids or dynamic_filter is required when applying a template",
         )
 
+    await _validate_profile_version(db, template.profile_id, None)
+    profile = await load_profile(db, template.profile_id)
+    job_scope = JobScope.NETWORK if profile_is_network(profile) else JobScope.STANDARD
+    network_check_mode = await validate_job_scope(
+        db,
+        scope=job_scope,
+        profile_id=template.profile_id,
+        host_ids=host_ids,
+        network_check_mode=None,
+    )
+
     job_payload = JobCreate(
         name=job_name,
         profile_id=template.profile_id,
@@ -274,9 +288,16 @@ async def apply_job_template(
         is_scheduled=template.is_scheduled,
         is_active=True,
         host_ids=host_ids,
+        scope=job_scope,
+        network_check_mode=network_check_mode,
     )
 
-    job = Job(**job_payload.model_dump(exclude={"host_ids"}))
+    job = Job(
+        **job_payload.model_dump(
+            exclude={"host_ids", "webhook_url", "webhook_enabled", "webhook_events", "network_check_mode"}
+        ),
+        network_check_mode=network_check_mode,
+    )
     assign_owner(job, user)
     assign_host_target_scope(job, user)
     db.add(job)
@@ -301,38 +322,13 @@ async def apply_job_template(
     )
 
     if data.run_after_create:
-        job_run = JobRun(job_id=created_job.id, status=JobStatus.PENDING)
-        db.add(job_run)
-        await db.flush()
-
-        outbox = await enqueue_run_dispatch(
+        await start_job_run(
             db,
-            task_name="app.tasks.run_compliance_job",
-            args=[job_run.id],
-            queue="compliance",
-            callback_kind="job_run",
-            callback_ref_id=job_run.id,
-            correlation=correlation_from_request(
-                request, run_kind="job", run_id=job_run.id
-            ),
+            request,
+            user,
+            created_job,
+            audit_action="job.run",
+            audit_metadata={"from_template_id": template.id},
         )
-        await commit_and_try_dispatch(db, outbox_id=outbox.id, pending_entity=job_run)
-
-        if job_run.status == JobStatus.FAILED:
-            exc = RuntimeError(job_run.error_message or "Failed to dispatch Celery task")
-            enqueue_run_notification(
-                broker_url=settings.celery_broker_url,
-                settings=settings,
-                trigger_events=events_for_terminal_status(JobStatus.FAILED, source="dispatch"),
-                run_kind="job",
-                run_id=job_run.id,
-                job_id=created_job.id,
-                job_name=created_job.name,
-                status=JobStatus.FAILED.value,
-                error_message=str(exc),
-                owner_sub=created_job.owner_sub,
-            )
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        await db.flush()
 
     return _job_to_read(created_job)

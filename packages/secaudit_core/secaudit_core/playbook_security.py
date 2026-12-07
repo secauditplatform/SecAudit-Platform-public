@@ -9,7 +9,7 @@ import yaml
 
 # Controller-side lookups can read the worker environment/files; inventory and
 # credential variables are equally off-limits to an operator-authored playbook.
-_FORBIDDEN_TEMPLATE = re.compile(r"\b(?:lookup|query)\s*\(", re.IGNORECASE)
+_FORBIDDEN_TEMPLATE = re.compile(r"\b(?:lookup|query|q)\s*\(", re.IGNORECASE)
 _FORBIDDEN_VARS = re.compile(
     r"\b(?:hostvars|ansible_password|ansible_ssh_pass|ansible_ssh_private_key_passphrase)\b",
     re.IGNORECASE,
@@ -322,7 +322,7 @@ def assert_playbook_local_execution_policy(content: str) -> None:
     """
     if _FORBIDDEN_TEMPLATE.search(content or ""):
         raise PlaybookSecurityError(
-            "lookup/query is forbidden in playbooks (controller-side data access)"
+            "lookup/query/q is forbidden in playbooks (controller-side data access)"
         )
     if _FORBIDDEN_VARS.search(content or ""):
         raise PlaybookSecurityError(

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, func, select, update
 from sqlalchemy.orm import Session, selectinload, sessionmaker
 
 from app.logging_pub import publish_audit_flow_log
@@ -68,7 +68,7 @@ from secaudit_core.settings import SecAuditSettings
 from secaudit_core.task_outbox import enqueue_outbox_row
 
 
-_NMAP_WALL_TIMEOUT = 180
+NMAP_WALL_TIMEOUT = 180
 
 
 def _cancelled(redis_url: str, run_id: int) -> None:
@@ -260,8 +260,8 @@ def _run_nmap(
                         proc.wait()
                     raise ScanCancelledError()
                 _emit_new_hosts()
-                if time.monotonic() - started >= _NMAP_WALL_TIMEOUT:
-                    _log(run_id, f"nmap timed out after {_NMAP_WALL_TIMEOUT}s, stopping", "warning")
+                if time.monotonic() - started >= NMAP_WALL_TIMEOUT:
+                    _log(run_id, f"nmap timed out after {NMAP_WALL_TIMEOUT}s, stopping", "warning")
                     proc.terminate()
                     try:
                         proc.wait(timeout=10)
@@ -298,12 +298,16 @@ def _run_nmap(
 def _load_ssh_key(secret: str, passphrase: str | None = None):
     import paramiko
 
-    for cls in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.DSSKey):
-        try:
-            return cls.from_private_key(StringIO(secret), password=passphrase)
-        except Exception:
-            continue
-    raise ValueError("Unsupported SSH key")
+    from app.probe_transport import load_paramiko_pkey
+
+    key = load_paramiko_pkey(
+        secret,
+        passphrase,
+        (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.DSSKey),
+    )
+    if key is None:
+        raise ValueError("Unsupported SSH key")
+    return key
 
 
 def _profile_inputs(db: Session) -> list[ProfileMatchInput]:
@@ -436,15 +440,9 @@ def _scan_host_key(ip: str, port: int = 22) -> tuple[str | None, str | None]:
 
 
 def _apply_known_hosts(client, entry: str, ip: str) -> None:
-    from paramiko.hostkeys import HostKeyEntry
+    from app.probe_transport import add_known_hosts
 
-    parsed = HostKeyEntry.from_line(entry.strip())
-    if parsed is None or parsed.key is None:
-        return
-    names = set(parsed.hostnames or [])
-    names.add(ip)
-    for name in names:
-        client.get_host_keys().add(name, parsed.key.get_name(), parsed.key)
+    add_known_hosts(client, entry, extra_names=(ip,))
 
 
 def _prepare_ssh_client(client, ip: str, known_hosts: str | None):
@@ -606,20 +604,19 @@ def _probe_netmiko(
     port: int = 22,
 ) -> str | None:
     try:
-        from netmiko import ConnectHandler
+        from app.probe_transport import open_netmiko
     except ImportError:
         return None
     commands = _NETWORK_COMMANDS.get(family or "", ("show version",))
     for device_type in _network_device_types(blob, family):
         try:
-            with ConnectHandler(
+            with open_netmiko(
                 device_type=device_type,
                 host=ip,
                 port=port,
                 username=username,
                 password=secret,
                 timeout=8,
-                conn_timeout=8,
                 auth_timeout=8,
                 banner_timeout=8,
             ) as connection:
@@ -632,6 +629,8 @@ def _probe_netmiko(
                 text = "\n".join(part for part in chunks if part).strip()
                 if text:
                     return text[:4000]
+        except ImportError:
+            return None
         except Exception:
             continue
     return None
@@ -651,23 +650,25 @@ def _probe_winrm(ip: str, username: str, secret: str, *, ports: set[int] | None 
         import winrm
     except ImportError:
         return None
-    endpoints: list[str] = []
+    settings = SecAuditSettings()
+    allow_http = settings.winrm_allow_http
+    validation = settings.winrm_server_cert_validation_effective
     open_ports = ports or set()
     host = bracket_ipv6_host(ip)
-    if 5986 in open_ports:
+    want_https = (5986 in open_ports) or (not open_ports) or (not allow_http)
+    want_http = allow_http and ((5985 in open_ports) or not open_ports)
+    endpoints: list[str] = []
+    if want_https:
         endpoints.append(f"https://{host}:5986/wsman")
-    if 5985 in open_ports or not open_ports:
+    if want_http:
         endpoints.append(f"http://{host}:5985/wsman")
     if not endpoints:
-        endpoints.append(f"http://{host}:5985/wsman")
+        endpoints.append(f"https://{host}:5986/wsman")
     for endpoint in endpoints:
         try:
-            session = winrm.Session(
-                endpoint,
-                auth=(username, secret),
-                transport="ntlm",
-                server_cert_validation="ignore",
-            )
+            from app.probe_transport import open_winrm
+
+            session = open_winrm(endpoint, username, secret, validation=validation)
             result = session.run_ps(_WINRM_FACTS_PS)
             if result.status_code != 0:
                 continue
@@ -883,18 +884,116 @@ def _log_match(run_id: int, ip: str, cred_id: int | None, skip: str | None, deci
         _log(run_id, f"{ip}: no matching profile{extra_note}", level="warning")
 
 
+def _host_key(row: AuditFlowHost) -> str:
+    fingerprint = (row.ssh_host_key_fingerprint or "").strip().lower()
+    if fingerprint:
+        return f"fp:{fingerprint}"
+    return f"ip:{(row.ip_address or '').strip().lower()}"
+
+
+def _port_set(row: AuditFlowHost) -> set[str]:
+    return {part.strip() for part in (row.open_ports or "").split(",") if part.strip()}
+
+
+def _notify_template_drift(db: Session, run: AuditFlowRun) -> None:
+    """Tell notification and SIEM channels about hosts and ports new since the previous template run."""
+    if not run.template_id:
+        return
+    previous = db.execute(
+        select(AuditFlowRun)
+        .options(selectinload(AuditFlowRun.hosts))
+        .where(
+            AuditFlowRun.template_id == run.template_id,
+            AuditFlowRun.id != run.id,
+            AuditFlowRun.status.in_(
+                (AuditFlowStatus.READY, AuditFlowStatus.RUNNING, AuditFlowStatus.COMPLETED)
+            ),
+        )
+        .order_by(AuditFlowRun.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if previous is None:
+        return
+    current_hosts = list(
+        db.execute(select(AuditFlowHost).where(AuditFlowHost.run_id == run.id)).scalars()
+    )
+    left = {_host_key(row): row for row in previous.hosts or []}
+    right = {_host_key(row): row for row in current_hosts}
+    new_hosts = [
+        row.hostname or row.ip_address
+        for key, row in sorted(right.items())
+        if key not in left and (row.hostname or row.ip_address)
+    ]
+    new_ports: list[str] = []
+    for key, row in sorted(right.items()):
+        prior = left.get(key)
+        if prior is None:
+            continue
+        added = sorted(_port_set(row) - _port_set(prior), key=lambda value: int(value) if value.isdigit() else value)
+        if not added:
+            continue
+        name = row.hostname or row.ip_address
+        new_ports.append(f"{name} ({', '.join(added)})")
+    if not new_hosts and not new_ports:
+        return
+    try:
+        from secaudit_core.enums import NotificationEventType
+        from secaudit_core.notifications import enqueue_platform_notification
+        from secaudit_core.settings import SecAuditSettings
+
+        settings = SecAuditSettings()
+        if new_hosts:
+            shown = ", ".join(new_hosts[:20])
+            if len(new_hosts) > 20:
+                shown = f"{shown} +{len(new_hosts) - 20}"
+            enqueue_platform_notification(
+                broker_url=settings.celery_broker_url,
+                settings=settings,
+                trigger_events=[NotificationEventType.INVENTORY_HOST_NEW.value],
+                status="warning",
+                summary="",
+                template="inventory_new_host",
+                template_values={"run_id": run.id, "hosts": shown},
+                detail=shown,
+            )
+        if new_ports:
+            shown = "; ".join(new_ports[:20])
+            if len(new_ports) > 20:
+                shown = f"{shown} +{len(new_ports) - 20}"
+            enqueue_platform_notification(
+                broker_url=settings.celery_broker_url,
+                settings=settings,
+                trigger_events=[NotificationEventType.INVENTORY_PORT_NEW.value],
+                status="warning",
+                summary="",
+                template="inventory_new_port",
+                template_values={"run_id": run.id, "ports": shown},
+                detail=shown,
+            )
+    except Exception as exc:
+        _log(run.id, f"Inventory drift notification failed: {exc}", level="warning")
+
+
 def run_audit_flow_scan_sync(run_id: int, *, database_url: str, redis_url: str) -> None:
     engine = create_engine(database_url)
     SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
     settings = SecAuditSettings()
     try:
         with SessionLocal() as db:
+            claimed = db.execute(
+                update(AuditFlowRun)
+                .where(
+                    AuditFlowRun.id == run_id,
+                    AuditFlowRun.status == AuditFlowStatus.PENDING,
+                )
+                .values(status=AuditFlowStatus.SCANNING, started_at=datetime.now(UTC))
+            )
+            db.commit()
+            if claimed.rowcount != 1:
+                return
             run = db.get(AuditFlowRun, run_id)
             if run is None:
                 return
-            run.status = AuditFlowStatus.SCANNING
-            run.started_at = datetime.now(UTC)
-            db.commit()
             _log(run_id, f"Task #{run_id} started")
             first_target = (run.targets_json or [None])[0]
             set_audit_flow_progress(redis_url, run_id, phase="queued", target=first_target, address=first_target)
@@ -1119,6 +1218,7 @@ def run_audit_flow_scan_sync(run_id: int, *, database_url: str, redis_url: str) 
                         _log(run_id, f"Saved {saved} host(s) to inventory")
                     run.status = AuditFlowStatus.READY
                     run.finished_at = datetime.now(UTC)
+                    _notify_template_drift(db, run)
                     _maybe_enqueue_auto_execute(db, run)
                     db.commit()
                     _log(run_id, f"Scan finished: {run.hosts_found} host(s)")
@@ -1229,6 +1329,7 @@ def run_audit_flow_reprobe_sync(
                 if run and run.status == AuditFlowStatus.SCANNING:
                     run.status = AuditFlowStatus.READY
                     run.finished_at = datetime.now(UTC)
+                    _notify_template_drift(db, run)
                     db.commit()
                 _log(run_id, f"Re-probe finished ({len(targets)} host(s))")
             except ScanCancelledError:

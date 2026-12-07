@@ -14,6 +14,23 @@ def _parse_hhmm(value: str) -> tuple[int, int]:
     return max(0, min(23, hour)), max(0, min(59, minute))
 
 
+def validate_hhmm(value: str) -> bool:
+    """Strict H:MM / HH:MM for schema validators; runtime parsing stays lenient."""
+    parts = (value or "").strip().split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return False
+    hour, minute = int(parts[0]), int(parts[1])
+    return hour <= 23 and minute <= 59
+
+
+def validate_tz(value: str) -> bool:
+    try:
+        ZoneInfo((value or "").strip())
+        return True
+    except Exception:
+        return False
+
+
 def _days(raw: str) -> set[int]:
     out: set[int] = set()
     for part in (raw or "").split(","):
@@ -36,17 +53,21 @@ def window_allows_now(window: Any, *, now: datetime | None = None) -> bool:
         tz = ZoneInfo("UTC")
     moment = (now or datetime.now(tz)).astimezone(tz)
     # Python weekday: Mon=0 .. Sun=6 — matches our storage.
-    if moment.weekday() not in _days(getattr(window, "days_of_week", "0,1,2,3,4")):
-        return False
+    days = _days(getattr(window, "days_of_week", "0,1,2,3,4"))
     start_h, start_m = _parse_hhmm(getattr(window, "start_time", "00:00"))
     end_h, end_m = _parse_hhmm(getattr(window, "end_time", "23:59"))
     minutes = moment.hour * 60 + moment.minute
     start = start_h * 60 + start_m
     end = end_h * 60 + end_m
     if start <= end:
-        return start <= minutes <= end
-    # Overnight window, e.g. 22:00–06:00
-    return minutes >= start or minutes <= end
+        return moment.weekday() in days and start <= minutes <= end
+    # Overnight window, e.g. Fri 22:00–06:00: inside on the start day after
+    # `start`, or on the next day before `end` (the window spills into it).
+    if minutes >= start:
+        return moment.weekday() in days
+    if minutes <= end:
+        return (moment.weekday() - 1) % 7 in days
+    return False
 
 
 def matching_windows(windows: list[Any], *, site: str | None, environment: str | None) -> list[Any]:

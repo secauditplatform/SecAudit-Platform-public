@@ -295,13 +295,19 @@ def _primary_audit_script(db: Session, profile_id: int) -> CheckScript | None:
     return active[0] if active else None
 
 
+def _job_scope(row: AuditFlowHost, host: Host) -> JobScope:
+    os_type = row.platform or host.os_type or "linux"
+    return JobScope.NETWORK if os_type == "network" else JobScope.STANDARD
+
+
 def _launch_profile_job(
     db: Session,
     run: AuditFlowRun,
-    row: AuditFlowHost,
+    hosts: list[Host],
     *,
     profile_id: int,
-    host: Host,
+    scope: JobScope,
+    label: str,
 ) -> tuple[JobRun, int]:
     playbook = _playbook_for_profile(db, profile_id)
     execution_type = None
@@ -310,21 +316,25 @@ def _launch_profile_job(
         if audit_script is None:
             raise ValueError("No compliance playbook or audit script for the selected profile")
         execution_type = audit_script.execution_type
-    os_type = row.platform or host.os_type or "linux"
     stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
     job = Job(
-        name=f"AuditFlow {row.ip_address} ({stamp})"[:256],
+        name=f"AuditFlow {label} ({stamp})"[:256],
         profile_id=profile_id,
         playbook_id=playbook.id if playbook else None,
         execution_type=execution_type,
         is_active=False,
         is_scheduled=False,
-        scope=JobScope.NETWORK if os_type == "network" else JobScope.STANDARD,
+        scope=scope,
         owner_sub=run.owner_sub,
     )
     db.add(job)
     db.flush()
-    db.add(JobHost(job_id=job.id, host_id=host.id))
+    seen_hosts: set[int] = set()
+    for host in hosts:
+        if host.id in seen_hosts:
+            continue
+        seen_hosts.add(host.id)
+        db.add(JobHost(job_id=job.id, host_id=host.id))
     job_run = JobRun(job_id=job.id, status=JobStatus.PENDING)
     db.add(job_run)
     db.flush()
@@ -342,45 +352,6 @@ def _launch_profile_job(
         },
     )
     return job_run, outbox.id
-
-
-def _launch_host_checks(db: Session, run: AuditFlowRun, row: AuditFlowHost) -> list[int]:
-    host, _cred = _ensure_job_target(db, run, row)
-    outbox_ids: list[int] = []
-    if row.profile_id and not row.job_run_id:
-        job_run, outbox_id = _launch_profile_job(
-            db, run, row, profile_id=row.profile_id, host=host
-        )
-        row.job_run_id = job_run.id
-        row.skip_reason = "checking"
-        row.skip_detail = None
-        outbox_ids.append(outbox_id)
-
-    extra_runs = list(row.extra_runs_json or [])
-    launched_profiles = {int(item["profile_id"]) for item in extra_runs if item.get("profile_id")}
-    extras = []
-    for item in row.extra_profiles_json or []:
-        extras.append(dict(item))
-        if not item.get("selected"):
-            continue
-        profile_id = int(item["profile_id"])
-        if profile_id in launched_profiles or profile_id == row.profile_id:
-            continue
-        job_run, outbox_id = _launch_profile_job(
-            db, run, row, profile_id=profile_id, host=host
-        )
-        extra_runs.append(
-            {
-                "profile_id": profile_id,
-                "profile_name": item.get("profile_name") or item.get("label"),
-                "job_run_id": job_run.id,
-            }
-        )
-        launched_profiles.add(profile_id)
-        outbox_ids.append(outbox_id)
-    row.extra_profiles_json = extras
-    row.extra_runs_json = extra_runs
-    return outbox_ids
 
 
 def run_audit_flow_execute_sync(run_id: int, *, database_url: str, redis_url: str) -> dict:
@@ -422,6 +393,8 @@ def run_audit_flow_execute_sync(run_id: int, *, database_url: str, redis_url: st
             db.flush()
             _log(run_id, f"Auto-execute: starting checks for {len(selected)} selected host(s)")
 
+            primary: dict[tuple[int, JobScope], list[tuple[AuditFlowHost, Host]]] = {}
+            extras: dict[tuple[int, JobScope], list[tuple[AuditFlowHost, Host, dict]]] = {}
             for row in selected:
                 launched_extra_ids = {
                     int(item["profile_id"])
@@ -447,12 +420,79 @@ def run_audit_flow_execute_sync(run_id: int, *, database_url: str, redis_url: st
                     row.skip_detail = "No working credential pair"
                     continue
                 try:
-                    outbox_ids = _launch_host_checks(db, run, row)
-                    launched += len(outbox_ids)
+                    host, _cred = _ensure_job_target(db, run, row)
                 except Exception as exc:
                     row.skip_reason = "playbook_failed"
                     row.skip_detail = str(exc)[:1000]
                     _log(run_id, f"{row.ip_address}: auto-execute failed — {exc}", level="warning")
+                    continue
+                scope = _job_scope(row, host)
+                if row.profile_id and not row.job_run_id:
+                    primary.setdefault((int(row.profile_id), scope), []).append((row, host))
+                for item in pending_extras:
+                    extras.setdefault((int(item["profile_id"]), scope), []).append((row, host, item))
+
+            for (profile_id, scope), members in primary.items():
+                label = next((row.profile_name for row, _host in members if row.profile_name), None)
+                label = label or f"profile {profile_id}"
+                try:
+                    job_run, _outbox_id = _launch_profile_job(
+                        db,
+                        run,
+                        [host for _row, host in members],
+                        profile_id=profile_id,
+                        scope=scope,
+                        label=label,
+                    )
+                except Exception as exc:
+                    for row, _host in members:
+                        row.skip_reason = "playbook_failed"
+                        row.skip_detail = str(exc)[:1000]
+                    _log(run_id, f"profile {profile_id}: auto-execute failed — {exc}", level="warning")
+                    continue
+                for row, _host in members:
+                    row.job_run_id = job_run.id
+                    row.skip_reason = "checking"
+                    row.skip_detail = None
+                launched += 1
+
+            for (profile_id, scope), members in extras.items():
+                label = next(
+                    (
+                        (item.get("profile_name") or item.get("label"))
+                        for _row, _host, item in members
+                        if item.get("profile_name") or item.get("label")
+                    ),
+                    None,
+                )
+                label = label or f"profile {profile_id}"
+                try:
+                    job_run, _outbox_id = _launch_profile_job(
+                        db,
+                        run,
+                        [host for _row, host, _item in members],
+                        profile_id=profile_id,
+                        scope=scope,
+                        label=str(label),
+                    )
+                except Exception as exc:
+                    for row, _host, _item in members:
+                        if not row.job_run_id:
+                            row.skip_reason = "playbook_failed"
+                            row.skip_detail = str(exc)[:1000]
+                    _log(run_id, f"profile {profile_id}: auto-execute failed — {exc}", level="warning")
+                    continue
+                for row, _host, item in members:
+                    extra_runs = list(row.extra_runs_json or [])
+                    extra_runs.append(
+                        {
+                            "profile_id": profile_id,
+                            "profile_name": item.get("profile_name") or item.get("label"),
+                            "job_run_id": job_run.id,
+                        }
+                    )
+                    row.extra_runs_json = extra_runs
+                launched += 1
 
             if all(job_run_ids_for_host(h) or h.skip_reason for h in run.hosts):
                 if not any(job_run_ids_for_host(h) for h in run.hosts):

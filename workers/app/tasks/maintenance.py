@@ -1,8 +1,15 @@
 from datetime import UTC, datetime, timedelta
 
+import httpx
+
 from secaudit_core.beat_lock import acquire_beat_lock, release_beat_lock
-from secaudit_core.celery_observability import evaluate_worker_heartbeat, touch_beat_heartbeat
+from secaudit_core.celery_observability import (
+    evaluate_worker_heartbeat,
+    queue_depths,
+    touch_beat_heartbeat,
+)
 from secaudit_core.job_run_retention import archive_check_raw_output, purge_old_job_runs
+from secaudit_core.retention import sweep_retention
 from secaudit_core.enums import JobStatus, NotificationEventType
 from secaudit_core.models import Job, JobRun, RemediationJob, RemediationRun
 from secaudit_core.notifications import deliver_notifications, enqueue_platform_notification
@@ -25,23 +32,38 @@ from app.notify import emit_run_notification
 from app.tasks.compliance import SessionLocal
 
 
-def _active_celery_task_ids() -> set[str] | None:
+def _active_celery_task_ids() -> tuple[set[str] | None, dict[str, int]]:
+    """Active/reserved task ids, plus reserved counts per routing key."""
     try:
         inspector = celery_app.control.inspect(timeout=2.0)
         if inspector is None:
-            return None
+            return None, {}
+        active = inspector.active() or {}
+        reserved = inspector.reserved() or {}
         task_ids: set[str] = set()
-        for tasks_by_worker in (inspector.active() or {}, inspector.reserved() or {}):
+        for tasks_by_worker in (active, reserved):
             for tasks in tasks_by_worker.values():
                 for task in tasks:
                     if isinstance(task, dict) and task.get("id"):
                         task_ids.add(str(task["id"]))
-        return task_ids
+        reserved_by_queue: dict[str, int] = {}
+        for tasks in reserved.values():
+            for task in tasks:
+                if isinstance(task, dict):
+                    key = str((task.get("delivery_info") or {}).get("routing_key") or "")
+                    reserved_by_queue[key] = reserved_by_queue.get(key, 0) + 1
+        return task_ids, reserved_by_queue
     except Exception:
-        return None
+        return None, {}
 
 
-@celery_app.task(name="app.tasks.maintenance.send_notification")
+@celery_app.task(
+    name="app.tasks.maintenance.send_notification",
+    autoretry_for=(httpx.HTTPError,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    max_retries=3,
+)
 def send_notification_task(payload: dict) -> dict:
     if not settings.notifications_enabled:
         return {"skipped": True, "reason": "notifications_disabled"}
@@ -71,18 +93,12 @@ def check_worker_heartbeat_task() -> dict:
         max_age = int(result["max_age_seconds"])
 
         if transition == "stale":
-            detail = (
-                f"Heartbeat timestamp missing (max age {max_age}s)"
-                if age is None
-                else f"Heartbeat age {int(age)}s exceeds max {max_age}s"
-            )
             enqueue_platform_notification(
                 broker_url=settings.celery_broker_url,
                 settings=settings,
                 trigger_events=[NotificationEventType.WORKER_HEARTBEAT_STALE.value],
                 status="failed",
-                summary="Celery worker heartbeat is stale — workers may be down or blocked",
-                detail=detail,
+                summary="",
                 age_seconds=age if isinstance(age, (int, float)) else None,
                 max_age_seconds=max_age,
             )
@@ -92,12 +108,7 @@ def check_worker_heartbeat_task() -> dict:
                 settings=settings,
                 trigger_events=[NotificationEventType.WORKER_HEARTBEAT_RECOVERED.value],
                 status="ok",
-                summary="Celery worker heartbeat recovered",
-                detail=(
-                    f"Heartbeat age {int(age)}s (max {max_age}s)"
-                    if isinstance(age, (int, float))
-                    else f"Heartbeat healthy again (max {max_age}s)"
-                ),
+                summary="",
                 age_seconds=age if isinstance(age, (int, float)) else None,
                 max_age_seconds=max_age,
             )
@@ -156,6 +167,24 @@ def archive_check_raw_output_task() -> dict:
                 db,
                 retention_days=settings.check_result_raw_retention_days,
             )
+    finally:
+        release_beat_lock(lock_client, lock_key, lock_token)
+
+
+@celery_app.task(name="app.tasks.maintenance.sweep_retention")
+def sweep_retention_task() -> dict:
+    lock_key = "beat:schedule_lock:sweep_retention"
+    lock_client, lock_token = acquire_beat_lock(
+        settings.redis_url,
+        lock_key,
+        ttl_seconds=settings.beat_lock_ttl_seconds,
+    )
+    if lock_token is None:
+        return {"skipped": True, "reason": "lock_not_acquired"}
+    try:
+        touch_beat_heartbeat(settings.redis_url, ttl_seconds=max(180, settings.beat_lock_ttl_seconds * 3))
+        with SessionLocal() as db:
+            return sweep_retention(db, settings)
     finally:
         release_beat_lock(lock_client, lock_key, lock_token)
 
@@ -226,9 +255,13 @@ def _notify_expiring_waivers(db) -> int:
                 settings=settings,
                 trigger_events=[NotificationEventType.WAIVER_EXPIRING.value],
                 status="warning",
-                summary=(
-                    f"Waiver #{waiver.id} for {waiver.rule_tech_name} expires in {days_left} day(s)"
-                ),
+                summary="",
+                template="waiver_summary",
+                template_values={
+                    "waiver_id": waiver.id,
+                    "rule": waiver.rule_tech_name,
+                    "days": days_left,
+                },
                 detail=(
                     f"profile_id={waiver.profile_id}; host_id={waiver.host_id}; "
                     f"expires_at={expires.isoformat()}; reason={waiver.reason or ''}"
@@ -288,11 +321,27 @@ def sweep_stale_runs_task() -> dict:
         pending_notifications: list[dict] = []
 
         with SessionLocal() as db:
-            result = sweep_stale_runs(db, running_cutoff, pending_cutoff=pending_cutoff)
+            active_task_ids, reserved_by_queue = _active_celery_task_ids()
+            # Backlog (queued or worker-reserved messages) means a run may be
+            # legitimately waiting — do not fail pending orphans / worker-lost
+            # runs this cycle. The 12h stale sweep remains the backstop.
+            depths = queue_depths(settings.redis_url)
+            backlog_queues = frozenset(
+                queue
+                for queue in ("compliance", "remediation")
+                if int(depths.get(queue, 0)) + int(reserved_by_queue.get(queue, 0)) > 0
+            )
+            result = sweep_stale_runs(
+                db,
+                running_cutoff,
+                pending_cutoff=pending_cutoff,
+                defer_pending_runs=bool(backlog_queues),
+            )
             worker_lost = {"job_runs": [], "remediation_runs": []}
-            active_task_ids = _active_celery_task_ids()
             if active_task_ids is not None:
-                worker_lost = reconcile_worker_lost_runs(db, active_task_ids)
+                worker_lost = reconcile_worker_lost_runs(
+                    db, active_task_ids, backlog_queues=backlog_queues
+                )
 
             for run_id in result["job_runs"] + result["pending_job_runs"] + worker_lost["job_runs"]:
                 job_run = db.get(JobRun, run_id)

@@ -3,12 +3,28 @@ import { useEffect, useState } from "react";
 import { api, type SystemHealth } from "../api/client";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
+import { IconCheck, IconUserRound, IconUsers } from "./ui/Icons";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 
 const COMPONENT_ORDER = ["postgres", "redis", "worker", "beat"] as const;
 const QUEUE_ORDER = ["compliance", "remediation", "inventory", "aag", "maintenance"] as const;
+
+const APPROVAL_OPTIONS = [
+  {
+    required: true,
+    icon: <IconUsers />,
+    labelKey: "settings.remediationApprovalSecond",
+    hintKey: "settings.remediationApprovalSecondHint",
+  },
+  {
+    required: false,
+    icon: <IconUserRound />,
+    labelKey: "settings.remediationApprovalSingle",
+    hintKey: "settings.remediationApprovalSingleHint",
+  },
+] as const;
 
 function statusVariant(status: string): "success" | "danger" | "neutral" {
   if (status === "ok") return "success";
@@ -52,6 +68,18 @@ export function SystemHealthSettings() {
         prev ? { ...prev, retention_days: result.retention_days } : prev
       );
       toast.success(t("settings.healthRetentionSaved"));
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
+  });
+
+  const saveApproval = useMutation({
+    mutationFn: (required: boolean) =>
+      api.updateSystemHealthSettings({ remediation_approval_required: required }),
+    onSuccess: (result) => {
+      queryClient.setQueryData<SystemHealth>(["system-health"], (prev) =>
+        prev ? { ...prev, remediation_approval_required: result.remediation_approval_required } : prev
+      );
+      toast.success(t("settings.remediationApprovalSaved"));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });
@@ -189,6 +217,48 @@ export function SystemHealthSettings() {
               ? t("settings.healthRetentionDays", { days: data.retention_days })
               : t("settings.healthRetentionOff")}
           </p>
+        </div>
+      </section>
+
+      <section className="pf-settings-block" aria-labelledby="settings-remediation-approval">
+        <div className="pf-settings-block__head">
+          <h3 id="settings-remediation-approval" className="pf-settings-block__title">
+            {t("settings.remediationApproval")}
+          </h3>
+          <p className="pf-settings-block__desc">{t("settings.remediationApprovalDesc")}</p>
+        </div>
+        <div
+          className="pf-theme-tiles pf-theme-tiles--two"
+          role="radiogroup"
+          aria-label={t("settings.remediationApproval")}
+        >
+          {APPROVAL_OPTIONS.map((option) => {
+            const active = data.remediation_approval_required === option.required;
+            return (
+              <button
+                key={String(option.required)}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`pf-theme-tile${active ? " is-active" : ""}`}
+                disabled={saveApproval.isPending}
+                onClick={() => {
+                  if (!active) saveApproval.mutate(option.required);
+                }}
+              >
+                <span className="pf-theme-tile__icon" aria-hidden>
+                  {option.icon}
+                </span>
+                <span className="pf-theme-tile__copy">
+                  <span className="pf-theme-tile__label">{t(option.labelKey)}</span>
+                  <span className="pf-theme-tile__hint">{t(option.hintKey)}</span>
+                </span>
+                <span className="pf-theme-tile__check" aria-hidden>
+                  {active ? <IconCheck /> : null}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </section>
 

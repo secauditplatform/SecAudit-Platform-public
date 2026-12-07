@@ -1,7 +1,9 @@
 import base64
 import secrets
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import winrm
 from secaudit_core.inventory_scan import bracket_ipv6_host
@@ -42,16 +44,19 @@ def winrm_use_ssl(port: int) -> bool:
     return int(port) == WINRM_HTTPS_PORT
 
 
-def iter_winrm_targets(port: int) -> list[tuple[int, bool]]:
-    """Return WinRM (port, use_ssl) attempts in priority order."""
+def iter_winrm_targets(port: int, *, allow_http: bool | None = None) -> list[tuple[int, bool]]:
+    """Return WinRM (port, use_ssl) attempts. HTTPS first; HTTP only if allowed."""
+    if allow_http is None:
+        allow_http = _settings.winrm_allow_http
     normalized = normalize_winrm_port(port)
-    if normalized == WINRM_HTTPS_PORT:
-        ordered = [(WINRM_HTTPS_PORT, True), (WINRM_HTTP_PORT, False)]
-    else:
-        # Default and discovery ports: prefer HTTP WinRM, then HTTPS.
-        ordered = [(WINRM_HTTP_PORT, False), (WINRM_HTTPS_PORT, True)]
-        if normalized not in (WINRM_HTTP_PORT, WINRM_HTTPS_PORT):
-            ordered.insert(0, (normalized, winrm_use_ssl(normalized)))
+    ordered: list[tuple[int, bool]] = []
+    if normalized not in (WINRM_HTTP_PORT, WINRM_HTTPS_PORT) and (
+        allow_http or winrm_use_ssl(normalized)
+    ):
+        ordered.append((normalized, winrm_use_ssl(normalized)))
+    ordered.append((WINRM_HTTPS_PORT, True))
+    if allow_http:
+        ordered.append((WINRM_HTTP_PORT, False))
 
     seen: set[tuple[int, bool]] = set()
     targets: list[tuple[int, bool]] = []
@@ -194,6 +199,7 @@ def _collect_winrm_output(
     shell_id: str,
     command_id: str,
     cancel_event: threading.Event,
+    deadline: float | None = None,
 ) -> tuple[bytes, bytes, int]:
     stdout_parts: list[bytes] = []
     stderr_parts: list[bytes] = []
@@ -202,6 +208,8 @@ def _collect_winrm_output(
     while not command_done:
         if cancel_event.is_set():
             raise InterruptedError("Job run cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("WinRM command exceeded the caller's timeout budget")
         try:
             stdout, stderr, return_code, command_done = session.protocol.get_command_output_raw(
                 shell_id, command_id
@@ -225,6 +233,7 @@ def _run_ps_until_finished_or_cancelled(
     session: winrm.Session,
     ps_command: str,
     cancel_event: threading.Event,
+    deadline: float | None = None,
 ):
     """Run PowerShell while the shell id is known, so cancel can delete that shell."""
     raise_if_cancelled()
@@ -235,8 +244,10 @@ def _run_ps_until_finished_or_cancelled(
         if cancel_event.is_set():
             raise InterruptedError("Job run cancelled")
         command_id = session.protocol.run_command(shell_id, _encoded_powershell_command(ps_command))
-        stdout, stderr, status_code = _collect_winrm_output(session, shell_id, command_id, cancel_event)
-        result = winrm.Response((stdout, stderr, status_code))
+        stdout, stderr, status_code = _collect_winrm_output(
+            session, shell_id, command_id, cancel_event, deadline
+        )
+        result = SimpleNamespace(std_out=stdout, std_err=stderr, status_code=status_code)
         if result.std_err:
             result.std_err = session._clean_error_msg(result.std_err)
         return result
@@ -258,12 +269,13 @@ def _invoke_run_ps(
     session: winrm.Session,
     ps_command: str,
     cancel_event: threading.Event | None,
+    deadline: float | None = None,
 ):
     raise_if_cancelled()
     if cancel_event is None:
         result = session.run_ps(ps_command)
     else:
-        result = _run_ps_until_finished_or_cancelled(session, ps_command, cancel_event)
+        result = _run_ps_until_finished_or_cancelled(session, ps_command, cancel_event, deadline)
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Job run cancelled")
     return result
@@ -274,6 +286,7 @@ def _run_ps_script_staged(
     ps_command: str,
     script_stem: str,
     cancel_event: threading.Event | None,
+    deadline: float | None = None,
 ):
     token = secrets.token_hex(8)
     safe_stem = _safe_script_stem(script_stem)
@@ -285,6 +298,7 @@ def _run_ps_script_staged(
         session,
         _build_temp_cleanup_command(b64_name),
         cancel_event,
+        deadline,
     )
 
     index = 0
@@ -297,6 +311,7 @@ def _run_ps_script_staged(
                 session,
                 _build_b64_chunk_command(b64_name, chunk, append=append),
                 cancel_event,
+                deadline,
             )
         )
         index += chunk_size
@@ -319,6 +334,7 @@ try {{
   if (Test-Path -LiteralPath $scriptPath) {{ Remove-Item -LiteralPath $scriptPath -Force }}
 }}""",
         cancel_event,
+        deadline,
     )
 
 
@@ -327,10 +343,11 @@ def _execute_ps_script(
     ps_command: str,
     script_stem: str,
     cancel_event: threading.Event | None,
+    deadline: float | None = None,
 ):
     if _should_stage_ps_script(ps_command):
-        return _run_ps_script_staged(session, ps_command, script_stem, cancel_event)
-    return _invoke_run_ps(session, ps_command, cancel_event)
+        return _run_ps_script_staged(session, ps_command, script_stem, cancel_event, deadline)
+    return _invoke_run_ps(session, ps_command, cancel_event, deadline)
 
 
 def _run_winrm_once(
@@ -368,7 +385,9 @@ def _run_winrm_once(
             read_timeout_sec=operation_timeout + WINRM_READ_TIMEOUT_SLACK_SEC,
         )
 
-        result = _execute_ps_script(session, ps_command, script_stem, cancel_event)
+        # One wall-clock budget for the whole script (all staged chunks share it).
+        deadline = time.monotonic() + max(1, int(timeout))
+        result = _execute_ps_script(session, ps_command, script_stem, cancel_event, deadline)
         return _checked_output(result)
 
 
@@ -390,7 +409,8 @@ def run_script_over_winrm(
     cancel_event = cancel_event if cancel_event is not None else get_cancel_event()
     raise_if_cancelled()
 
-    script_content = script_path.read_text(encoding="utf-8", errors="replace")
+    # A BOM left in the middle, after the env prefix, makes Windows PowerShell 5.1 mis-decode the script.
+    script_content = script_path.read_text(encoding="utf-8-sig", errors="replace").replace("\ufeff", "")
     validation = server_cert_validation or _settings.winrm_server_cert_validation_effective
 
     ps_command = script_content

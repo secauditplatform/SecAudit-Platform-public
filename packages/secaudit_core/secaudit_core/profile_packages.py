@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from secaudit_core.enums import ExecutionType
+from secaudit_core.enums import ExecutionType, RemediationRisk
 
 SCRIPT_EXTENSIONS: dict[str, ExecutionType] = {
     ".sh": ExecutionType.SSH,
@@ -45,6 +45,32 @@ LEGACY_RULE_FIELD_KEYS = frozenset(
     alias for aliases in RULE_FIELD_ALIASES.values() for alias in aliases
 )
 _RULE_NUMBER = re.compile(r"^RULE0*(\d+)$", re.IGNORECASE)
+_REGISTRY_KEY = re.compile(r"^(HKLM|HKCU|HKCR|HKU|HKCC|HKEY_[A-Z_]+):", re.IGNORECASE)
+
+
+def parse_backup_paths(value: object) -> list[str]:
+    """Keep only file paths and registry keys. Free-text scope is not a snapshot list."""
+    if value is None:
+        return []
+    chunks: list[str] = []
+    if isinstance(value, str):
+        chunks = re.split(r"[\n,;]+", value)
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, str):
+                chunks.extend(re.split(r"[\n,;]+", item))
+    else:
+        return []
+    paths: list[str] = []
+    seen: set[str] = set()
+    for chunk in chunks:
+        item = chunk.strip()
+        if not item or item in seen:
+            continue
+        if item.startswith("/") or _REGISTRY_KEY.match(item):
+            seen.add(item)
+            paths.append(item)
+    return paths
 
 
 def rule_identity_keys(*values: str) -> list[str]:
@@ -610,6 +636,13 @@ def _rule_field_raw(raw: dict, canonical: str) -> str | None:
     return text or None
 
 
+def normalize_remediation_risk(value: object) -> str | None:
+    """Rule risk as a RemediationRisk value (enum members unwrapped); anything else is unassessed."""
+    raw = getattr(value, "value", value)
+    text = str(raw or "").strip().lower()
+    return text if text in {item.value for item in RemediationRisk} else None
+
+
 def _strip_legacy_rule_fields(raw: dict) -> None:
     for key in LEGACY_RULE_FIELD_KEYS:
         raw.pop(key, None)
@@ -646,8 +679,10 @@ def _normalize_rule_record(raw: dict) -> dict | None:
         "explanation": _rule_field_raw(raw, "explanation"),
         "impact": _rule_field_raw(raw, "impact"),
         "scope": _rule_field_raw(raw, "scope"),
+        "backup_paths": parse_backup_paths(raw.get("backup_paths")),
         "check_script": _rule_field_raw(raw, "check_script"),
         "scap_rule_id": str(raw.get("scap_rule_id") or "").strip() or None,
+        "remediation_risk": normalize_remediation_risk(raw.get("remediation_risk")),
         "criticality": _rule_field_raw(raw, "criticality"),
         "label": str(raw.get("label") or "").strip() or None,
         "operator": str(raw.get("operator") or "").strip() or None,
@@ -724,8 +759,10 @@ def load_profile_rules_metadata(package_dir: Path, *, limit: int | None = None) 
             "explanation": item.get("explanation"),
             "impact": item.get("impact"),
             "scope": item.get("scope"),
+            "backup_paths": item.get("backup_paths") or [],
             "check_script": item.get("check_script"),
             "scap_rule_id": item.get("scap_rule_id"),
+            "remediation_risk": item.get("remediation_risk"),
             "criticality": item.get("criticality"),
             "operator": item.get("operator"),
             "target_value": item.get("target_value"),
@@ -832,6 +869,18 @@ def update_profile_rule_in_package(
         raise LookupError(f"Rule '{requirement_id}' not found")
 
     changes: dict[str, dict[str, str | None]] = {}
+    if "backup_paths" in updates:
+        new_paths = parse_backup_paths(updates.get("backup_paths"))
+        old_paths = parse_backup_paths(target_raw.get("backup_paths"))
+        if new_paths != old_paths:
+            if new_paths:
+                target_raw["backup_paths"] = new_paths
+            else:
+                target_raw.pop("backup_paths", None)
+            changes["backup_paths"] = {
+                "from": "\n".join(old_paths) or None,
+                "to": "\n".join(new_paths) or None,
+            }
     for field in EDITABLE_RULE_FIELDS:
         if field not in updates:
             continue
@@ -850,6 +899,21 @@ def update_profile_rule_in_package(
         for alias in RULE_FIELD_ALIASES.get(field, ()):
             target_raw.pop(alias, None)
         changes[field] = {"from": old_value, "to": normalized_new}
+
+    if "remediation_risk" in updates:
+        # An enum, not free text: null clears the assessment.
+        new_risk = normalize_remediation_risk(updates["remediation_risk"])
+        if new_risk is None and updates["remediation_risk"] is not None:
+            raise ValueError(
+                "remediation_risk must be one of: " + ", ".join(item.value for item in RemediationRisk)
+            )
+        old_risk = normalize_remediation_risk(target_raw.get("remediation_risk"))
+        if new_risk != old_risk:
+            if new_risk is None:
+                target_raw.pop("remediation_risk", None)
+            else:
+                target_raw["remediation_risk"] = new_risk
+            changes["remediation_risk"] = {"from": old_risk, "to": new_risk}
 
     if not changes:
         raise ValueError("No changes to apply")
@@ -888,8 +952,10 @@ def update_profile_rule_in_package(
             "explanation": normalized.get("explanation"),
             "impact": normalized.get("impact"),
             "scope": normalized.get("scope"),
+            "backup_paths": normalized.get("backup_paths") or [],
             "check_script": normalized.get("check_script"),
             "scap_rule_id": normalized.get("scap_rule_id"),
+            "remediation_risk": normalized.get("remediation_risk"),
             "criticality": normalized.get("criticality"),
         },
         "profile_version": version_after,

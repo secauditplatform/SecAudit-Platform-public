@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
 
@@ -17,7 +17,8 @@ from app.schemas import (
 )
 from app.services.audit_log import log_audit_event
 from app.services.object_rbac import apply_owner_scope, assert_job_access
-from secaudit_core.scheduled_reports import deliver_scheduled_report
+from app.services.waivers import assert_profile_exists
+from secaudit_core.scheduled_reports import deliver_scheduled_report, schedule_has_target
 from secaudit_core.sensitive_data import redact_sensitive
 
 router = APIRouter()
@@ -25,11 +26,25 @@ _delivery_engine = create_engine(settings.database_url_sync, pool_pre_ping=True)
 _DeliverySession = sessionmaker(_delivery_engine, expire_on_commit=False)
 
 
+def _scope_value(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > 64:
+        raise HTTPException(status_code=400, detail="Scope value is too long")
+    return cleaned
+
+
 def _schedule_to_read(schedule: ScheduledReport) -> ScheduledReportRead:
     return ScheduledReportRead(
         id=schedule.id,
         name=schedule.name,
         job_id=schedule.job_id,
+        scope_site=schedule.scope_site,
+        scope_environment=schedule.scope_environment,
+        profile_id=schedule.profile_id,
         cron_expression=schedule.cron_expression,
         is_active=schedule.is_active,
         report_format=schedule.report_format,
@@ -41,6 +56,11 @@ def _schedule_to_read(schedule: ScheduledReport) -> ScheduledReportRead:
         created_at=schedule.created_at,
         updated_at=schedule.updated_at,
     )
+
+
+async def _assert_schedule_visible(db: AsyncSession, user: AuthUser, schedule: ScheduledReport) -> None:
+    if schedule.job_id is not None:
+        await assert_job_access(db, user, schedule.job_id)
 
 
 def _encrypt_secret(secret: str | None) -> str | None:
@@ -66,8 +86,12 @@ async def list_scheduled_reports(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
 ) -> list[ScheduledReportRead]:
-    stmt = select(ScheduledReport).join(Job, ScheduledReport.job_id == Job.id)
-    stmt = apply_owner_scope(stmt, Job.owner_sub, user).order_by(ScheduledReport.name)
+    visible_jobs = apply_owner_scope(select(Job.id), Job.owner_sub, user)
+    stmt = (
+        select(ScheduledReport)
+        .where(or_(ScheduledReport.job_id.is_(None), ScheduledReport.job_id.in_(visible_jobs)))
+        .order_by(ScheduledReport.name)
+    )
     result = await db.execute(stmt)
     return [_schedule_to_read(item) for item in result.scalars().all()]
 
@@ -83,11 +107,16 @@ async def create_scheduled_report(
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Scheduled report with this name already exists")
 
-    await assert_job_access(db, user, data.job_id)
-
+    if data.job_id is not None:
+        await assert_job_access(db, user, data.job_id)
+    if data.profile_id is not None:
+        await assert_profile_exists(db, data.profile_id)
     schedule = ScheduledReport(
         name=data.name,
         job_id=data.job_id,
+        scope_site=_scope_value(data.scope_site),
+        scope_environment=_scope_value(data.scope_environment),
+        profile_id=data.profile_id,
         cron_expression=data.cron_expression,
         is_active=data.is_active,
         report_format=data.report_format,
@@ -95,6 +124,11 @@ async def create_scheduled_report(
         config_json=data.config_json,
         encrypted_secret=_encrypt_secret(data.secret),
     )
+    if not schedule_has_target(schedule):
+        raise HTTPException(
+            status_code=400,
+            detail="job_id or a site, environment, or profile filter is required",
+        )
     db.add(schedule)
     await db.flush()
     await db.refresh(schedule)
@@ -119,7 +153,7 @@ async def get_scheduled_report(
     schedule = await db.get(ScheduledReport, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Scheduled report not found")
-    await assert_job_access(db, user, schedule.job_id)
+    await _assert_schedule_visible(db, user, schedule)
     return _schedule_to_read(schedule)
 
 
@@ -134,7 +168,7 @@ async def update_scheduled_report(
     schedule = await db.get(ScheduledReport, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Scheduled report not found")
-    await assert_job_access(db, user, schedule.job_id)
+    await _assert_schedule_visible(db, user, schedule)
 
     if data.name is not None and data.name != schedule.name:
         existing = await db.execute(select(ScheduledReport).where(ScheduledReport.name == data.name))
@@ -142,9 +176,23 @@ async def update_scheduled_report(
             raise HTTPException(status_code=409, detail="Scheduled report with this name already exists")
         schedule.name = data.name
 
-    if data.job_id is not None:
-        await assert_job_access(db, user, data.job_id)
+    if "job_id" in data.model_fields_set:
+        if data.job_id is not None:
+            await assert_job_access(db, user, data.job_id)
         schedule.job_id = data.job_id
+    if "scope_site" in data.model_fields_set:
+        schedule.scope_site = _scope_value(data.scope_site)
+    if "scope_environment" in data.model_fields_set:
+        schedule.scope_environment = _scope_value(data.scope_environment)
+    if "profile_id" in data.model_fields_set:
+        if data.profile_id is not None:
+            await assert_profile_exists(db, data.profile_id)
+        schedule.profile_id = data.profile_id
+    if not schedule_has_target(schedule):
+        raise HTTPException(
+            status_code=400,
+            detail="job_id or a site, environment, or profile filter is required",
+        )
     if data.cron_expression is not None:
         schedule.cron_expression = data.cron_expression
     if data.is_active is not None:
@@ -182,7 +230,7 @@ async def delete_scheduled_report(
     schedule = await db.get(ScheduledReport, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Scheduled report not found")
-    await assert_job_access(db, user, schedule.job_id)
+    await _assert_schedule_visible(db, user, schedule)
 
     schedule_name = schedule.name
     await db.delete(schedule)
@@ -208,7 +256,7 @@ async def deliver_scheduled_report_now(
     schedule = await db.get(ScheduledReport, schedule_id)
     if not schedule:
         raise HTTPException(status_code=404, detail="Scheduled report not found")
-    await assert_job_access(db, user, schedule.job_id)
+    await _assert_schedule_visible(db, user, schedule)
 
     try:
         result = await run_blocking(

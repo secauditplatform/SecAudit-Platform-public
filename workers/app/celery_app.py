@@ -1,6 +1,10 @@
+import logging
 import os
+import threading
+import time
 
-from celery.signals import beat_init, worker_process_init
+from celery.signals import beat_init, worker_process_init, worker_ready
+from secaudit_core.celery_observability import touch_worker_heartbeat
 from secaudit_core.celery_redis import create_celery_app
 from secaudit_core.security import validate_production_secret_key, validate_production_secrets_backend
 from secaudit_core.settings import SecAuditSettings
@@ -17,6 +21,7 @@ class WorkerSettings(SecAuditSettings):
 
 
 settings = WorkerSettings()
+logger = logging.getLogger(__name__)
 validate_production_secret_key(settings.secret_key, settings.app_env)
 validate_production_secrets_backend(
     app_env=settings.app_env,
@@ -75,11 +80,6 @@ celery_app.conf.update(
         "app.tasks.report_artifacts.*": {"queue": "maintenance"},
     },
     beat_schedule={
-        "heartbeat-every-minute": {
-            "task": "app.tasks.compliance.heartbeat",
-            "schedule": 60.0,
-            "options": {"queue": "compliance"},
-        },
         "run-scheduled-jobs": {
             "task": "app.tasks.compliance.run_scheduled_jobs",
             "schedule": 60.0,
@@ -120,6 +120,11 @@ celery_app.conf.update(
             "schedule": 3600.0,
             "options": {"queue": "maintenance"},
         },
+        "retention-sweep": {
+            "task": "app.tasks.maintenance.sweep_retention",
+            "schedule": 3600.0,
+            "options": {"queue": "maintenance"},
+        },
         "check-worker-heartbeat": {
             "task": "app.tasks.maintenance.check_worker_heartbeat",
             "schedule": 60.0,
@@ -156,6 +161,30 @@ def _bootstrap_tracing(service_name: str) -> None:
     # Engine is initialised lazily in tasks; instrument the SQLAlchemy library so
     # any engine created afterwards emits spans.
     instrument_sqlalchemy(settings=settings)
+
+
+@worker_ready.connect
+def _start_worker_heartbeat(**_kwargs) -> None:
+    """Heartbeat from the worker's main process, not a queued task.
+
+    A beat-scheduled heartbeat on one queue reports stale when that pool is
+    busy (false alert) and stays silent when only other pools are dead. The
+    main process is never blocked by task execution, so this stays truthful.
+    """
+    interval = max(10, min(30, settings.worker_heartbeat_max_age_seconds // 2))
+
+    def _loop() -> None:
+        while True:
+            try:
+                touch_worker_heartbeat(
+                    settings.redis_url,
+                    ttl_seconds=settings.worker_heartbeat_max_age_seconds,
+                )
+            except Exception:
+                logger.warning("Worker heartbeat update failed", exc_info=True)
+            time.sleep(interval)
+
+    threading.Thread(target=_loop, name="worker-heartbeat", daemon=True).start()
 
 
 @worker_process_init.connect
