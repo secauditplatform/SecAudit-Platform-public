@@ -7,7 +7,7 @@ class SecAuditSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_env: str = "development"
-    app_version: str = "2.1.0"
+    app_version: str = "2.2.0"
     secret_key: str = "dev-secret-key"
 
     # Data-at-rest encryption backend: fernet (dev), vault (Transit), aws_kms (BYO-KMS).
@@ -26,6 +26,10 @@ class SecAuditSettings(BaseSettings):
     winrm_server_cert_validation: str | None = None
     # False skips plaintext WinRM (5985) after HTTPS.
     winrm_allow_http: bool = True
+
+    # Execution zones (R&D §3.3.1): bearer token relay workers must present to the
+    # /relay API. Empty disables the endpoints entirely (no relay support deployed).
+    relay_api_token: str = ""
 
     @property
     def ssh_strict_host_key_checking_effective(self) -> bool:

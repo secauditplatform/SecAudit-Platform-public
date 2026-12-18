@@ -673,10 +673,31 @@ export interface Host {
   credential_id?: number | null;
   credential_ids?: number[];
   linked_credentials?: HostLinkedCredential[];
+  /** Execution zone: set = a relay worker in that segment runs this host's checks. */
+  zone?: string | null;
   is_active: boolean;
   tags?: string[];
   owner_sub?: string | null;
   ssh_host_key_fingerprint?: string | null;
+}
+
+export interface HostHistory {
+  profiles: { id: number; name: string }[];
+  rules: string[];
+  runs: {
+    id: number;
+    job_id: number;
+    job_name: string;
+    profile_id: number | null;
+    profile_name: string | null;
+    status: string;
+    at: string;
+    pass_count: number;
+    fail_count: number;
+    job_scope: string;
+    job_platform: string;
+  }[];
+  timeline: { at: string; job_run_id: number; status: string; waived: boolean }[];
 }
 
 export interface AuditFlowCredential {
@@ -933,6 +954,7 @@ export interface Job {
   id: number;
   name: string;
   profile_id?: number | null;
+  profile_ids?: number[];
   profile_version_id?: number | null;
   playbook_id?: number | null;
   execution_type?: "ssh" | "winrm" | "ansible" | "python" | null;
@@ -943,6 +965,8 @@ export interface Job {
   is_scheduled: boolean;
   is_active: boolean;
   cron_expression?: string;
+  auto_enforce_enabled?: boolean;
+  auto_enforce_rules?: string[] | null;
   owner_sub?: string | null;
   webhook_enabled?: boolean;
   webhook_events?: WebhookEventKey[];
@@ -981,8 +1005,41 @@ export interface JobRun {
   check_mode?: boolean;
   host_ids?: number[] | null;
   is_partial?: boolean;
-  subset_kind?: "failed" | "skipped" | "selected" | null;
+  subset_kind?: "failed" | "skipped" | "selected" | "central" | "zone" | "collector" | null;
+  zone?: string | null;
   source_run_id?: number | null;
+  hosts_total?: number | null;
+  hosts_done?: number | null;
+  hosts_failed?: number | null;
+  pass_count?: number | null;
+  fail_count?: number | null;
+  skip_count?: number | null;
+  error_count?: number | null;
+  check_count?: number | null;
+}
+
+export interface JobRunHostState {
+  host_id: number;
+  host_name: string;
+  status: "pending" | "done" | "failed" | string;
+}
+
+export interface InboxItem {
+  id: number;
+  event_type: string;
+  job_name?: string | null;
+  run_id?: number | null;
+  waiver_id?: number | null;
+  rule_name?: string | null;
+  days_left?: number | null;
+  href: string;
+  created_at: string;
+  read: boolean;
+}
+
+export interface InboxList {
+  unread: number;
+  items: InboxItem[];
 }
 
 export interface JobRunRerunTargets {
@@ -1346,6 +1403,7 @@ export interface RemediationJob {
   id: number;
   name: string;
   profile_id: number;
+  profile_ids?: number[];
   remediation_script_id?: number | null;
   execution_type: "ssh" | "winrm" | "python" | "ansible";
   scope?: OperationsScope;
@@ -1361,6 +1419,10 @@ export interface RemediationJob {
   webhook_enabled?: boolean;
   webhook_events?: WebhookEventKey[];
   has_webhook_url?: boolean;
+  canary_enabled?: boolean;
+  canary_environment?: string | null;
+  canary_percent?: number;
+  canary_stop_percent?: number;
 }
 
 export interface RemediationApproval {
@@ -1394,6 +1456,12 @@ export interface RemediationRun {
   change_ticket?: string | null;
   backup_status?: string;
   created_at: string;
+  host_ids?: number[] | null;
+  wave_index?: number | null;
+  wave_count?: number | null;
+  canary_stopped?: boolean;
+  error_host_count?: number | null;
+  canary_next_started?: boolean;
   approval?: RemediationApproval | null;
 }
 
@@ -1439,6 +1507,46 @@ export interface MaintenanceWindow {
   created_at: string;
   updated_at: string;
 }
+
+export type FindingCampaignStatus = "open" | "in_progress" | "closed";
+
+export interface CollectorImportResult {
+  run_id: number;
+  job_id: number;
+  host_id: number;
+  host_created: boolean;
+  results_count: number;
+  status: string;
+}
+
+export interface FindingCampaignProgress {
+  hosts_total: number;
+  fail: number;
+  pass_count: number;
+  waived: number;
+}
+
+export interface FindingCampaign {
+  id: number;
+  profile_id: number;
+  profile_name?: string | null;
+  rule_tech_name: string;
+  scope_site?: string | null;
+  scope_environment?: string | null;
+  scope_tags: string[];
+  status: FindingCampaignStatus;
+  owner_sub?: string | null;
+  created_at: string;
+  updated_at: string;
+  progress: FindingCampaignProgress;
+}
+
+export interface FindingCampaignRemediateResult {
+  remediation_job_id: number;
+  remediation_run_id: number | null;
+  approval_pending: boolean;
+}
+
 
 export interface AuditLog {
   id: number;
@@ -2296,6 +2404,13 @@ export const api = {
   },
   hostsSummary: () => request<HostsSummary>("/hosts/summary"),
   getHost: (id: number) => request<Host>(`/hosts/${id}`),
+  hostHistory: (id: number, profileId?: number, rule?: string) =>
+    request<HostHistory>(
+      `/hosts/${id}/history${buildQuery({
+        profile_id: profileId,
+        rule: rule || undefined,
+      })}`,
+    ),
   hostTags: () => request<{ id: number; name: string; created_at: string }[]>("/hosts/tags"),
   setHostTags: (hostId: number, tagNames: string[]) =>
     request<Host>(`/hosts/${hostId}/tags`, { method: "PUT", body: JSON.stringify({ tag_names: tagNames }) }),
@@ -2434,6 +2549,7 @@ export const api = {
   createJob: (data: {
     name: string;
     profile_id?: number;
+    profile_ids?: number[];
     profile_version_id?: number | null;
     playbook_id?: number;
     execution_type?: "ssh" | "winrm" | "python" | "ansible";
@@ -2443,6 +2559,8 @@ export const api = {
     dynamic_filter?: DynamicHostFilter | null;
     is_scheduled?: boolean;
     cron_expression?: string;
+    auto_enforce_enabled?: boolean;
+    auto_enforce_rules?: string[];
     webhook_enabled?: boolean;
     webhook_events?: WebhookEventKey[];
     webhook_url?: string;
@@ -2452,6 +2570,7 @@ export const api = {
     data: {
       name?: string;
       profile_id?: number | null;
+      profile_ids?: number[];
       profile_version_id?: number | null;
       playbook_id?: number | null;
       execution_type?: "ssh" | "winrm" | "python" | "ansible" | null;
@@ -2460,18 +2579,26 @@ export const api = {
       dynamic_filter?: DynamicHostFilter | null;
       is_scheduled?: boolean;
       cron_expression?: string | null;
+      auto_enforce_enabled?: boolean;
+      auto_enforce_rules?: string[] | null;
       webhook_enabled?: boolean;
       webhook_events?: WebhookEventKey[];
       webhook_url?: string;
       clear_webhook_url?: boolean;
     }
   ) => request<Job>(`/jobs/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
-  jobRuns: (params?: ListParams & { job_id?: number }) =>
+  runHosts: (runId: number) => request<JobRunHostState[]>(`/jobs/runs/${runId}/hosts`),
+  inbox: () => request<InboxList>("/inbox"),
+  markInboxRead: (id: number) => request<void>(`/inbox/${id}/read`, { method: "POST" }),
+  markInboxReadAll: () => request<void>("/inbox/read-all", { method: "POST" }),
+  clearInbox: () => request<void>("/inbox/clear", { method: "POST" }),
+  jobRuns: (params?: ListParams & { job_id?: number; subset_kind?: string }) =>
     request<PaginatedResponse<JobRun>>(
       `/jobs/runs${buildQuery({
         offset: params?.offset,
         limit: params?.limit,
         job_id: params?.job_id,
+        subset_kind: params?.subset_kind,
       })}`
     ),
   runJob: (jobId: number) => request<JobRun>(`/jobs/${jobId}/run`, { method: "POST" }),
@@ -2775,7 +2902,8 @@ export const api = {
   createRemediation: (data: {
     name: string;
     profile_id: number;
-    remediation_script_id?: number;
+    profile_ids?: number[];
+    remediation_script_id?: number | null;
     execution_type: "ssh" | "winrm" | "python" | "ansible";
     host_ids: number[];
     dynamic_filter?: DynamicHostFilter | null;
@@ -2784,12 +2912,17 @@ export const api = {
     webhook_enabled?: boolean;
     webhook_events?: WebhookEventKey[];
     webhook_url?: string;
+    canary_enabled?: boolean;
+    canary_environment?: string | null;
+    canary_percent?: number;
+    canary_stop_percent?: number;
   }) => request<RemediationJob>("/remediations", { method: "POST", body: JSON.stringify(data) }),
   updateRemediation: (
     id: number,
     data: {
       name?: string;
       profile_id?: number;
+      profile_ids?: number[];
       remediation_script_id?: number | null;
       execution_type?: "ssh" | "winrm" | "python" | "ansible";
       host_ids?: number[];
@@ -2800,6 +2933,10 @@ export const api = {
       webhook_events?: WebhookEventKey[];
       webhook_url?: string;
       clear_webhook_url?: boolean;
+      canary_enabled?: boolean;
+      canary_environment?: string | null;
+      canary_percent?: number;
+      canary_stop_percent?: number;
     }
   ) => request<RemediationJob>(`/remediations/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
   remediationRuns: (params?: ListParams) =>
@@ -2824,6 +2961,8 @@ export const api = {
     request<void>(`/remediations/${jobId}`, { method: "DELETE" }),
   getRemediationRun: (runId: number) =>
     request<RemediationRunDetail>(`/remediations/runs/${runId}`),
+  continueCanary: (runId: number) =>
+    request<RemediationRun>(`/remediations/runs/${runId}/canary-continue`, { method: "POST" }),
   rollbackRemediationRun: (runId: number, hostId?: number) =>
     request<RemediationRunDetail>(
       `/remediations/runs/${runId}/rollback${hostId != null ? buildQuery({ host_id: hostId }) : ""}`,
@@ -2834,6 +2973,17 @@ export const api = {
       `/remediations/runs/${runId}/backups/${artifactId}/download`,
       filename ?? `remediation-${runId}-backup-${artifactId}.txt`,
     ),
+  downloadCollector: (profileId: number, os: "linux" | "windows") =>
+    downloadFile(
+      `/profiles/${profileId}/collector/download?os=${os}`,
+      `secaudit-collector-${profileId}-${os}.${os === "windows" ? "zip" : "tar.gz"}`,
+    ),
+  importCollectorBundle: (profileId: number, file: File) =>
+    request<CollectorImportResult>(`/profiles/${profileId}/collector/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    }),
   maintenanceWindows: () => request<MaintenanceWindow[]>("/maintenance-windows"),
   createMaintenanceWindow: (data: Omit<MaintenanceWindow, "id" | "created_at" | "updated_at">) =>
     request<MaintenanceWindow>("/maintenance-windows", { method: "POST", body: JSON.stringify(data) }),
@@ -2843,6 +2993,30 @@ export const api = {
   ) => request<MaintenanceWindow>(`/maintenance-windows/${id}`, { method: "PUT", body: JSON.stringify(data) }),
   deleteMaintenanceWindow: (id: number) =>
     request<void>(`/maintenance-windows/${id}`, { method: "DELETE" }),
+  findingCampaigns: () => request<FindingCampaign[]>("/finding-campaigns"),
+  createFindingCampaign: (data: {
+    profile_id: number;
+    rule_tech_name: string;
+    scope_site?: string | null;
+    scope_environment?: string | null;
+    scope_tags?: string[];
+  }) => request<FindingCampaign>("/finding-campaigns", { method: "POST", body: JSON.stringify(data) }),
+  updateFindingCampaign: (
+    id: number,
+    data: {
+      status?: FindingCampaignStatus;
+      scope_site?: string | null;
+      scope_environment?: string | null;
+      scope_tags?: string[] | null;
+    },
+  ) => request<FindingCampaign>(`/finding-campaigns/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteFindingCampaign: (id: number) =>
+    request<void>(`/finding-campaigns/${id}`, { method: "DELETE" }),
+  remediateFindingCampaign: (id: number, change_ticket?: string | null) =>
+    request<FindingCampaignRemediateResult>(`/finding-campaigns/${id}/remediate`, {
+      method: "POST",
+      body: JSON.stringify({ change_ticket: change_ticket ?? null }),
+    }),
   auditLogs: (params?: {
     offset?: number;
     limit?: number;

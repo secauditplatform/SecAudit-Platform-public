@@ -42,6 +42,14 @@ import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { summarizeProfileRuleSeverities } from "../utils/profileRuleSeverity";
 
+// Every option is always visible: one click sets the fix cost, no dropdown hunting.
+const REMEDIATION_IMPACT_OPTIONS: { value: "" | RemediationRisk; labelKey: string }[] = [
+  { value: "", labelKey: "profiles.remediationRiskUnset" },
+  { value: "safe", labelKey: "profiles.remediationRiskSafe" },
+  { value: "service_restart", labelKey: "profiles.remediationRiskServiceRestart" },
+  { value: "reboot_required", labelKey: "profiles.remediationRiskReboot" },
+];
+
 function parseProfileId(value: string | null): number | null {
   if (!value) return null;
   const id = Number(value);
@@ -1631,6 +1639,7 @@ export function ProfilesPage() {
 
       {activeProfileId && (
         <Panel
+          className="pf-profile-rules__panel"
           title={t("profiles.checkItems")}
           toolbar={
             <div className="pf-profile-rules__toolbar">
@@ -1688,6 +1697,7 @@ export function ProfilesPage() {
               >
                 {t("profiles.ruleChangelogShow")}
               </Button>
+
               {canOperate && !selectionMode ? (
                 <Button
                   className="pf-btn--sm"
@@ -2002,9 +2012,10 @@ export function ProfilesPage() {
                                       )
                                     }
                                   />
-                                  <p className="pf-form__hint">{t("profiles.ruleLocationBackupHint")}</p>
                                 </div>
-                                <div className="pf-profile-rule__field pf-profile-rule__field--location">
+                              </div>
+                              <div className="pf-profile-rule__field-grid pf-profile-rule__field-grid--inputs">
+                                <div className="pf-profile-rule__field pf-profile-rule__field--paths">
                                   <label htmlFor={`rule-backup-paths-${ruleKey}`}>
                                     {t("profiles.ruleBackupPaths")}
                                   </label>
@@ -2021,31 +2032,37 @@ export function ProfilesPage() {
                                   <p className="pf-form__hint">{t("profiles.ruleBackupPathsHint")}</p>
                                 </div>
                                 <div className="pf-profile-rule__field">
-                                  <label htmlFor={`rule-remediation-risk-${ruleKey}`}>
+                                  <label id={`rule-remediation-risk-label-${ruleKey}`}>
                                     {t("profiles.ruleRemediationRisk")}
                                   </label>
-                                  <select
-                                    id={`rule-remediation-risk-${ruleKey}`}
-                                    className="pf-select"
-                                    value={ruleDraft.remediation_risk ?? ""}
-                                    onChange={(event) =>
-                                      setRuleDraft((prev) =>
-                                        prev
-                                          ? {
-                                              ...prev,
-                                              remediation_risk: (event.target.value || null) as RemediationRisk | null,
-                                            }
-                                          : prev
-                                      )
-                                    }
+                                  <div
+                                    className="pf-segmented pf-rule-impact"
+                                    role="radiogroup"
+                                    aria-label={t("profiles.ruleRemediationRisk")}
                                   >
-                                    <option value="">{t("profiles.remediationRiskUnset")}</option>
-                                    <option value="safe">{t("profiles.remediationRiskSafe")}</option>
-                                    <option value="service_restart">
-                                      {t("profiles.remediationRiskServiceRestart")}
-                                    </option>
-                                    <option value="reboot_required">{t("profiles.remediationRiskReboot")}</option>
-                                  </select>
+                                    {REMEDIATION_IMPACT_OPTIONS.map((option) => {
+                                      const active = (ruleDraft.remediation_risk ?? "") === option.value;
+                                      return (
+                                        <button
+                                          key={option.value || "unset"}
+                                          type="button"
+                                          role="radio"
+                                          aria-checked={active}
+                                          className={`pf-segmented__option pf-rule-impact__option pf-rule-impact__option--${option.value || "unset"}${active ? " is-active" : ""}`}
+                                          onClick={() =>
+                                            setRuleDraft((prev) =>
+                                              prev
+                                                ? { ...prev, remediation_risk: option.value || null }
+                                                : prev
+                                            )
+                                          }
+                                        >
+                                          <span className="pf-rule-impact__dot" aria-hidden />
+                                          {t(option.labelKey)}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
                                   <p className="pf-form__hint">{t("profiles.ruleRemediationRiskHint")}</p>
                                 </div>
                               </div>

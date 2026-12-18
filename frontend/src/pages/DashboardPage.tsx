@@ -1,27 +1,58 @@
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { api, type JobRun, type ReportSummary } from "../api/client";
+import { api, type Job, type JobRun, type ReportSummary } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
 import { scrollAppToTop } from "../components/ScrollToTop";
-import { MiniComplianceRing } from "../components/InsightSummary";
+import { complianceColor, MiniComplianceRing } from "../components/InsightSummary";
+import { RunProgress } from "../components/RunProgress";
 import { Badge } from "../components/ui/Badge";
-import { PageHeader } from "../components/ui/PageHeader";
+import {
+  IconAudit,
+  IconCredentials,
+  IconGridView,
+  IconHosts,
+  IconJobs,
+  IconListView,
+  IconPlaybook,
+  IconRemediation,
+  IconReports,
+} from "../components/ui/Icons";
 import { Panel } from "../components/ui/Panel";
 import { Spinner } from "../components/ui/Spinner";
-import { StatTile } from "../components/ui/StatTile";
 import { useTranslation } from "../i18n/I18nProvider";
 import { runStatusVariant } from "../utils/statusVariant";
+
+// -v2: reset the stored view so the new "cards" default applies to everyone once.
+const RUNS_VIEW_STORAGE_KEY = "secaudit-dashboard-runs-view-v2";
+
+type RunsView = "list" | "cards";
+
+function readRunsView(): RunsView {
+  try {
+    return localStorage.getItem(RUNS_VIEW_STORAGE_KEY) === "list" ? "list" : "cards";
+  } catch {
+    return "cards";
+  }
+}
+
+function jobHref(job: Job | undefined, jobId: number): string {
+  if (job?.scope === "network") return `/network/jobs?job=${jobId}`;
+  const platform = (job?.execution_type || "").toLowerCase() === "winrm" ? "windows" : "linux";
+  return `/jobs?platform=${platform}&job=${jobId}`;
+}
 
 function RecentJobCard({
   run,
   jobName,
+  jobTo,
   summary,
   summaryLoading,
   dateLocale,
 }: {
   run: JobRun;
   jobName: string;
+  jobTo?: string;
   summary?: ReportSummary;
   summaryLoading: boolean;
   dateLocale: string;
@@ -36,10 +67,18 @@ function RecentJobCard({
       })
     : t("common.dash");
 
+  const reportTo = `/reports?run=${run.id}`;
   return (
-    <Link to={`/reports?run=${run.id}`} className="pf-job-card">
+    <article className="pf-job-card">
+      <Link to={reportTo} className="pf-job-card__open" aria-label={`${t("dashboard.viewReport")}: ${jobName}`} />
       <div className="pf-job-card__header">
-        <span className="pf-job-card__run">#{run.id}</span>
+        {jobTo ? (
+          <Link to={jobTo} className="pf-job-card__run pf-job-card__run--link" aria-label={`${t("dashboard.job")}: ${jobName}`}>
+            #{run.id}
+          </Link>
+        ) : (
+          <span className="pf-job-card__run">#{run.id}</span>
+        )}
         <Badge variant={runStatusVariant(run.status)}>{run.status}</Badge>
       </div>
       <h3 className="pf-job-card__title">{jobName}</h3>
@@ -64,7 +103,78 @@ function RecentJobCard({
         )}
       </div>
       <span className="pf-job-card__link">{t("dashboard.viewReport")} →</span>
-    </Link>
+    </article>
+  );
+}
+
+function formatRunTime(run: JobRun, dateLocale: string, dash: string) {
+  return run.started_at
+    ? new Date(run.started_at).toLocaleString(dateLocale, {
+        day: "2-digit",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : dash;
+}
+
+function RunRow({
+  run,
+  jobName,
+  jobTo,
+  summary,
+  summaryLoading,
+  dateLocale,
+}: {
+  run: JobRun;
+  jobName: string;
+  jobTo?: string;
+  summary?: ReportSummary;
+  summaryLoading: boolean;
+  dateLocale: string;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="pf-dash-runs__row">
+      <Link
+        to={`/reports?run=${run.id}`}
+        className="pf-dash-runs__open"
+        aria-label={`${t("dashboard.viewReport")}: ${jobName}`}
+      />
+      {jobTo ? (
+        <Link to={jobTo} className="pf-dash-runs__run pf-dash-runs__run--link" aria-label={`${t("dashboard.job")}: ${jobName}`}>
+          #{run.id}
+        </Link>
+      ) : (
+        <span className="pf-dash-runs__run">#{run.id}</span>
+      )}
+      <span className="pf-dash-runs__job">{jobName}</span>
+      <span className="pf-dash-runs__time">{formatRunTime(run, dateLocale, t("common.dash"))}</span>
+      <span className="pf-dash-runs__compliance">
+        {run.status === "completed" && summary ? (
+          <>
+            <span className="pf-dash-runs__bar">
+              <span
+                className="pf-dash-runs__bar-fill"
+                style={{ width: `${Math.round(summary.compliance_percent)}%`, background: complianceColor(summary.compliance_percent) }}
+              />
+            </span>
+            <span className="pf-dash-runs__percent">{Math.round(summary.compliance_percent)}%</span>
+          </>
+        ) : summaryLoading ? (
+          <span className="pf-job-card__loading">{t("common.loading")}</span>
+        ) : (
+          <span className="pf-table__muted">{t("dashboard.noSummary")}</span>
+        )}
+      </span>
+      <span className="pf-dash-runs__checks">
+        {summary ? t("dashboard.passFail", { pass: summary.passed, fail: summary.failed }) : "—"}
+      </span>
+      <span className="pf-dash-runs__status">
+        <Badge variant={runStatusVariant(run.status)}>{run.status}</Badge>
+        <RunProgress run={run} interactive={false} />
+      </span>
+    </div>
   );
 }
 
@@ -72,6 +182,7 @@ export function DashboardPage() {
   const { t, dateLocale } = useTranslation();
   const { isAuditorPortal, canOperate, canAccessRemediation } = useAuth();
   const queryClient = useQueryClient();
+  const [runsView, setRunsView] = useState<RunsView>(readRunsView);
   const health = useQuery({ queryKey: ["health"], queryFn: api.health, refetchInterval: 30000 });
   const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
   const hostsSummary = useQuery({ queryKey: ["hosts-summary"], queryFn: api.hostsSummary });
@@ -199,13 +310,100 @@ export function DashboardPage() {
     return map;
   }, [jobs.data]);
 
+  const jobHrefById = useMemo(() => {
+    const map = new Map<number, string>();
+    jobs.data?.forEach((job) => map.set(job.id, jobHref(job, job.id)));
+    return map;
+  }, [jobs.data]);
+
+  const changeRunsView = (view: RunsView) => {
+    setRunsView(view);
+    try {
+      localStorage.setItem(RUNS_VIEW_STORAGE_KEY, view);
+    } catch {
+      // private mode — view just won't persist
+    }
+  };
+
+  const kpiSegments: {
+    label: string;
+    value: string | number;
+    sublabel?: string;
+    to?: string;
+    alert?: boolean;
+    icon: typeof IconHosts;
+  }[] = [
+    {
+      label: t("dashboard.hosts"),
+      value: statValue(hostsSummary.isLoading, hostsSummary.isError, activeHosts),
+      sublabel: t("dashboard.hostsTotal", { count: hostsSummary.data?.total ?? 0 }),
+      to: isAuditorPortal ? undefined : "/hosts",
+      icon: IconHosts,
+    },
+  ];
+  if (!isAuditorPortal) {
+    kpiSegments.push(
+      {
+        label: t("dashboard.jobs"),
+        value: statValue(jobs.isLoading, jobs.isError, activeJobs),
+        sublabel: t("dashboard.jobsScheduled", { count: scheduledJobs }),
+        to: "/jobs",
+        icon: IconJobs,
+      },
+      ...(canAccessRemediation
+        ? [
+            {
+              label: t("dashboard.remediations"),
+              value: statValue(remediations.isLoading, remediations.isError, activeRemediations),
+              sublabel: t("dashboard.remediationsScheduled", { count: scheduledRemediations }),
+              to: "/remediation",
+              icon: IconRemediation,
+            },
+          ]
+        : [])
+    );
+  }
+  kpiSegments.push({
+    label: t("dashboard.profiles"),
+    value: statValue(profiles.isLoading, profiles.isError, profiles.data?.length ?? 0),
+    to: isAuditorPortal ? undefined : "/profiles",
+    icon: IconAudit,
+  });
+  if (!isAuditorPortal) {
+    kpiSegments.push({
+      label: t("nav.playbooks"),
+      value: statValue(
+        playbooks.isLoading,
+        playbooks.isError,
+        new Set(
+          (playbooks.data ?? [])
+            .filter((pb) => pb.kind === "compliance_template" && pb.profile_id != null)
+            .map((pb) => pb.profile_id as number)
+        ).size
+      ),
+      to: "/playbooks",
+      icon: IconPlaybook,
+    });
+  }
+  if (canOperate) {
+    kpiSegments.push({
+      label: t("dashboard.credentials"),
+      value: statValue(credentials.isLoading, credentials.isError, credentials.data?.length ?? 0),
+      to: "/credentials",
+      icon: IconCredentials,
+    });
+  }
+  kpiSegments.push({
+    label: t("dashboard.activeRuns"),
+    value: statValue(runs.isLoading, runs.isError, runStats.running + runStats.pending),
+    sublabel: t("dashboard.runsCompleted", { count: runStats.completed }),
+    to: isAuditorPortal ? "/reports" : "/jobs?runs=active",
+    alert: runStats.running > 0,
+    icon: IconReports,
+  });
+
   return (
     <>
-      <PageHeader
-        title={t("dashboard.title")}
-        description={isAuditorPortal ? t("auditorPortal.dashboardDescription") : t("dashboard.description")}
-      />
-
       {dataLoadError ? (
         <div className="pf-alert pf-alert--error pf-dashboard-load-error">
           <p>{t("dashboard.loadError")}</p>
@@ -215,7 +413,7 @@ export function DashboardPage() {
         </div>
       ) : null}
 
-      <div className={`pf-dashboard-hero${apiOnline ? " pf-dashboard-hero--online" : ""}`}>
+      <header className={`pf-dashboard-hero${apiOnline ? " pf-dashboard-hero--online" : ""}`}>
         <div className="pf-dashboard-hero__brand">
           {isAuditorPortal ? (
             <span className="pf-brand-mark" aria-hidden />
@@ -232,104 +430,102 @@ export function DashboardPage() {
               <span className={`pf-dashboard-hero__dot${apiOnline ? " pf-dashboard-hero__dot--live" : ""}`} />
               {apiOnline ? t("dashboard.platformOnline") : t("dashboard.checkingApi")}
             </div>
-            <h2 className="pf-dashboard-hero__title">{health.data?.app_name ?? "SecAudit Platform"}</h2>
-            <p className="pf-dashboard-hero__desc">
-              {isAuditorPortal
-                ? t("auditorPortal.heroDesc", {
-                    hosts: activeHosts,
-                    profiles: profiles.data?.length ?? 0,
-                    runs: runStats.completed,
-                  })
-                : t("dashboard.heroDesc", {
-                    hosts: activeHosts,
-                    jobs: activeJobs,
-                    profiles: profiles.data?.length ?? 0,
-                  })}
-            </p>
+            <h1 className="pf-dashboard-hero__title">{health.data?.app_name ?? "SecAudit Platform"}</h1>
           </div>
         </div>
-      </div>
-
-      <div className="pf-stat-grid pf-dashboard-stats">
-        <StatTile
-          label={t("dashboard.hosts")}
-          value={statValue(hostsSummary.isLoading, hostsSummary.isError, activeHosts)}
-          variant="info"
-          sublabel={t("dashboard.hostsTotal", { count: hostsSummary.data?.total ?? 0 })}
-          to={isAuditorPortal ? undefined : "/hosts"}
-        />
-        {!isAuditorPortal ? (
-          <>
-            <StatTile
-              label={t("dashboard.jobs")}
-              value={statValue(jobs.isLoading, jobs.isError, activeJobs)}
-              sublabel={t("dashboard.jobsScheduled", { count: scheduledJobs })}
-              to="/jobs"
-            />
-            {canAccessRemediation ? (
-              <StatTile
-                label={t("dashboard.remediations")}
-                value={statValue(remediations.isLoading, remediations.isError, activeRemediations)}
-                sublabel={t("dashboard.remediationsScheduled", { count: scheduledRemediations })}
-                to="/remediation"
-              />
-            ) : null}
-          </>
-        ) : null}
-        <StatTile
-          label={t("dashboard.profiles")}
-          value={statValue(profiles.isLoading, profiles.isError, profiles.data?.length ?? 0)}
-          variant="success"
-          to={isAuditorPortal ? undefined : "/profiles"}
-        />
-        {!isAuditorPortal ? (
-          <>
-            <StatTile
-              label={t("nav.playbooks")}
-              value={statValue(
-                playbooks.isLoading,
-                playbooks.isError,
-                new Set(
-                  (playbooks.data ?? [])
-                    .filter((pb) => pb.kind === "compliance_template" && pb.profile_id != null)
-                    .map((pb) => pb.profile_id as number)
-                ).size
-              )}
-              to="/playbooks"
-            />
-          </>
-        ) : null}
-        {canOperate ? (
-          <StatTile
-            label={t("dashboard.credentials")}
-            value={statValue(credentials.isLoading, credentials.isError, credentials.data?.length ?? 0)}
-            to="/credentials"
-          />
-        ) : null}
-        <StatTile
-          label={t("dashboard.activeRuns")}
-          value={statValue(runs.isLoading, runs.isError, runStats.running + runStats.pending)}
-          variant={runStats.running > 0 ? "warning" : "default"}
-          sublabel={t("dashboard.runsCompleted", { count: runStats.completed })}
-          to="/reports"
-        />
-      </div>
+      </header>
+      <nav
+        className="pf-dash-kpi"
+        aria-label={t("dashboard.title")}
+        style={{ gridTemplateColumns: `repeat(${kpiSegments.length}, minmax(0, 1fr))` }}
+      >
+        {kpiSegments.map((seg) =>
+          seg.to ? (
+            <Link key={seg.label} to={seg.to} className={`pf-dash-kpi__segment${seg.alert ? " pf-dash-kpi__segment--alert" : ""}`}>
+              <span className="pf-dash-kpi__head">
+                <seg.icon className="pf-dash-kpi__icon" />
+                <span className="pf-dash-kpi__label">{seg.label}</span>
+              </span>
+              <span className="pf-dash-kpi__value">{seg.value}</span>
+              {seg.sublabel ? <span className="pf-dash-kpi__sublabel">{seg.sublabel}</span> : null}
+              <span className="pf-dash-kpi__go" aria-hidden="true">
+                →
+              </span>
+            </Link>
+          ) : (
+            <div key={seg.label} className="pf-dash-kpi__segment">
+              <span className="pf-dash-kpi__head">
+                <seg.icon className="pf-dash-kpi__icon" />
+                <span className="pf-dash-kpi__label">{seg.label}</span>
+              </span>
+              <span className="pf-dash-kpi__value">{seg.value}</span>
+              {seg.sublabel ? <span className="pf-dash-kpi__sublabel">{seg.sublabel}</span> : null}
+            </div>
+          )
+        )}
+      </nav>
 
       <Panel
         title={t("dashboard.latestJobs")}
+        description={t("dashboard.latestJobsDesc")}
         toolbar={
-          <Link to="/reports" className="pf-link">
-            {isAuditorPortal ? t("auditorPortal.allReports") : t("dashboard.allJobs")}
-          </Link>
+          <div className="pf-dash-runs-toolbar">
+            <div className="pf-segmented pf-dash-viewtoggle" role="tablist" aria-label={t("dashboard.latestJobs")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={runsView === "list"}
+                className={`pf-segmented__option${runsView === "list" ? " is-active" : ""}`}
+                onClick={() => changeRunsView("list")}
+              >
+                <IconListView className="pf-segmented__icon" />
+                <span className="pf-segmented__label">{t("dashboard.viewList")}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={runsView === "cards"}
+                className={`pf-segmented__option${runsView === "cards" ? " is-active" : ""}`}
+                onClick={() => changeRunsView("cards")}
+              >
+                <IconGridView className="pf-segmented__icon" />
+                <span className="pf-segmented__label">{t("dashboard.viewCards")}</span>
+              </button>
+            </div>
+            <Link to="/reports" className="pf-link">
+              {isAuditorPortal ? t("auditorPortal.allReports") : t("dashboard.allJobs")}
+            </Link>
+          </div>
         }
       >
-        <p className="pf-dashboard-panel-desc">{t("dashboard.latestJobsDesc")}</p>
         {runs.isLoading || dataLoading ? (
           <Spinner />
         ) : runs.isError ? (
           <p className="pf-dashboard-empty">{t("dashboard.loadError")}</p>
         ) : recentRuns.length === 0 ? (
           <p className="pf-dashboard-empty">{t("dashboard.noRunsYet")}</p>
+        ) : runsView === "list" ? (
+          <div className="pf-dash-runs">
+            <div className="pf-dash-runs__row pf-dash-runs__row--head">
+              <span>{t("dashboard.run")}</span>
+              <span>{t("dashboard.job")}</span>
+              <span>{t("dashboard.time")}</span>
+              <span>{t("dashboard.compliance")}</span>
+              <span>{t("dashboard.checks")}</span>
+              <span>{t("dashboard.status")}</span>
+            </div>
+            {recentRuns.map((run) => (
+              <RunRow
+                key={run.id}
+                run={run}
+                jobName={jobNameById.get(run.job_id) ?? `Job #${run.job_id}`}
+                jobTo={isAuditorPortal ? undefined : jobHrefById.get(run.job_id) ?? `/jobs?job=${run.job_id}`}
+                summary={summaryByRunId.get(run.id)}
+                summaryLoading={summaryLoadingByRunId.get(run.id) ?? false}
+                dateLocale={dateLocale}
+              />
+            ))}
+          </div>
         ) : (
           <div className="pf-job-card-grid">
             {recentRuns.map((run) => (
@@ -337,6 +533,7 @@ export function DashboardPage() {
                 key={run.id}
                 run={run}
                 jobName={jobNameById.get(run.job_id) ?? `Job #${run.job_id}`}
+                jobTo={isAuditorPortal ? undefined : jobHrefById.get(run.job_id) ?? `/jobs?job=${run.job_id}`}
                 summary={summaryByRunId.get(run.id)}
                 summaryLoading={summaryLoadingByRunId.get(run.id) ?? false}
                 dateLocale={dateLocale}

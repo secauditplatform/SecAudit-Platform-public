@@ -7,6 +7,7 @@ from app.api.v1.routers import (
     audit_map,
     audit_logs,
     auth,
+    campaigns,
     categories,
     credentials,
     cve_feed,
@@ -14,6 +15,7 @@ from app.api.v1.routers import (
     directory,
     health,
     hosts,
+    inbox,
     inventory,
     job_templates,
     jobs,
@@ -21,6 +23,7 @@ from app.api.v1.routers import (
     network_operations,
     notifications,
     playbooks,
+    relay,
     remediations,
     maintenance_windows,
     reports,
@@ -45,6 +48,7 @@ api_router.include_router(credentials.router, prefix="/credentials", tags=["cred
 api_router.include_router(users.router, prefix="/users", tags=["users"])
 api_router.include_router(api_keys.router, prefix="/api-keys", tags=["api-keys"])
 api_router.include_router(notifications.router, prefix="/notifications", tags=["notifications"])
+api_router.include_router(inbox.router, prefix="/inbox", tags=["inbox"])
 api_router.include_router(hosts.router, prefix="/hosts", tags=["hosts"])
 api_router.include_router(inventory.router, prefix="/inventory", tags=["inventory"])
 api_router.include_router(directory.router, prefix="/directory", tags=["directory"])
@@ -54,6 +58,10 @@ api_router.include_router(jobs.router, prefix="/jobs", tags=["jobs"])
 api_router.include_router(network_operations.router, prefix="/network", tags=["network"])
 api_router.include_router(job_templates.router, prefix="/job-templates", tags=["job-templates"])
 api_router.include_router(remediations.router, prefix="/remediations", tags=["remediations"])
+api_router.include_router(
+    campaigns.router, prefix="/finding-campaigns", tags=["finding-campaigns"]
+)
+api_router.include_router(relay.router, prefix="/relay", tags=["relay"])
 api_router.include_router(
     maintenance_windows.router, prefix="/maintenance-windows", tags=["maintenance-windows"]
 )

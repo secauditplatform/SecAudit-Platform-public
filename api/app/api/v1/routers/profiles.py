@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,6 +12,7 @@ from app.schemas import (
     CheckScriptContentRead,
     CheckScriptContentUpdate,
     CheckScriptRead,
+    CollectorImportRead,
     ScapProfilePreview,
     ProfileApplicabilityRequest,
     ProfileApplicabilityResponse,
@@ -964,3 +965,71 @@ async def delete_profile(
             "delete_reports": options.delete_reports if options else None,
         },
     )
+
+
+@router.get("/{profile_id}/collector/download")
+async def download_profile_collector(
+    profile_id: int,
+    request: Request,
+    os: str = Query(default="linux"),
+    version_id: int | None = Query(default=None),
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
+) -> Response:
+    """Signed offline collector for one profile version (R&D §3.3.2)."""
+    from app.services.offline_collector import build_collector
+
+    filename, content, meta = await build_collector(
+        db, profile_id, os, version_id=version_id, actor=user
+    )
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="profile.collector_download",
+        resource_type="profile",
+        resource_id=profile_id,
+        resource_name=filename,
+        metadata={
+            "os": os,
+            "version_id": meta.get("version_id"),
+            "payload_sha256": meta.get("payload_sha256"),
+        },
+    )
+    media_type = "application/zip" if filename.endswith(".zip") else "application/gzip"
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/{profile_id}/collector/import", response_model=CollectorImportRead)
+async def import_collector_bundle(
+    profile_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
+) -> CollectorImportRead:
+    """Accept a signed .secaudit-bundle produced by an offline collector."""
+    from app.services.offline_collector import import_bundle
+
+    data = await request.body()
+    summary = await import_bundle(db, profile_id, data, user)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="profile.collector_import",
+        resource_type="profile",
+        resource_id=profile_id,
+        resource_name=f"run-{summary['run_id']}",
+        metadata={
+            "run_id": summary["run_id"],
+            "host_id": summary["host_id"],
+            "host_created": summary["host_created"],
+            "results_count": summary["results_count"],
+            "status": summary["status"],
+        },
+    )
+    return CollectorImportRead(**summary)

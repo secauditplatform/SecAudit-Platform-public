@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -11,6 +11,7 @@ from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.profile_packages import package_supports_check_mode
 from secaudit_core.run_cancel import set_run_cancel_flag
 from secaudit_core.notifications import enqueue_run_notification, events_for_terminal_status
+from secaudit_core.canary import next_wave_hosts, split_canary_waves
 from secaudit_core.script_subset import script_file_isolates_rules
 
 from app.services.dispatch import (
@@ -27,6 +28,7 @@ from app.core.database import get_db
 from app.models import (
     CheckScript,
     ExecutionType,
+    Host,
     Job,
     JobRun,
     JobStatus,
@@ -35,6 +37,7 @@ from app.models import (
     RemediationBackupArtifact,
     RemediationJob,
     RemediationJobHost,
+    RemediationJobProfile,
     RemediationRun,
     ScriptKind,
     UserRole,
@@ -87,11 +90,44 @@ def _revoke_celery_task(task_id: str, *, terminate: bool = False) -> None:
         revoke_task(single_id, broker_url=settings.celery_broker_url, terminate=terminate)
 
 
+def _ordered_profile_ids(profile_id: int | None, profile_ids: list[int] | None) -> list[int]:
+    source = profile_ids if profile_ids is not None else ([profile_id] if profile_id else [])
+    ordered: list[int] = []
+    for pid in source:
+        if pid not in ordered:
+            ordered.append(pid)
+    return ordered
+
+
+def _loaded_profile_ids(job: RemediationJob) -> list[int]:
+    rows = job.__dict__.get("profiles") or []
+    ids = [row.profile_id for row in rows]
+    if ids:
+        return ids
+    return [job.profile_id] if job.profile_id else []
+
+
+async def _replace_remediation_profiles(
+    db: AsyncSession, job: RemediationJob, profile_ids: list[int]
+) -> None:
+    await db.execute(delete(RemediationJobProfile).where(RemediationJobProfile.job_id == job.id))
+    for index, profile_id in enumerate(profile_ids):
+        db.add(
+            RemediationJobProfile(
+                job_id=job.id,
+                profile_id=profile_id,
+                remediation_script_id=job.remediation_script_id if index == 0 else None,
+                position=index,
+            )
+        )
+
+
 def _remediation_job_to_read(job: RemediationJob) -> RemediationJobRead:
     return RemediationJobRead(
         id=job.id,
         name=job.name,
         profile_id=job.profile_id,
+        profile_ids=_loaded_profile_ids(job),
         remediation_script_id=job.remediation_script_id,
         execution_type=job.execution_type,
         scope=job.scope,
@@ -106,8 +142,56 @@ def _remediation_job_to_read(job: RemediationJob) -> RemediationJobRead:
         rule_tech_names=job.rule_tech_names,
         check_mode=bool(job.check_mode),
         auto_recheck_failed=bool(job.auto_recheck_failed),
+        canary_enabled=bool(job.canary_enabled),
+        canary_environment=job.canary_environment,
+        canary_percent=job.canary_percent or 10,
+        canary_stop_percent=job.canary_stop_percent if job.canary_stop_percent is not None else 10,
         **webhook_read_fields(job),
     )
+
+
+async def _canary_host_rows(db: AsyncSession, job: RemediationJob) -> list[tuple[int, str | None]]:
+    explicit = list(
+        (
+            await db.execute(
+                select(RemediationJobHost.host_id).where(RemediationJobHost.remediation_job_id == job.id)
+            )
+        ).scalars().all()
+    )
+    stmt = select(Host.id, Host.environment).where(Host.is_active.is_(True))
+    if explicit:
+        stmt = stmt.where(Host.id.in_(explicit))
+    else:
+        filt = job.dynamic_filter or {}
+        site = (filt.get("site") or "").strip()
+        environment = (filt.get("environment") or "").strip()
+        criticality = (filt.get("criticality") or "").strip().lower()
+        if site:
+            stmt = stmt.where(Host.site == site)
+        if environment:
+            stmt = stmt.where(Host.environment == environment)
+        if criticality:
+            stmt = stmt.where(Host.criticality == criticality)
+    rows = (await db.execute(stmt)).all()
+    return [(int(host_id), env) for host_id, env in rows]
+
+
+async def _attach_canary_wave(db: AsyncSession, job: RemediationJob, run: RemediationRun) -> None:
+    """Pin wave 1 onto the run. Extra profiles get the same hosts and do not advance."""
+    if not job.canary_enabled:
+        return
+    plan = split_canary_waves(
+        await _canary_host_rows(db, job),
+        environment=job.canary_environment,
+        second_percent=job.canary_percent or 10,
+    )
+    if not plan:
+        raise HTTPException(status_code=400, detail="No hosts in the first canary wave")
+    run.host_ids = plan[0]
+    if run.profile_id is None:
+        run.wave_index = 1
+        run.wave_count = len(plan)
+        run.wave_plan = plan
 
 
 async def _validate_remediation_script(
@@ -187,7 +271,7 @@ async def list_remediation_jobs(
 ) -> list[RemediationJobRead]:
     stmt = (
         select(RemediationJob)
-        .options(selectinload(RemediationJob.job_hosts))
+        .options(selectinload(RemediationJob.job_hosts), selectinload(RemediationJob.profiles))
         .order_by(RemediationJob.created_at.desc())
     )
     if scope is not None:
@@ -204,6 +288,10 @@ async def create_remediation_job(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
 ) -> RemediationJobRead:
+    profile_ids = _ordered_profile_ids(data.profile_id, data.profile_ids)
+    if not profile_ids:
+        raise HTTPException(status_code=400, detail="profile_id is required")
+    data = data.model_copy(update={"profile_id": profile_ids[0]})
     profile = await db.get(Profile, data.profile_id)
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
@@ -215,7 +303,11 @@ async def create_remediation_job(
         profile_id=data.profile_id,
         host_ids=data.host_ids,
     )
-    job = RemediationJob(**data.model_dump(exclude={"host_ids", "webhook_url", "webhook_enabled", "webhook_events"}))
+    job = RemediationJob(
+        **data.model_dump(
+            exclude={"host_ids", "profile_ids", "webhook_url", "webhook_enabled", "webhook_events"}
+        )
+    )
     apply_webhook_fields(
         job,
         settings=settings,
@@ -231,11 +323,12 @@ async def create_remediation_job(
     await assert_hosts_accessible(db, user, data.host_ids)
     for host_id in data.host_ids:
         db.add(RemediationJobHost(remediation_job_id=job.id, host_id=host_id))
+    await _replace_remediation_profiles(db, job, profile_ids)
 
     await db.flush()
     result = await db.execute(
         select(RemediationJob)
-        .options(selectinload(RemediationJob.job_hosts))
+        .options(selectinload(RemediationJob.job_hosts), selectinload(RemediationJob.profiles))
         .where(RemediationJob.id == job.id)
     )
     await log_audit_event(
@@ -343,6 +436,7 @@ async def create_remediation_from_run(
         )
         db.add(remediation_run)
         await db.flush()
+        await _attach_canary_wave(db, job, remediation_run)
 
         if needs_approval:
             await request_approval(db, request, user, job, remediation_run, change_ticket=data.change_ticket)
@@ -482,7 +576,7 @@ async def update_remediation_job(
 ) -> RemediationJobRead:
     result = await db.execute(
         select(RemediationJob)
-        .options(selectinload(RemediationJob.job_hosts))
+        .options(selectinload(RemediationJob.job_hosts), selectinload(RemediationJob.profiles))
         .where(RemediationJob.id == job_id)
     )
     job = result.scalar_one_or_none()
@@ -492,6 +586,12 @@ async def update_remediation_job(
 
     updates = data.model_dump(exclude_unset=True)
     host_ids = updates.pop("host_ids", None)
+    profile_ids = updates.pop("profile_ids", None)
+    if profile_ids is not None:
+        ordered = _ordered_profile_ids(None, profile_ids)
+        if not ordered:
+            raise HTTPException(status_code=400, detail="profile_id is required")
+        updates["profile_id"] = ordered[0]
     webhook_url = updates.pop("webhook_url", None)
     clear_webhook_url = updates.pop("clear_webhook_url", None)
     webhook_enabled = updates.pop("webhook_enabled", None)
@@ -523,6 +623,15 @@ async def update_remediation_job(
         clear_webhook_url=clear_webhook_url,
     )
 
+    if profile_ids is not None or "profile_id" in data.model_fields_set:
+        next_ids = _ordered_profile_ids(job.profile_id, profile_ids)
+    elif "remediation_script_id" in data.model_fields_set:
+        next_ids = _loaded_profile_ids(job)
+    else:
+        next_ids = None
+    if next_ids is not None:
+        await _replace_remediation_profiles(db, job, next_ids)
+
     if host_ids is not None:
         await assert_hosts_accessible(db, user, host_ids)
         for jh in list(job.job_hosts):
@@ -533,7 +642,7 @@ async def update_remediation_job(
     await db.flush()
     result = await db.execute(
         select(RemediationJob)
-        .options(selectinload(RemediationJob.job_hosts))
+        .options(selectinload(RemediationJob.job_hosts), selectinload(RemediationJob.profiles))
         .where(RemediationJob.id == job.id)
     )
     await log_audit_event(
@@ -604,6 +713,7 @@ async def run_remediation_job(
     )
     db.add(remediation_run)
     await db.flush()
+    await _attach_canary_wave(db, job, remediation_run)
 
     if needs_approval:
         # Stays PENDING until another admin approves it through the approval endpoint.
@@ -613,6 +723,28 @@ async def run_remediation_job(
     from app.services.run_start import start_remediation_run
 
     remediation_run = await start_remediation_run(db, request, user, job, remediation_run)
+    extra = (
+        await db.execute(
+            select(RemediationJobProfile.profile_id)
+            .where(
+                RemediationJobProfile.job_id == job.id,
+                RemediationJobProfile.profile_id != job.profile_id,
+            )
+            .order_by(RemediationJobProfile.position)
+        )
+    ).scalars().all()
+    # shortcut: approval covers the first profile; extra profiles start only when approval is not required
+    for profile_id in extra:
+        extra_run = RemediationRun(
+            remediation_job_id=job.id,
+            status=JobStatus.PENDING,
+            change_ticket=(ticket or "").strip() or None,
+            profile_id=profile_id,
+            host_ids=remediation_run.host_ids,
+        )
+        db.add(extra_run)
+        await db.flush()
+        await start_remediation_run(db, request, user, job, extra_run)
     return RemediationRunRead.model_validate(remediation_run)
 
 
@@ -654,7 +786,88 @@ async def get_remediation_run(
         raise HTTPException(status_code=404, detail="Remediation run not found")
     job = await db.get(RemediationJob, remediation_run.remediation_job_id)
     assert_can_access(user, job.owner_sub if job else None, detail="Remediation run not found")
-    return RemediationRunDetail.model_validate(remediation_run)
+    detail = RemediationRunDetail.model_validate(remediation_run)
+    if (
+        remediation_run.wave_index
+        and remediation_run.wave_count
+        and remediation_run.wave_index < remediation_run.wave_count
+    ):
+        nxt = (
+            await db.execute(
+                select(RemediationRun.id)
+                .where(
+                    RemediationRun.remediation_job_id == remediation_run.remediation_job_id,
+                    RemediationRun.wave_index == remediation_run.wave_index + 1,
+                    RemediationRun.id > remediation_run.id,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        detail = detail.model_copy(update={"canary_next_started": nxt is not None})
+    return detail
+
+
+@router.post("/runs/{run_id}/canary-continue", response_model=RemediationRunRead, status_code=201)
+async def continue_canary_wave(
+    run_id: int,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
+) -> RemediationRunRead:
+    remediation_run = await _load_run_detail(db, run_id)
+    if not remediation_run:
+        raise HTTPException(status_code=404, detail="Remediation run not found")
+    job = await db.get(RemediationJob, remediation_run.remediation_job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Remediation job not found")
+    assert_can_access(user, job.owner_sub, detail="Remediation run not found")
+    if not remediation_run.canary_stopped:
+        raise HTTPException(status_code=409, detail="Canary wave is not stopped")
+    host_ids = next_wave_hosts(remediation_run.wave_plan, remediation_run.wave_index)
+    if not host_ids:
+        raise HTTPException(status_code=409, detail="Canary launch has no next wave")
+    existing = (
+        await db.execute(
+            select(RemediationRun.id)
+            .where(
+                RemediationRun.remediation_job_id == job.id,
+                RemediationRun.wave_index == (remediation_run.wave_index or 0) + 1,
+                RemediationRun.id > remediation_run.id,
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail="Next canary wave already started")
+    nxt = RemediationRun(
+        remediation_job_id=job.id,
+        status=JobStatus.PENDING,
+        change_ticket=remediation_run.change_ticket,
+        host_ids=host_ids,
+        wave_index=(remediation_run.wave_index or 0) + 1,
+        wave_count=remediation_run.wave_count,
+        wave_plan=remediation_run.wave_plan,
+    )
+    db.add(nxt)
+    await db.flush()
+    needs_approval = await assert_remediation_allowed(db, job, change_ticket=remediation_run.change_ticket)
+    if needs_approval:
+        approval = await request_approval(
+            db, request, user, job, nxt, change_ticket=remediation_run.change_ticket
+        )
+        return RemediationRunRead.model_validate(nxt).model_copy(update={"approval": approval})
+    from app.services.run_start import start_remediation_run
+
+    nxt = await start_remediation_run(
+        db,
+        request,
+        user,
+        job,
+        nxt,
+        audit_action="remediation.canary_continue",
+        audit_metadata={"source_run_id": remediation_run.id, "wave": nxt.wave_index},
+    )
+    return RemediationRunRead.model_validate(nxt)
 
 
 @router.post("/runs/{run_id}/approval", response_model=RemediationRunDetail)
@@ -954,7 +1167,7 @@ async def delete_remediation_job(
         select(RemediationJob)
         .options(
             selectinload(RemediationJob.runs).selectinload(RemediationRun.results),
-            selectinload(RemediationJob.job_hosts),
+            selectinload(RemediationJob.job_hosts), selectinload(RemediationJob.profiles),
         )
         .where(RemediationJob.id == job_id)
     )

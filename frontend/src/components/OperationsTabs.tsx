@@ -5,12 +5,13 @@ import {
   IconJobs,
   IconLinux,
   IconNetwork,
+  IconOffline,
   IconRemediation,
   IconUnix,
   IconWindows,
 } from "./ui/Icons";
 
-export type OperationsTask = "compliance" | "remediation";
+export type OperationsTask = "compliance" | "remediation" | "offline";
 export type OperationsPlatform = "linux" | "windows" | "unix" | "network";
 export type OperationsScope = "standard" | "network";
 
@@ -61,11 +62,13 @@ export function isUnixOsType(osType: string | null | undefined): boolean {
 const TASK_ICON: Record<OperationsTask, typeof IconJobs> = {
   compliance: IconJobs,
   remediation: IconRemediation,
+  offline: IconOffline,
 };
 
 const TASK_LABEL: Record<OperationsTask, string> = {
   compliance: "operations.tabCompliance",
   remediation: "operations.tabRemediation",
+  offline: "operations.tabOffline",
 };
 
 const TASK_DESCRIPTION: Record<OperationsTask, Record<OperationsPlatform, string>> = {
@@ -80,6 +83,12 @@ const TASK_DESCRIPTION: Record<OperationsTask, Record<OperationsPlatform, string
     windows: "remediation.description",
     unix: "remediation.description",
     network: "network.remediationDescription",
+  },
+  offline: {
+    linux: "offlineJobs.description",
+    windows: "offlineJobs.description",
+    unix: "offlineJobs.description",
+    network: "network.jobsDescription",
   },
 };
 
@@ -97,7 +106,12 @@ export function parseOperationsPlatform(
 
 export function operationsPath(platform: OperationsPlatform, task: OperationsTask): string {
   if (platform === "network") {
-    return task === "compliance" ? "/network/jobs" : "/network/remediation";
+    // Offline collectors do not exist for network devices.
+    const fallback: OperationsTask = task === "offline" ? "compliance" : task;
+    return fallback === "compliance" ? "/network/jobs" : "/network/remediation";
+  }
+  if (task === "offline") {
+    return `/jobs?platform=${platform}&task=offline`;
   }
   const base = task === "compliance" ? "/jobs" : "/remediation";
   return `${base}?platform=${platform}`;
@@ -203,7 +217,7 @@ export function OperationsPageHeader({ task, platform }: OperationsPageHeaderPro
     const [pathname, query = ""] = targetPath.split("?");
     const next = new URLSearchParams(query);
     // Keep non-platform params (e.g. edit=) when switching tabs on same area
-    for (const key of ["edit", "run"]) {
+    for (const key of ["edit", "run", "task"]) {
       const value = searchParams.get(key);
       if (value && !next.has(key) && pathname === location.pathname) {
         next.set(key, value);
@@ -213,7 +227,15 @@ export function OperationsPageHeader({ task, platform }: OperationsPageHeaderPro
     return qs ? `${pathname}?${qs}` : pathname;
   };
 
-  const tasks: OperationsTask[] = canAccessRemediation ? ["compliance", "remediation"] : ["compliance"];
+  // Offline collectors exist for POSIX and Windows segments, not for network devices.
+  const tasks: OperationsTask[] =
+    platform === "network"
+      ? canAccessRemediation
+        ? ["compliance", "remediation"]
+        : ["compliance"]
+      : canAccessRemediation
+        ? ["compliance", "remediation", "offline"]
+        : ["compliance", "offline"];
 
   return (
     <div className="pf-operations-header">

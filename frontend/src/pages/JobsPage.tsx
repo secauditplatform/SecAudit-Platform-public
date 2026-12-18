@@ -17,6 +17,7 @@ import {
   type TargetMode,
 } from "../components/DynamicHostFilterFields";
 import { JobRunLogs } from "../components/JobRunLogs";
+import { ProfileMultiSelect } from "../components/ProfileMultiSelect";
 import { JobTemplatesPanel } from "../components/JobTemplatesPanel";
 import {
   OperationsPageHeader,
@@ -30,8 +31,10 @@ import {
 import { NetworkConfigUploadPanel } from "../components/NetworkConfigUploadPanel";
 import { ObjectOwnerCell } from "../components/ObjectOwnerCell";
 import { JobSchedulePicker, useScheduleLabels } from "../components/JobSchedulePicker";
+import { isOfflineImportJob, OfflineJobsPanel } from "../components/OfflineJobsPanel";
 import { HostPicker } from "../components/HostPicker";
 import { useHostsByIds } from "../hooks/useHostsByIds";
+import { RunProgress } from "../components/RunProgress";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { IconRefresh } from "../components/ui/Icons";
@@ -75,6 +78,7 @@ function populateFormFromJob(
     setName: (name: string) => void;
     setJobType: (type: "ssh" | "winrm" | "python" | "playbook" | "ansible") => void;
     setProfileId: (id: number | "") => void;
+    setProfileIds: (ids: number[]) => void;
     setProfileVersionId: (id: number | "") => void;
     setPlaybookId: (id: number | "") => void;
     setHostIds: (ids: number[]) => void;
@@ -82,6 +86,8 @@ function populateFormFromJob(
     setDynamicFilter: (filter: DynamicHostFilter) => void;
     setIsScheduled: (scheduled: boolean) => void;
     setScheduleConfig: (config: ScheduleConfig) => void;
+    setAutoEnforceEnabled: (enabled: boolean) => void;
+    setAutoEnforceRules: (rules: string[]) => void;
     setNetworkCheckMode?: (mode: "remote" | "config_upload" | "both") => void;
   }
 ) {
@@ -92,6 +98,7 @@ function populateFormFromJob(
     setters.setJobType("playbook");
     setters.setPlaybookId(job.playbook_id);
     setters.setProfileId("");
+    setters.setProfileIds([]);
   } else {
     const exec = job.execution_type;
     setters.setJobType(
@@ -103,7 +110,13 @@ function populateFormFromJob(
             ? "python"
             : "ssh"
     );
-    setters.setProfileId(job.profile_id ?? "");
+    const ids = job.profile_ids?.length
+      ? job.profile_ids
+      : job.profile_id
+        ? [job.profile_id]
+        : [];
+    setters.setProfileIds(ids);
+    setters.setProfileId(ids[0] ?? "");
     setters.setProfileVersionId(job.profile_version_id ?? "");
     setters.setPlaybookId("");
   }
@@ -112,6 +125,8 @@ function populateFormFromJob(
   setters.setDynamicFilter(job.dynamic_filter ?? EMPTY_DYNAMIC_FILTER);
   setters.setIsScheduled(job.is_scheduled);
   setters.setScheduleConfig(parseCronExpression(job.cron_expression));
+  setters.setAutoEnforceEnabled(job.auto_enforce_enabled ?? false);
+  setters.setAutoEnforceRules(job.auto_enforce_rules ?? []);
   if (setters.setNetworkCheckMode && job.network_check_mode) {
     setters.setNetworkCheckMode(job.network_check_mode);
   }
@@ -162,12 +177,15 @@ export function JobsPage({
   const [searchParams, setSearchParams] = useSearchParams();
   const jobFormPanelRef = useRef<HTMLElement>(null);
   const selectedJobPanelRef = useRef<HTMLElement>(null);
+  const runsPanelRef = useRef<HTMLElement>(null);
   const pendingScrollToJobIdRef = useRef<number | null>(null);
   const scheduleLabels = useScheduleLabels();
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
   const [jobType, setJobType] = useState<"ssh" | "winrm" | "python" | "playbook" | "ansible">("ssh");
   const [profileId, setProfileId] = useState<number | "">("");
+  const [profileIds, setProfileIds] = useState<number[]>([]);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [profileVersionId, setProfileVersionId] = useState<number | "">("");
   const [playbookId, setPlaybookId] = useState<number | "">("");
   const [hostIds, setHostIds] = useState<number[]>([]);
@@ -175,6 +193,8 @@ export function JobsPage({
   const [dynamicFilter, setDynamicFilter] = useState<DynamicHostFilter>(EMPTY_DYNAMIC_FILTER);
   const [isScheduled, setIsScheduled] = useState(false);
   const [scheduleConfig, setScheduleConfig] = useState<ScheduleConfig>(DEFAULT_SCHEDULE);
+  const [autoEnforceEnabled, setAutoEnforceEnabled] = useState(false);
+  const [autoEnforceRules, setAutoEnforceRules] = useState<string[]>([]);
   const [lastRunId, setLastRunId] = useState<number | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -203,6 +223,7 @@ export function JobsPage({
   useEffect(() => {
     setHostIds([]);
     setProfileId("");
+    setProfileIds([]);
     setProfileVersionId("");
     setPlaybookId("");
     setSelectedJobId(null);
@@ -241,12 +262,17 @@ export function JobsPage({
     queryFn: () => api.getProfileVersions(profileId as number),
     enabled: profileId !== "",
   });
+  const profileRulesQuery = useQuery({
+    queryKey: ["profile-rules", profileId],
+    queryFn: () => api.getProfileRules(profileId as number),
+    enabled: profileId !== "" && jobType !== "playbook",
+  });
   const applicability = useQuery({
     queryKey: ["profile-applicability", profileId, profileVersionId, hostIds],
     queryFn: () =>
       api.profileApplicability(profileId as number, {
         host_ids: hostIds,
-        profile_version_id: profileVersionId === "" ? null : profileVersionId,
+        profile_version_id: profileIds.length > 1 || profileVersionId === "" ? null : profileVersionId,
       }),
     enabled: profileId !== "" && hostIds.length > 0 && jobType !== "playbook",
   });
@@ -263,6 +289,24 @@ export function JobsPage({
   const [runSearch, setRunSearch] = useState("");
   const [runStatusFilter, setRunStatusFilter] = useState("all");
   const [runsListExpanded, setRunsListExpanded] = useState(false);
+  const runsQuery = searchParams.get("runs");
+  const runStatus = runsQuery === "active" ? "active" : runStatusFilter;
+
+  const dropRunsQuery = () => {
+    if (!searchParams.has("runs")) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("runs");
+    setSearchParams(next, { replace: true });
+  };
+
+  useEffect(() => {
+    if (runsQuery !== "active") return;
+    // ScrollToTop resets .pf-main after navigation; wait until that pass finishes.
+    const timer = window.setTimeout(() => {
+      runsPanelRef.current?.scrollIntoView({ block: "start" });
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [runsQuery]);
 
   const runs = useQuery({
     queryKey: ["job-runs", operationsScope, OPS_LIST_MAX],
@@ -302,8 +346,9 @@ export function JobsPage({
     );
     return all.filter(
       (job) =>
-        job.id === urlEditJobId ||
-        jobMatchesOperationsPlatform(job, operationsPlatform, { profileCategoryById, hostOsById })
+        !isOfflineImportJob(job.name) &&
+        (job.id === urlEditJobId ||
+          jobMatchesOperationsPlatform(job, operationsPlatform, { profileCategoryById, hostOsById }))
     );
   }, [jobs.data, profiles.data, jobHosts.data, operationsPlatform, urlEditJobId]);
 
@@ -337,7 +382,8 @@ export function JobsPage({
       if (jobProfileFilter !== "all") {
         if (jobProfileFilter.startsWith("profile:")) {
           const profileId = Number(jobProfileFilter.slice("profile:".length));
-          if (job.profile_id !== profileId) return false;
+          const ids = job.profile_ids?.length ? job.profile_ids : job.profile_id ? [job.profile_id] : [];
+          if (!ids.includes(profileId)) return false;
         } else if (jobProfileFilter.startsWith("playbook:")) {
           const playbookId = Number(jobProfileFilter.slice("playbook:".length));
           if (job.playbook_id !== playbookId) return false;
@@ -360,7 +406,9 @@ export function JobsPage({
   const runList = useMemo(() => {
     const items = runs.data?.items ?? [];
     const visibleJobIds = new Set(jobList.map((job) => job.id));
-    return items.filter((run) => visibleJobIds.has(run.job_id));
+    return items.filter(
+      (run) => run.subset_kind !== "collector" && visibleJobIds.has(run.job_id)
+    );
   }, [runs.data?.items, jobList]);
   type RunSortKey = "id" | "job_id" | "job_name" | "profile_id" | "status" | "finished_at";
   const runAccessor = useCallback(
@@ -382,24 +430,35 @@ export function JobsPage({
   const filteredRuns = useMemo(() => {
     const query = runSearch.trim().toLowerCase();
     return sortedRuns.filter((run) => {
-      if (runStatusFilter !== "all" && run.status !== runStatusFilter) return false;
+      if (runStatus === "active") {
+        if (run.status !== "running" && run.status !== "pending") return false;
+      } else if (runStatus !== "all" && run.status !== runStatus) return false;
       if (!query) return true;
       const jobName = jobById.get(run.job_id)?.name ?? "";
       const haystack = `${run.id} ${run.job_id} ${jobName}`.toLowerCase();
       return haystack.includes(query);
     });
-  }, [sortedRuns, runSearch, runStatusFilter, jobById]);
+  }, [sortedRuns, runSearch, runStatus, jobById]);
 
   const visibleRuns = useMemo(
     () => sliceOpsList(filteredRuns, runsListExpanded),
     [filteredRuns, runsListExpanded]
   );
 
-  const hasActiveRunFilters = runSearch.trim() !== "" || runStatusFilter !== "all";
+  const hasActiveRunFilters = runSearch.trim() !== "" || runStatus !== "all";
 
   const availableProfiles = (profiles.data ?? []).filter((profile) =>
     profileMatchesOperationsPlatform(profile.category_name, operationsPlatform)
   );
+
+  const jobProfileLabel = (job: Job) => {
+    if (job.playbook_id && !job.profile_ids?.length) return t("jobs.playbookRef", { id: job.playbook_id });
+    const ids = job.profile_ids?.length ? job.profile_ids : job.profile_id ? [job.profile_id] : [];
+    if (!ids.length) return t("jobs.profileRef", { id: 0 });
+    return ids
+      .map((id) => availableProfiles.find((profile) => profile.id === id)?.profile_name ?? `#${id}`)
+      .join(", ");
+  };
 
   const activeJobId = selectedJobId ?? jobList[0]?.id ?? null;
   const selectedJob = jobList.find((j) => j.id === activeJobId);
@@ -640,6 +699,7 @@ export function JobsPage({
     setName("");
     setJobType("ssh");
     setProfileId("");
+    setProfileIds([]);
     setProfileVersionId("");
     setPlaybookId("");
     setHostIds([]);
@@ -647,6 +707,8 @@ export function JobsPage({
     setDynamicFilter(EMPTY_DYNAMIC_FILTER);
     setIsScheduled(false);
     setScheduleConfig(DEFAULT_SCHEDULE);
+    setAutoEnforceEnabled(false);
+    setAutoEnforceRules([]);
   };
 
   const formSetters = {
@@ -655,6 +717,7 @@ export function JobsPage({
     setName,
     setJobType,
     setProfileId,
+    setProfileIds,
     setProfileVersionId,
     setPlaybookId,
     setHostIds,
@@ -662,6 +725,8 @@ export function JobsPage({
     setDynamicFilter,
     setIsScheduled,
     setScheduleConfig,
+    setAutoEnforceEnabled,
+    setAutoEnforceRules,
     setNetworkCheckMode,
   };
 
@@ -749,13 +814,19 @@ export function JobsPage({
       ...targetPayload,
       is_scheduled: isScheduled,
       cron_expression: isScheduled ? cronExpression : undefined,
-      profile_id: jobType !== "playbook" && profileId !== "" ? profileId : undefined,
-      profile_version_id: jobType !== "playbook" && profileVersionId !== "" ? profileVersionId : null,
+      profile_id: jobType !== "playbook" && profileIds[0] !== undefined ? profileIds[0] : undefined,
+      profile_ids: jobType !== "playbook" ? profileIds : undefined,
+      profile_version_id:
+        jobType !== "playbook" && profileIds.length <= 1 && profileVersionId !== ""
+          ? profileVersionId
+          : null,
       playbook_id: !isNetwork && jobType === "playbook" && playbookId !== "" ? playbookId : undefined,
       // Network Platform packages run Python (Netmiko) on the worker — not Ansible.
       execution_type: isNetwork ? ("python" as const) : executionType,
       scope: operationsScope,
       network_check_mode: isNetwork ? networkCheckMode : undefined,
+      auto_enforce_enabled: !isNetwork && jobType !== "playbook" ? autoEnforceEnabled : false,
+      auto_enforce_rules: !isNetwork && jobType !== "playbook" ? autoEnforceRules : [],
     };
   };
 
@@ -766,11 +837,14 @@ export function JobsPage({
         ...targetPayload,
         is_scheduled: isScheduled,
         cron_expression: isScheduled ? cronExpression : null,
-        profile_id: profileId !== "" ? profileId : null,
-        profile_version_id: profileVersionId !== "" ? profileVersionId : null,
+        profile_id: profileIds[0] ?? null,
+        profile_ids: profileIds,
+        profile_version_id: profileIds.length <= 1 && profileVersionId !== "" ? profileVersionId : null,
         playbook_id: null,
         execution_type: "python",
         network_check_mode: networkCheckMode,
+        auto_enforce_enabled: false,
+        auto_enforce_rules: [],
       };
     }
     if (jobType === "playbook") {
@@ -781,8 +855,11 @@ export function JobsPage({
         cron_expression: isScheduled ? cronExpression : null,
         playbook_id: playbookId !== "" ? playbookId : null,
         profile_id: null,
+        profile_ids: [],
         profile_version_id: null,
         execution_type: null,
+        auto_enforce_enabled: false,
+        auto_enforce_rules: [],
       };
     }
     const executionType =
@@ -796,18 +873,26 @@ export function JobsPage({
       ...targetPayload,
       is_scheduled: isScheduled,
       cron_expression: isScheduled ? cronExpression : null,
-      profile_id: profileId !== "" ? profileId : null,
-      profile_version_id: profileVersionId !== "" ? profileVersionId : null,
+      profile_id: profileIds[0] ?? null,
+      profile_ids: profileIds,
+      profile_version_id: profileIds.length <= 1 && profileVersionId !== "" ? profileVersionId : null,
       playbook_id: null,
       execution_type: executionType,
+      auto_enforce_enabled: autoEnforceEnabled,
+      auto_enforce_rules: autoEnforceRules,
     };
   };
 
   const hasTarget = targetMode === "dynamic" || hostIds.length > 0;
+  const safeEnforceRules = (profileRulesQuery.data ?? []).filter(
+    (rule) => rule.remediation_risk === "safe"
+  );
   const isFormValid =
     !!name &&
-    (isNetwork ? profileId !== "" : jobType !== "playbook" ? profileId !== "" : playbookId !== "") &&
-    hasTarget;
+    (isNetwork ? profileIds.length > 0 : jobType !== "playbook" ? profileIds.length > 0 : playbookId !== "") &&
+    hasTarget &&
+    // Enabled auto-enforce with no rule selected is a guaranteed 400 from the API.
+    (!autoEnforceEnabled || autoEnforceRules.length > 0);
 
   const selectAllHosts = (ids: number[]) => setHostIds(ids);
   const clearHosts = () => setHostIds([]);
@@ -819,10 +904,12 @@ export function JobsPage({
       setJobType("playbook");
       setPlaybookId(template.playbook_id);
       setProfileId("");
+      setProfileIds([]);
       setProfileVersionId("");
     } else {
       const exec = template.execution_type;
       setJobType(exec === "winrm" ? "winrm" : exec === "python" ? "python" : "ssh");
+      setProfileIds(template.profile_id ? [template.profile_id] : []);
       setProfileId(template.profile_id ?? "");
       setProfileVersionId("");
       setPlaybookId("");
@@ -858,10 +945,19 @@ export function JobsPage({
     ? (jobHosts.data?.items ?? []).filter((host) => configJob.host_ids.includes(host.id))
     : [];
 
+  const offlineTask = searchParams.get("task") === "offline" && !isNetwork;
+
   return (
     <>
-      <OperationsPageHeader task="compliance" platform={operationsPlatform} />
+      <OperationsPageHeader
+        task={offlineTask ? "offline" : "compliance"}
+        platform={operationsPlatform}
+      />
 
+      {offlineTask ? (
+        <OfflineJobsPanel platform={operationsPlatform} />
+      ) : (
+      <>
       {canOperate ? (
       <Panel
         ref={jobFormPanelRef}
@@ -925,24 +1021,25 @@ export function JobsPage({
               <>
               <div className="pf-form__group">
                 <label htmlFor="job-profile">{t("jobs.profile")}</label>
-                <select
+                <ProfileMultiSelect
                   id="job-profile"
-                  className="pf-select"
-                  value={profileId}
-                  onChange={(e) => {
-                    setProfileId(e.target.value ? Number(e.target.value) : "");
+                  options={availableProfiles}
+                  value={profileIds}
+                  placeholder={t("jobs.selectProfile")}
+                  onOpenChange={setProfileMenuOpen}
+                  onChange={(ids) => {
+                    setProfileIds(ids);
+                    setProfileId(ids[0] ?? "");
                     setProfileVersionId("");
+                    // The saved rule list belongs to the old profile.
+                    setAutoEnforceRules([]);
                   }}
-                >
-                  <option value="">{t("jobs.selectProfile")}</option>
-                  {availableProfiles.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.profile_name}
-                    </option>
-                  ))}
-                </select>
+                />
+                {!profileMenuOpen && profileIds.length > 1 ? (
+                  <p className="pf-form__hint">{t("jobs.profilesHint")}</p>
+                ) : null}
               </div>
-              {(profileVersions.data?.length ?? 0) > 0 ? (
+              {profileMenuOpen || profileIds.length <= 1 ? (
                 <div className="pf-form__group">
                   <label htmlFor="job-profile-version">
                     {t("profiles.requirementsVersion")}
@@ -1038,6 +1135,56 @@ export function JobsPage({
             config={scheduleConfig}
             onConfigChange={setScheduleConfig}
           />
+
+          {!isNetwork && jobType !== "playbook" ? (
+            <div className={`pf-schedule${autoEnforceEnabled ? " pf-schedule--open" : ""}`}>
+              <label className="pf-form__checkbox-label pf-schedule__toggle">
+                <input
+                  type="checkbox"
+                  className="pf-checkbox-control"
+                  checked={autoEnforceEnabled}
+                  onChange={(event) => setAutoEnforceEnabled(event.target.checked)}
+                />
+                <span className="pf-schedule__toggle-text">{t("jobs.autoEnforce")}</span>
+              </label>
+              {autoEnforceEnabled ? (
+                <div className="pf-schedule__body">
+                  {safeEnforceRules.length > 0 ? (
+                    <>
+                      <div className="pf-form__group pf-job-auto-enforce__group">
+                        <label htmlFor="auto-enforce-rules">{t("jobs.autoEnforceRules")}</label>
+                        <div id="auto-enforce-rules" className="pf-job-auto-enforce__rules">
+                          {safeEnforceRules.map((rule) => (
+                            <label key={rule.tech_name} className="pf-form__checkbox-label">
+                              <input
+                                type="checkbox"
+                                className="pf-checkbox-control"
+                                checked={autoEnforceRules.includes(rule.tech_name)}
+                                onChange={(event) =>
+                                  setAutoEnforceRules((prev) =>
+                                    event.target.checked
+                                      ? [...prev, rule.tech_name]
+                                      : prev.filter((ruleName) => ruleName !== rule.tech_name)
+                                  )
+                                }
+                              />
+                              <span className="pf-job-auto-enforce__rule-name">{rule.tech_name}</span>
+                              {rule.title ? (
+                                <span className="pf-job-auto-enforce__rule-title">{rule.title}</span>
+                              ) : null}
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                      <p className="pf-form__hint">{t("jobs.autoEnforceHint")}</p>
+                    </>
+                  ) : (
+                    <p className="pf-form__hint">{t("jobs.autoEnforceNoSafeRules")}</p>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           <div className="pf-form__actions">
             {hostIds.length > 0 ? (
@@ -1268,9 +1415,7 @@ export function JobsPage({
                     <td className="pf-table__mono">{job.id}</td>
                     <td>{job.name}</td>
                     <td>
-                      {job.playbook_id
-                        ? t("jobs.playbookRef", { id: job.playbook_id })
-                        : t("jobs.profileRef", { id: job.profile_id ?? 0 })}
+                      {jobProfileLabel(job)}
                     </td>
                     <td className="pf-ops-table__hosts">
                       {job.dynamic_filter ? (
@@ -1353,9 +1498,7 @@ export function JobsPage({
           <p className="pf-form__hint" style={{ marginBottom: "0.75rem" }}>
             {t("jobs.selectedJobMeta", {
               id: selectedJob.id,
-              target: selectedJob.playbook_id
-                ? t("jobs.playbookRef", { id: selectedJob.playbook_id })
-                : t("jobs.profileRef", { id: selectedJob.profile_id ?? 0 }),
+              target: jobProfileLabel(selectedJob),
               schedule: selectedJob.is_scheduled
                 ? formatScheduleLabel(selectedJob.cron_expression, scheduleLabels)
                 : t("jobs.manualRun"),
@@ -1388,7 +1531,7 @@ export function JobsPage({
         </Panel>
       )}
 
-      <Panel title={t("jobs.recentRuns")} noPadding>
+      <Panel ref={runsPanelRef} title={t("jobs.recentRuns")} noPadding>
         <div className="pf-filters">
           <div className="pf-filters__grid pf-filters__grid--ops-runs">
             <div className="pf-filters__group">
@@ -1409,13 +1552,15 @@ export function JobsPage({
               <select
                 id="runs-filter-status"
                 className="pf-select"
-                value={runStatusFilter}
+                value={runStatus}
                 onChange={(e) => {
                   setRunStatusFilter(e.target.value);
                   setRunsListExpanded(false);
+                  dropRunsQuery();
                 }}
               >
                 <option value="all">{t("reports.allStatuses")}</option>
+                <option value="active">{t("dashboard.activeRuns")}</option>
                 {RUN_STATUS_KEYS.map((status) => (
                   <option key={status} value={status}>
                     {runStatusLabel(t, status)}
@@ -1445,6 +1590,7 @@ export function JobsPage({
                   setRunSearch("");
                   setRunStatusFilter("all");
                   setRunsListExpanded(false);
+                  dropRunsQuery();
                 }}
               >
                 {t("profiles.clearFilters")}
@@ -1544,17 +1690,14 @@ export function JobsPage({
                     <td className="pf-table__mono">{run.job_id}</td>
                     <td>{job?.name ?? t("common.dash")}</td>
                     <td>
-                      {job
-                        ? job.playbook_id
-                          ? t("jobs.playbookRef", { id: job.playbook_id })
-                          : t("jobs.profileRef", { id: job.profile_id ?? 0 })
-                        : t("common.dash")}
+                      {job ? jobProfileLabel(job) : t("common.dash")}
                     </td>
                     <td>
                       <div className="pf-run-status-cell">
                         <Badge variant={runStatusVariant(run.status)}>
                           {runStatusLabel(t, run.status)}
                         </Badge>
+                        <RunProgress run={run} />
                         {run.is_partial ? (
                           <span title={t("jobs.partialRunHint", { id: run.source_run_id ?? "—" })}>
                             <Badge variant="warning">{t("jobs.partialRunBadge")}</Badge>
@@ -1823,6 +1966,8 @@ export function JobsPage({
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </>
   );

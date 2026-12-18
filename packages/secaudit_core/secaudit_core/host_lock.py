@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from collections.abc import Callable
@@ -12,6 +13,8 @@ from secaudit_core.redis_client import sync_redis
 
 if TYPE_CHECKING:
     from redis import Redis
+
+logger = logging.getLogger(__name__)
 
 # Compare token, then push the TTL out again. Non-owners get a 0 return.
 _EXTEND_SCRIPT = """
@@ -42,9 +45,20 @@ def acquire_host_lock(
     token = str(uuid.uuid4())
     ttl = max(1, int(ttl_seconds))
     deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    announced = False
+    # A live holder renews every ttl/3, so the key stays near a full TTL.
+    stale_below = ttl - max(1, ttl // 3) - 30
     while True:
         if client.set(key, token, nx=True, ex=ttl):
             return client, token
+        remaining = client.ttl(key)
+        if isinstance(remaining, int) and 0 < remaining < stale_below:
+            logger.warning("Dropping stale host lock %s (%ss left, holder is gone)", key, remaining)
+            client.delete(key)
+            continue
+        if not announced:
+            logger.info("Waiting for host lock %s", key)
+            announced = True
         if should_abort and should_abort():
             client.close()
             return None, None

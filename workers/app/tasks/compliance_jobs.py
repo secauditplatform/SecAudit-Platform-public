@@ -6,6 +6,17 @@ The helpers they call stay in app.tasks.compliance. That module copies its
 globals here after they exist, so these functions keep the same names.
 """
 
+def _note_host(job_run_id: int):
+    def on_finished(host, _result, exc) -> None:
+        from secaudit_core.run_progress import finish_run_host
+
+        with SessionLocal() as progress_db:
+            finish_run_host(progress_db, job_run_id, host.id, crashed=exc is not None)
+            progress_db.commit()
+
+    return on_finished
+
+
 def _run_scap_profile_job(
     db: Session,
     job: Job,
@@ -223,6 +234,7 @@ def _run_scap_profile_job(
         settings.job_host_concurrency_for(len(hosts)),
         _locked_process_host(job_run_id, process_host),
         should_cancel=lambda: _is_run_cancelled(db, job_run_id),
+        on_finished=_note_host(job_run_id),
     )
     results_count = sum(count for count, _ in host_results)
     errors = [err for _, errs in host_results for err in errs]
@@ -395,6 +407,7 @@ def _run_playbook_job(
         settings.job_host_concurrency_for(len(hosts)),
         _locked_process_host(job_run_id, process_host),
         should_cancel=lambda: _is_run_cancelled(db, job_run_id),
+        on_finished=_note_host(job_run_id),
     )
     results_count = sum(count for count, _ in host_results)
     errors = [err for _, errs in host_results for err in errs]
@@ -575,6 +588,7 @@ def _run_profile_job(
         settings.job_host_concurrency_for(len(hosts)),
         _locked_process_host(job_run_id, process_host),
         should_cancel=lambda: _is_run_cancelled(db, job_run_id),
+        on_finished=_note_host(job_run_id),
     )
     results_count = sum(count for count, _ in host_results)
     errors = [err for _, errs in host_results for err in errs]
@@ -598,27 +612,34 @@ def _run_network_compliance_job(
     for host in hosts:
         if _is_run_cancelled(db, job_run.id):
             break
-        ok, detail = host_tcp_ready(host)
-        if not ok:
-            skipped, _ = _skip_host_unreachable(job_run.id, host, detail)
-            results_count += skipped
-            continue
-        with hold_host_lock(settings, host.id, label=f"job_run:{job_run.id}") as acquired:
-            if not acquired:
-                skipped, _ = _skip_host_busy(job_run.id, host)
+        crashed = False
+        try:
+            ok, detail = host_tcp_ready(host)
+            if not ok:
+                skipped, _ = _skip_host_unreachable(job_run.id, host, detail)
                 results_count += skipped
                 continue
-            host_results, host_errors = _network_compliance_for_host(
-                db,
-                job=job,
-                job_run=job_run,
-                host=host,
-                configs=configs,
-                mode=mode,
-                allowed=allowed,
-            )
-            results_count += host_results
-            errors.extend(host_errors)
+            with hold_host_lock(settings, host.id, label=f"job_run:{job_run.id}") as acquired:
+                if not acquired:
+                    skipped, _ = _skip_host_busy(job_run.id, host)
+                    results_count += skipped
+                    continue
+                host_results, host_errors = _network_compliance_for_host(
+                    db,
+                    job=job,
+                    job_run=job_run,
+                    host=host,
+                    configs=configs,
+                    mode=mode,
+                    allowed=allowed,
+                )
+                results_count += host_results
+                errors.extend(host_errors)
+        except Exception:
+            crashed = True
+            raise
+        finally:
+            _note_host(job_run.id)(host, None, Exception("crashed") if crashed else None)
 
     db.commit()
     return results_count, errors

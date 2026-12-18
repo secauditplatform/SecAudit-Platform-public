@@ -17,6 +17,7 @@ import {
 } from "../components/DynamicHostFilterFields";
 import { useAuth } from "../auth/AuthProvider";
 import { HostPicker } from "../components/HostPicker";
+import { ProfileMultiSelect } from "../components/ProfileMultiSelect";
 import { useHostsByIds } from "../hooks/useHostsByIds";
 import {
   OperationsPageHeader,
@@ -77,12 +78,18 @@ export function RemediationPage({
 
   const [name, setName] = useState("");
   const [profileId, setProfileId] = useState<number | "">("");
+  const [profileIds, setProfileIds] = useState<number[]>([]);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [remediationScriptId, setRemediationScriptId] = useState<number | "">("");
   const [jobType, setJobType] = useState<"ssh" | "winrm" | "python" | "ansible">("ssh");
   const [hostIds, setHostIds] = useState<number[]>([]);
   const [targetMode, setTargetMode] = useState<TargetMode>("hosts");
   const [dynamicFilter, setDynamicFilter] = useState<DynamicHostFilter>(EMPTY_DYNAMIC_FILTER);
   const [isScheduled, setIsScheduled] = useState(false);
+  const [canaryEnabled, setCanaryEnabled] = useState(false);
+  const [canaryEnvironment, setCanaryEnvironment] = useState("");
+  const [canaryPercent, setCanaryPercent] = useState(10);
+  const [canaryStopPercent, setCanaryStopPercent] = useState(10);
   const [scheduleConfig, setScheduleConfig] = useState<ScheduleConfig>(DEFAULT_SCHEDULE);
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
@@ -119,6 +126,7 @@ export function RemediationPage({
   useEffect(() => {
     setHostIds([]);
     setProfileId("");
+    setProfileIds([]);
     setRemediationScriptId("");
     setSelectedJobId(null);
     if (operationsPlatform === "windows") setJobType("winrm");
@@ -219,7 +227,8 @@ export function RemediationPage({
         const haystack = `${job.name} ${job.id}`.toLowerCase();
         if (!haystack.includes(query)) return false;
       }
-      if (jobProfileFilter !== "all" && String(job.profile_id) !== jobProfileFilter) return false;
+      const ids = job.profile_ids?.length ? job.profile_ids : [job.profile_id];
+      if (jobProfileFilter !== "all" && !ids.map(String).includes(jobProfileFilter)) return false;
       if (jobScheduleFilter === "scheduled" && !job.is_scheduled) return false;
       if (jobScheduleFilter === "manual" && job.is_scheduled) return false;
       return true;
@@ -437,6 +446,17 @@ export function RemediationPage({
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });
 
+  const continueCanaryMutation = useMutation({
+    mutationFn: (runId: number) => api.continueCanary(runId),
+    onSuccess: (run) => {
+      setLastRunId(run.id);
+      queryClient.invalidateQueries({ queryKey: ["remediation-runs"] });
+      queryClient.invalidateQueries({ queryKey: ["remediation-run"] });
+      toast.success(t("remediation.canaryContinued"));
+    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
+  });
+
   const rollbackMutation = useMutation({
     mutationFn: (runId: number) => api.rollbackRemediationRun(runId),
     onSuccess: (detail) => {
@@ -536,6 +556,7 @@ export function RemediationPage({
   const resetForm = () => {
     setName("");
     setProfileId("");
+    setProfileIds([]);
     setRemediationScriptId("");
     setJobType("ssh");
     setHostIds([]);
@@ -543,19 +564,29 @@ export function RemediationPage({
     setDynamicFilter(EMPTY_DYNAMIC_FILTER);
     setIsScheduled(false);
     setScheduleConfig(DEFAULT_SCHEDULE);
+    setCanaryEnabled(false);
+    setCanaryEnvironment("");
+    setCanaryPercent(10);
+    setCanaryStopPercent(10);
   };
 
   const startEdit = (job: RemediationJob, options?: { updateUrl?: boolean; scroll?: boolean }) => {
     setEditingId(job.id);
     setSelectedJobId(job.id);
     setName(job.name);
-    setProfileId(job.profile_id);
+    const ids = job.profile_ids?.length ? job.profile_ids : [job.profile_id];
+    setProfileIds(ids);
+    setProfileId(ids[0] ?? "");
     setRemediationScriptId(job.remediation_script_id ?? "");
     setJobType(job.execution_type);
     setHostIds(job.host_ids);
     setTargetMode(job.dynamic_filter ? "dynamic" : "hosts");
     setDynamicFilter(job.dynamic_filter ?? EMPTY_DYNAMIC_FILTER);
     setIsScheduled(job.is_scheduled);
+    setCanaryEnabled(Boolean(job.canary_enabled));
+    setCanaryEnvironment(job.canary_environment ?? "");
+    setCanaryPercent(job.canary_percent ?? 10);
+    setCanaryStopPercent(job.canary_stop_percent ?? 10);
     setScheduleConfig(parseCronExpression(job.cron_expression));
     if (options?.updateUrl !== false) {
       const next = new URLSearchParams(searchParams);
@@ -590,12 +621,14 @@ export function RemediationPage({
   const isEditing = editingId !== null;
   const cronExpression = buildCronExpression(scheduleConfig);
   const hasTarget = targetMode === "dynamic" || hostIds.length > 0;
-  const isFormValid = !!name && profileId !== "" && hasTarget;
+  const isFormValid = !!name && profileIds.length > 0 && hasTarget;
 
   const buildPayload = () => ({
     name,
-    profile_id: profileId as number,
-    remediation_script_id: remediationScriptId !== "" ? remediationScriptId : undefined,
+    profile_id: profileIds[0],
+    profile_ids: profileIds,
+    remediation_script_id:
+      profileIds.length > 1 ? null : remediationScriptId !== "" ? remediationScriptId : undefined,
     // Network Platform remediations use Python (Netmiko) on the worker — not Ansible.
     execution_type: isNetwork ? ("python" as const) : jobType,
     scope: operationsScope,
@@ -604,6 +637,10 @@ export function RemediationPage({
       : { host_ids: hostIds, dynamic_filter: null }),
     is_scheduled: isScheduled,
     cron_expression: isScheduled ? cronExpression : undefined,
+    canary_enabled: canaryEnabled,
+    canary_environment: canaryEnabled ? canaryEnvironment.trim() || null : null,
+    canary_percent: canaryPercent,
+    canary_stop_percent: canaryStopPercent,
   });
 
   const profileNameById = useMemo(() => {
@@ -694,9 +731,11 @@ export function RemediationPage({
     value ? new Date(value).toLocaleString(dateLocale) : t("common.dash");
 
   const changeTicketField = canExecute ? (
-    <div className="pf-remediation-ticket">
-      <div className="pf-form__group">
-        <label htmlFor="remediation-change-ticket">{t("remediation.changeTicket")}</label>
+    <section className="pf-remediation-ticket">
+      <div className="pf-remediation-card__head">
+        <h3 className="pf-remediation-card__title">{t("remediation.changeTicket")}</h3>
+      </div>
+      <div className="pf-remediation-card__body">
         <input
           id="remediation-change-ticket"
           className="pf-input"
@@ -704,10 +743,10 @@ export function RemediationPage({
           onChange={(event) => setChangeTicket(event.target.value)}
           placeholder={t("remediation.changeTicketPlaceholder")}
           autoComplete="off"
+          aria-label={t("remediation.changeTicket")}
         />
-        <p className="pf-form__hint">{t("remediation.changeTicketHint")}</p>
       </div>
-    </div>
+    </section>
   ) : null;
 
   const handleDeleteJob = async (job: RemediationJob) => {
@@ -731,6 +770,32 @@ export function RemediationPage({
       <Panel
         ref={jobFormPanelRef}
         title={isEditing ? t("remediation.editTitle", { name }) : t("remediation.createJob")}
+        toolbar={
+          <div className="pf-canary-toggle">
+            <label className="pf-canary__label">
+              <input
+                type="checkbox"
+                className="pf-checkbox-control"
+                checked={canaryEnabled}
+                onChange={(event) => setCanaryEnabled(event.target.checked)}
+              />
+              <span className="pf-canary__title">{t("remediation.canary")}</span>
+            </label>
+            <span className="pf-canary__help">
+              <button
+                type="button"
+                className="pf-canary__help-btn"
+                aria-describedby="canary-launch-tip"
+                aria-label={t("remediation.canaryHint")}
+              >
+                ?
+              </button>
+              <span id="canary-launch-tip" className="pf-canary__tip" role="tooltip">
+                {t("remediation.canaryHint")}
+              </span>
+            </span>
+          </div>
+        }
       >
         <div className="pf-form pf-form--wide pf-job-composer">
           <div className="pf-form__row">
@@ -771,23 +836,24 @@ export function RemediationPage({
             </div>
             <div className="pf-form__group">
               <label htmlFor="remediation-profile">{t("jobs.profile")}</label>
-              <select
+              <ProfileMultiSelect
                 id="remediation-profile"
-                className="pf-select"
-                value={profileId}
-                onChange={(e) => {
-                  setProfileId(e.target.value ? Number(e.target.value) : "");
-                  setRemediationScriptId("");
+                options={availableProfiles}
+                value={profileIds}
+                placeholder={t("jobs.selectProfile")}
+                onOpenChange={setProfileMenuOpen}
+                onChange={(ids) => {
+                  setProfileIds(ids);
+                  const next = ids[0] ?? "";
+                  if (next !== profileId) setRemediationScriptId("");
+                  setProfileId(next);
                 }}
-              >
-                <option value="">{t("jobs.selectProfile")}</option>
-                {availableProfiles.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.profile_name}
-                  </option>
-                ))}
-              </select>
+              />
+              {!profileMenuOpen && profileIds.length > 1 ? (
+                <p className="pf-form__hint">{t("jobs.profilesHint")}</p>
+              ) : null}
             </div>
+            {profileMenuOpen || profileIds.length <= 1 ? (
             <div className="pf-form__group">
               <label htmlFor="remediation-script">{t("remediation.script")}</label>
               <select
@@ -807,6 +873,7 @@ export function RemediationPage({
                 ))}
               </select>
             </div>
+            ) : null}
           </div>
 
           <TargetModeToggle
@@ -828,6 +895,59 @@ export function RemediationPage({
               onClearAll={() => setHostIds([])}
             />
           )}
+
+          {canaryEnabled ? (
+            <section className="pf-remediation-ticket">
+              <div className="pf-remediation-card__head">
+                <h3 className="pf-remediation-card__title">{t("remediation.canary")}</h3>
+              </div>
+              <div className="pf-remediation-card__body">
+                <div className="pf-form__row">
+                  <div className="pf-form__group">
+                    <label htmlFor="canary-environment">{t("remediation.canaryEnvironment")}</label>
+                    <input
+                      id="canary-environment"
+                      className="pf-input"
+                      value={canaryEnvironment}
+                      onChange={(event) => setCanaryEnvironment(event.target.value)}
+                      placeholder={t("remediation.canaryEnvironmentPlaceholder")}
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div className="pf-form__group">
+                    <label htmlFor="canary-percent">{t("remediation.canaryPercent")}</label>
+                    <input
+                      id="canary-percent"
+                      className="pf-input"
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={canaryPercent}
+                      onChange={(event) => {
+                        const next = Number(event.target.value);
+                        if (Number.isFinite(next)) setCanaryPercent(Math.max(1, Math.min(100, next)));
+                      }}
+                    />
+                  </div>
+                  <div className="pf-form__group">
+                    <label htmlFor="canary-stop-percent">{t("remediation.canaryStop")}</label>
+                    <input
+                      id="canary-stop-percent"
+                      className="pf-input"
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={canaryStopPercent}
+                      onChange={(event) => {
+                        const next = Number(event.target.value);
+                        if (Number.isFinite(next)) setCanaryStopPercent(Math.max(0, Math.min(100, next)));
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+            </section>
+          ) : null}
 
           {changeTicketField}
 
@@ -967,8 +1087,9 @@ export function RemediationPage({
             <div className="pf-selected-job__meta">
               <Badge variant="neutral">ID {selectedJob.id}</Badge>
               <Badge variant="info">
-                {profileNameById.get(selectedJob.profile_id) ??
-                  t("jobs.profileRef", { id: selectedJob.profile_id })}
+                {(selectedJob.profile_ids?.length ? selectedJob.profile_ids : [selectedJob.profile_id])
+                  .map((id) => profileNameById.get(id) ?? `#${id}`)
+                  .join(", ")}
               </Badge>
               <Badge variant={selectedJob.is_scheduled ? "warning" : "neutral"}>
                 {selectedJob.is_scheduled
@@ -1104,7 +1225,11 @@ export function RemediationPage({
                   >
                     <td className="pf-table__mono">{job.id}</td>
                     <td>{job.name}</td>
-                    <td>{profileNameById.get(job.profile_id) ?? job.profile_id}</td>
+                    <td>
+                      {(job.profile_ids?.length ? job.profile_ids : [job.profile_id])
+                        .map((id) => profileNameById.get(id) ?? `#${id}`)
+                        .join(", ")}
+                    </td>
                     <td className="pf-table__mono">
                       {job.remediation_script_id ? `#${job.remediation_script_id}` : t("remediation.activeScript")}
                     </td>
@@ -1449,6 +1574,34 @@ export function RemediationPage({
                   {runDetail.data.backup_status || "none"}
                 </Badge>
               </div>
+              {runDetail.data.wave_index ? (
+                <div className="pf-backup-panel__ticket">
+                  <span className="pf-backup-panel__label">{t("remediation.canary")}</span>
+                  <span>
+                    {t("remediation.canaryWave", {
+                      current: runDetail.data.wave_index,
+                      total: runDetail.data.wave_count ?? runDetail.data.wave_index,
+                    })}
+                    {" · "}
+                    {t("remediation.canaryHosts", { count: runDetail.data.host_ids?.length ?? 0 })}
+                    {" · "}
+                    {t("remediation.canaryErrors", { count: runDetail.data.error_host_count ?? 0 })}
+                  </span>
+                  {runDetail.data.canary_stopped ? (
+                    <Badge variant="danger">{t("remediation.canaryStopped")}</Badge>
+                  ) : null}
+                  {runDetail.data.canary_stopped && !runDetail.data.canary_next_started ? (
+                    <Button
+                      variant="secondary"
+                      className="pf-btn--sm"
+                      loading={continueCanaryMutation.isPending}
+                      onClick={() => continueCanaryMutation.mutate(runDetail.data!.id)}
+                    >
+                      {t("remediation.canaryContinue")}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
               {runDetail.data.change_ticket ? (
                 <div className="pf-backup-panel__ticket">
                   <span className="pf-backup-panel__label">{t("remediation.changeTicket")}</span>

@@ -4,7 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from secaudit_core.waivers import revoked_fk_clear
+from secaudit_core.waivers import find_matching_waiver, load_active_waivers, revoked_fk_clear
 
 from app.core.auth import AuthUser, require_roles
 from app.core.roles import require_reports
@@ -23,6 +23,8 @@ from app.models import (
     Job,
     JobHost,
     JobRun,
+    Playbook,
+    Profile,
     JobStatus,
     JobTemplateHost,
     RemediationJob,
@@ -62,6 +64,10 @@ from app.schemas import (
     HostCsvRejectedRow,
     HostTagAssignRequest,
     HostTagRead,
+    HostHistoryRead,
+    HostHistoryPoint,
+    HostHistoryProfile,
+    HostHistoryRun,
     HostRead,
     HostLinkedCredentialRead,
     HostsSummary,
@@ -693,6 +699,164 @@ async def list_host_tags(
     stmt = stmt.distinct().order_by(HostTag.name)
     result = await db.execute(stmt)
     return [HostTagRead.model_validate(tag) for tag in result.scalars().all()]
+
+
+# shortcut: last 50 runs and 100 points of one rule; raise if a host card must show the full history
+_HISTORY_RUN_LIMIT = 50
+_HISTORY_POINT_LIMIT = 100
+
+
+def _status_text(value: object) -> str:
+    return str(getattr(value, "value", value))
+
+
+def _effective_profile():
+    # A compliance playbook keeps the profile on the playbook, not on the job row.
+    return func.coalesce(JobRun.profile_id, Job.profile_id, Playbook.profile_id)
+
+
+@router.get("/{host_id}/history", response_model=HostHistoryRead)
+async def host_history(
+    host_id: int,
+    profile_id: int | None = Query(default=None),
+    rule: str | None = Query(default=None, max_length=256),
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_reports),
+) -> HostHistoryRead:
+    host = await _load_host(db, host_id)
+    if not host:
+        raise HTTPException(status_code=404, detail="Host not found")
+    await assert_host_visible(db, user, host)
+    rule_name = (rule or "").strip() or None
+
+    profile_rows = await db.execute(
+        select(_effective_profile(), Profile.profile_name)
+        .select_from(CheckResult)
+        .join(JobRun, JobRun.id == CheckResult.job_run_id)
+        .join(Job, Job.id == JobRun.job_id).outerjoin(Playbook, Playbook.id == Job.playbook_id)
+        .outerjoin(Profile, Profile.id == _effective_profile())
+        .where(CheckResult.host_id == host_id)
+        .distinct()
+        .order_by(Profile.profile_name)
+    )
+    profiles = [
+        HostHistoryProfile(id=int(row[0]), name=row[1] or str(row[0]))
+        for row in profile_rows.all()
+        if row[0] is not None
+    ]
+
+    rules_stmt = (
+        select(CheckResult.rule_tech_name)
+        .join(JobRun, JobRun.id == CheckResult.job_run_id)
+        .join(Job, Job.id == JobRun.job_id).outerjoin(Playbook, Playbook.id == Job.playbook_id)
+        .where(CheckResult.host_id == host_id)
+        .distinct()
+        .order_by(CheckResult.rule_tech_name)
+    )
+    if profile_id is not None:
+        rules_stmt = rules_stmt.where(_effective_profile() == profile_id)
+    rule_rows = await db.execute(rules_stmt)
+    rules = [name for name in rule_rows.scalars().all() if name]
+
+    at = func.coalesce(JobRun.finished_at, JobRun.started_at, JobRun.created_at)
+    runs_stmt = (
+        select(
+            JobRun.id,
+            JobRun.job_id,
+            Job.name,
+            Job.scope,
+            Job.execution_type,
+            _effective_profile(),
+            Profile.profile_name,
+            JobRun.status,
+            at,
+        )
+        .join(Job, Job.id == JobRun.job_id).outerjoin(Playbook, Playbook.id == Job.playbook_id)
+        .outerjoin(Profile, Profile.id == _effective_profile())
+        .where(
+            JobRun.id.in_(select(CheckResult.job_run_id).where(CheckResult.host_id == host_id))
+        )
+        .order_by(at.desc())
+        .limit(_HISTORY_RUN_LIMIT)
+    )
+    if profile_id is not None:
+        runs_stmt = runs_stmt.where(_effective_profile() == profile_id)
+    run_rows = [row for row in (await db.execute(runs_stmt)).all() if row[8] is not None]
+    counts: dict[int, dict[str, int]] = {}
+    if run_rows:
+        counted = await db.execute(
+            select(CheckResult.job_run_id, CheckResult.status, func.count())
+            .where(
+                CheckResult.host_id == host_id,
+                CheckResult.job_run_id.in_([row[0] for row in run_rows]),
+            )
+            .group_by(CheckResult.job_run_id, CheckResult.status)
+        )
+        for run_id, status, count in counted.all():
+            bucket = counts.setdefault(int(run_id), {})
+            bucket[_status_text(status)] = int(count)
+    runs = []
+    for row in run_rows:
+        scope = _status_text(row[3])
+        execution = _status_text(row[4]) if row[4] is not None else ""
+        runs.append(
+            HostHistoryRun(
+                id=row[0],
+                job_id=row[1],
+                job_name=row[2],
+                job_scope=scope,
+                job_platform="network" if scope == "network" else "windows" if execution == "winrm" else "linux",
+                profile_id=row[5],
+                profile_name=row[6],
+                status=_status_text(row[7]),
+                at=row[8],
+                pass_count=counts.get(row[0], {}).get("pass", 0),
+                fail_count=counts.get(row[0], {}).get("fail", 0),
+            )
+        )
+
+    timeline: list[HostHistoryPoint] = []
+    if rule_name:
+        points_stmt = (
+            select(
+                CheckResult.created_at,
+                CheckResult.status,
+                CheckResult.job_run_id,
+                JobRun.job_id,
+                _effective_profile(),
+            )
+            .join(JobRun, JobRun.id == CheckResult.job_run_id)
+            .join(Job, Job.id == JobRun.job_id).outerjoin(Playbook, Playbook.id == Job.playbook_id)
+            .where(CheckResult.host_id == host_id, CheckResult.rule_tech_name == rule_name)
+            .order_by(CheckResult.created_at.desc())
+            .limit(_HISTORY_POINT_LIMIT)
+        )
+        if profile_id is not None:
+            points_stmt = points_stmt.where(_effective_profile() == profile_id)
+        point_rows = await db.execute(points_stmt)
+        waivers = await load_active_waivers(db, host_id=host_id)
+        hosts = {host.id: host}
+        for created_at, status, run_id, job_id, point_profile in point_rows.all():
+            if created_at is None or point_profile is None:
+                continue
+            waiver = find_matching_waiver(
+                waivers,
+                profile_id=int(point_profile),
+                rule_tech_name=rule_name,
+                host_id=host_id,
+                job_id=job_id,
+                hosts=hosts,
+            )
+            timeline.append(
+                HostHistoryPoint(
+                    at=created_at,
+                    job_run_id=run_id,
+                    status=_status_text(status),
+                    waived=waiver is not None,
+                )
+            )
+
+    return HostHistoryRead(profiles=profiles, rules=rules, runs=runs, timeline=timeline)
 
 
 @router.get("/{host_id}", response_model=HostRead)

@@ -112,7 +112,7 @@ class SearchResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str
     app_name: str
-    version: str = "2.1.0"
+    version: str = "2.2.0"
 
 
 class ComponentHealth(BaseModel):
@@ -123,7 +123,7 @@ class ComponentHealth(BaseModel):
 class ReadinessResponse(BaseModel):
     status: Literal["ok", "error"]
     app_name: str
-    version: str = "2.1.0"
+    version: str = "2.2.0"
     components: dict[str, ComponentHealth]
 
 

@@ -1,4 +1,5 @@
 from secaudit_core.enums import JobStatus
+from secaudit_core.inbox import record_run_inbox
 from secaudit_core.notifications import enqueue_run_notification, events_for_terminal_status
 from secaudit_core.settings import SecAuditSettings
 
@@ -17,6 +18,18 @@ def emit_run_notification(
 ) -> None:
     status_value = status.value if isinstance(status, JobStatus) else str(status)
     trigger_events = events_for_terminal_status(status_value, source=source)
+    if trigger_events and run_kind in ("job", "remediation"):
+        from app.tasks.compliance import SessionLocal
+
+        with SessionLocal() as db:
+            record_run_inbox(
+                db,
+                trigger_events=trigger_events,
+                run_id=run_id,
+                job_name=job_name,
+                run_kind=run_kind,
+            )
+            db.commit()
     enqueue_run_notification(
         broker_url=settings.celery_broker_url,
         settings=settings,

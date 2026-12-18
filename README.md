@@ -26,6 +26,17 @@ It is built for security and infrastructure teams that need a controlled, audita
 - **Security built in** — Keycloak OIDC or local users, object-level RBAC, encrypted credentials, audit trail, and SIEM export.
 - **Production-ready packaging** — develop on lab Compose; deploy with hardened Compose or Helm on your infrastructure.
 
+## What's new in v2.2.0
+
+v2.2.0 runs a check on a host the platform cannot reach, and lets a remediation move out one wave at a time.
+
+- **An air-gapped host gets a signed collector** — the Offline tab downloads an archive with that profile's compliance scripts and a launcher (`run.sh` on Linux and UNIX, `run.ps1` on Windows). The launcher checks the scripts, runs them, and writes a results archive. Import verifies the Ed25519 signature before the results are stored. The imported job stays on that tab: its profile and job open in place, and a run can be opened, restarted, stopped, or deleted.
+- **A zoned host is executed inside its segment** — a zone label sends the run to a relay worker there. The relay opens an outbound HTTPS connection, pulls one pending run, and pushes the results back with the same SSH, WinRM, OpenSCAP, and Ansible executors. A host with no zone stays on the central worker.
+- **Remediation can start as a canary** — the first wave is one host, or every host in one environment, then a share of the rest. The next wave stays closed when the error share is above the stop line. The run shows which wave is live.
+- **A scheduled audit can enforce the safe rules it was given** — auto-enforce stays off until an operator turns it on and picks the rules. After a full scheduled run, a FAIL of a selected rule becomes a targeted remediation inside the maintenance window, and a re-audit follows. A prod host files an approval. The event is written to the audit log and, when a SIEM channel is subscribed, to SIEM.
+- **One finding is one campaign** — the card names the rule, the scope, and the owner, and takes its progress from the latest check results. From the card, that finding starts as a canary remediation.
+- **A job can name several profiles, and the bell keeps the runs** — each selected profile starts its own run, for a compliance job and for a remediation. The bell records a completed run, a failed run, and a waiver that is about to expire. A host name opens that host's runs and one rule over time.
+
 ## What's new in v2.1.0
 
 v2.1.0 keeps a selected remediation inside the rules it was given, and gives the stand one encrypted backup for Windows and Linux.

@@ -5,6 +5,7 @@ import { useAuth } from "../auth/AuthProvider";
 import { Breadcrumbs } from "./Breadcrumbs";
 import { GlobalSearch } from "./GlobalSearch";
 import { ScrollToTop, scrollAppToTop } from "./ScrollToTop";
+import { InboxBell } from "./InboxBell";
 import { SettingsPanel } from "./SettingsPanel";
 import { Spinner } from "./ui/Spinner";
 import { APP_REPO_URL, APP_VERSION } from "../constants/version";
@@ -134,6 +135,7 @@ export function Layout() {
         <div className="pf-masthead__spacer" />
         {!isAuditorPortal ? <GlobalSearch /> : null}
         <div className="pf-masthead__user">
+          <InboxBell />
           <SettingsPanel />
           <span className="pf-masthead__meta">
             <span className="pf-masthead__username">{username}</span>

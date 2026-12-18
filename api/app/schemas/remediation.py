@@ -54,10 +54,23 @@ class RemediationJobBase(BaseModel):
     webhook_events: list[NotificationEventType] = Field(
         default_factory=lambda: [NotificationEventType.RUN_COMPLETED, NotificationEventType.RUN_FAILED]
     )
+    canary_enabled: bool = False
+    canary_environment: str | None = None
+    canary_percent: int = Field(default=10, ge=1, le=100)
+    canary_stop_percent: int = Field(default=10, ge=0, le=100)
+
+    @field_validator("canary_environment")
+    @classmethod
+    def blank_canary_environment(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class RemediationJobCreate(RemediationJobBase):
     host_ids: list[int] = Field(default_factory=list)
+    profile_ids: list[int] | None = None
     webhook_url: str | None = None
 
     @field_validator("cron_expression")
@@ -75,6 +88,7 @@ class RemediationJobCreate(RemediationJobBase):
 class RemediationJobUpdate(BaseModel):
     name: str | None = None
     profile_id: int | None = None
+    profile_ids: list[int] | None = None
     remediation_script_id: int | None = None
     dynamic_filter: DynamicHostFilter | None = None
     execution_type: ExecutionType | None = None
@@ -87,6 +101,10 @@ class RemediationJobUpdate(BaseModel):
     webhook_events: list[NotificationEventType] | None = None
     webhook_url: str | None = None
     clear_webhook_url: bool | None = None
+    canary_enabled: bool | None = None
+    canary_environment: str | None = None
+    canary_percent: int | None = Field(default=None, ge=1, le=100)
+    canary_stop_percent: int | None = Field(default=None, ge=0, le=100)
 
     @field_validator("cron_expression")
     @classmethod
@@ -106,6 +124,7 @@ class RemediationJobRead(RemediationJobBase):
     id: int
     created_at: datetime
     host_ids: list[int] = Field(default_factory=list)
+    profile_ids: list[int] = Field(default_factory=list)
     owner_sub: str | None = None
     has_webhook_url: bool = False
     source_run_id: int | None = None
@@ -156,6 +175,17 @@ class RemediationRunRead(BaseModel):
     change_ticket: str | None = None
     backup_status: str = "none"
     created_at: datetime
+    host_ids: list[int] | None = None
+    wave_index: int | None = None
+    wave_count: int | None = None
+    canary_stopped: bool = False
+    error_host_count: int | None = None
+    canary_next_started: bool = False
+
+    @field_validator("canary_stopped", mode="before")
+    @classmethod
+    def none_canary_stopped(cls, value: bool | None) -> bool:
+        return False if value is None else value
     # Latest four-eyes decision on this run, when the endpoint loaded approvals.
     approval: RemediationApprovalRead | None = None
 

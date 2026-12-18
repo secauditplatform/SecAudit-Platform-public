@@ -74,6 +74,7 @@ from app.host_parallel import run_hosts_parallel
 from secaudit_core.connectivity_playbook import upgrade_connectivity_check_content
 from app.logging_pub import publish_job_log
 from app.notify import emit_run_notification
+from app.run_profile import apply_run_profile
 from secaudit_core.credential_auth import ssh_auth_from_credential
 from secaudit_core.drift_alert import detect_compliance_regression
 from secaudit_core.enums import NotificationEventType
@@ -81,6 +82,7 @@ from secaudit_core.notifications import enqueue_run_notification
 from secaudit_core.secrets import decrypt_secret, decrypt_stored_text
 from secaudit_core.service_credentials import service_env_from_credential
 from secaudit_core.result_upsert import upsert_check_result
+from secaudit_core.run_progress import seed_run_progress
 from secaudit_core.run_state import (
     claim_pending_run,
     current_run_status,
@@ -116,7 +118,7 @@ def _skip_host_busy(job_run_id: int, host: Host) -> tuple[int, list[str]]:
             message=HOST_BUSY_MESSAGE,
         )
         host_db.commit()
-    return 1, []
+    return 1, [HOST_BUSY_MESSAGE]
 
 
 def _skip_host_unreachable(
@@ -138,7 +140,7 @@ def _skip_host_unreachable(
             message=message[:500],
         )
         host_db.commit()
-    return 1, []
+    return 1, [message]
 
 
 def _locked_process_host(job_run_id: int, process_host):
@@ -926,6 +928,13 @@ def _finalize_compliance_outcome(
     )
     if final_status == JobStatus.COMPLETED:
         _emit_compliance_regression_if_needed(db, job=job, job_run_id=job_run_id, counts=counters)
+        # Opt-in auto-enforce (§3.2.3) must never break run finalization.
+        try:
+            from app.auto_enforce import auto_enforce_from_run
+
+            auto_enforce_from_run(db, job=job, job_run=job_run)
+        except Exception:
+            logger.exception("auto-enforce failed for job_run %s", job_run_id)
     clear_run_cancel_state(settings.redis_url, "job", job_run_id)
     return {"job_run_id": job_run_id, "status": job_run.status.value}
 
@@ -969,7 +978,7 @@ def run_compliance_shard(
         job_run = db.get(JobRun, job_run_id)
         if not job_run:
             return {"job_run_id": job_run_id, "results_count": 0, "errors": ["job_run not found"]}
-        job = db.get(Job, job_run.job_id)
+        job = apply_run_profile(db, db.get(Job, job_run.job_id), job_run)
         if not job:
             return {"job_run_id": job_run_id, "results_count": 0, "errors": ["job not found"]}
         version = _remember_profile_snapshot(db, job, job_run)
@@ -1026,7 +1035,7 @@ def finalize_compliance_job(self, shard_results: list, job_run_id: int) -> dict:
         job_run = db.get(JobRun, job_run_id)
         if not job_run:
             return {"error": "job_run not found"}
-        job = db.get(Job, job_run.job_id)
+        job = apply_run_profile(db, db.get(Job, job_run.job_id), job_run)
         if not job:
             transition_running_run(
                 db, JobRun, job_run_id, JobStatus.FAILED, error_message="Job not found"
@@ -1077,7 +1086,7 @@ def finalize_compliance_job_error(job_run_id: int, *args) -> dict:
             clear_run_cancel_state(settings.redis_url, "job", job_run_id)
             return {"job_run_id": job_run_id, "status": JobStatus.CANCELLED.value}
         job_run = db.get(JobRun, job_run_id)
-        job = db.get(Job, job_run.job_id) if job_run else None
+        job = apply_run_profile(db, db.get(Job, job_run.job_id), job_run) if job_run else None
         publish_job_log(job_run_id, f"Job failed: {message}", level="error")
         transition_running_run(db, JobRun, job_run_id, JobStatus.FAILED, error_message=message[:2000])
         if job_run and job:
@@ -1171,7 +1180,7 @@ def run_compliance_job(self, job_run_id: int, connection_mode: str = "auto", **_
         if not job_run:
             return {"error": "job_run not found"}
 
-        job = db.get(Job, job_run.job_id)
+        job = apply_run_profile(db, db.get(Job, job_run.job_id), job_run)
         if not job:
             transition_running_run(
                 db, JobRun, job_run_id, JobStatus.FAILED, error_message="Job not found"
@@ -1222,6 +1231,10 @@ def run_compliance_job(self, job_run_id: int, connection_mode: str = "auto", **_
                 owner_sub=job.owner_sub,
             )
             return {"error": "no hosts"}
+
+        seed_run_progress(db, job_run, [host.id for host in hosts])
+        db.commit()
+        job_run = db.get(JobRun, job_run_id)
 
         shard_size = max(1, int(settings.job_host_shard_size))
         if len(hosts) > shard_size:
@@ -1411,21 +1424,78 @@ def _run_scheduled_jobs_locked() -> dict:
             if job.last_scheduled_at and prev_run <= job.last_scheduled_at.replace(tzinfo=UTC):
                 continue
 
-            job_run = JobRun(job_id=job.id, status=JobStatus.PENDING)
-            db.add(job_run)
-            db.flush()
-            enqueue_outbox_row(
-                db,
-                task_name="app.tasks.run_compliance_job",
-                args=[job_run.id],
-                queue="compliance",
-                callback_kind="job_run",
-                callback_ref_id=job_run.id,
-                correlation={"source": "schedule", "run_kind": "job", "run_id": job_run.id},
+            profile_ids = [row.profile_id for row in job.job_profiles] or (
+                [job.profile_id] if job.profile_id else []
             )
+            if not profile_ids and job.playbook_id:
+                profile_ids = [None]
+            # Execution zones (§3.3.1): zoned targets become relay runs; the
+            # central worker only gets a run when unzoned hosts remain.
+            central_host_ids: list[int] | None = None
+            zone_groups: dict[str, list[int]] = {}
+            if profile_ids and job.scope != JobScope.NETWORK:
+                try:
+                    target_ids = resolve_job_targets(
+                        db,
+                        job.id,
+                        job.dynamic_filter,
+                        owner_sub=job.owner_sub,
+                        enforce_owner_scope=job.enforce_host_owner_scope,
+                    )
+                    zone_rows = (
+                        db.execute(select(Host.id, Host.zone).where(Host.id.in_(target_ids))).all()
+                        if target_ids
+                        else []
+                    )
+                    host_zones = {
+                        int(host_id): (zone or "").strip() or None for host_id, zone in zone_rows
+                    }
+                    from secaudit_core.zones import split_plan
+
+                    central_host_ids, zone_groups = split_plan(host_zones)
+                except Exception:
+                    logger.exception("zone planning failed for job %s; running centrally", job.id)
+                    central_host_ids, zone_groups = None, {}
+
+            for profile_id in profile_ids or [None]:
+                primary = profile_id in (None, job.profile_id)
+                # Central run: only when there are unzoned hosts (or planning failed).
+                if central_host_ids or not zone_groups:
+                    job_run = JobRun(
+                        job_id=job.id,
+                        status=JobStatus.PENDING,
+                        profile_id=None if profile_id in (None, job.profile_id) else profile_id,
+                        host_ids=central_host_ids if zone_groups else None,
+                        is_partial=bool(zone_groups),
+                        subset_kind="central" if zone_groups else None,
+                    )
+                    db.add(job_run)
+                    db.flush()
+                    enqueue_outbox_row(
+                        db,
+                        task_name="app.tasks.run_compliance_job",
+                        args=[job_run.id],
+                        queue="compliance",
+                        callback_kind="job_run",
+                        callback_ref_id=job_run.id,
+                        correlation={"source": "schedule", "run_kind": "job", "run_id": job_run.id},
+                    )
+                    triggered.append(job_run.id)
+                for zone, zone_host_ids in zone_groups.items():
+                    zone_run = JobRun(
+                        job_id=job.id,
+                        status=JobStatus.PENDING,
+                        profile_id=None if profile_id in (None, job.profile_id) else profile_id,
+                        host_ids=zone_host_ids,
+                        is_partial=True,
+                        subset_kind="zone",
+                        zone=zone,
+                    )
+                    db.add(zone_run)
+                    db.flush()
+                    triggered.append(zone_run.id)
 
             job.last_scheduled_at = now
-            triggered.append(job_run.id)
 
         db.commit()
 

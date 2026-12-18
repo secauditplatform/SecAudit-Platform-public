@@ -22,6 +22,7 @@ const NETWORK_VENDORS: NetworkVendor[] = [
   "generic",
 ];
 import { HostCredentialPopover } from "../components/HostCredentialPopover";
+import { HostHistoryPanel } from "../components/HostHistoryPanel";
 import { DirectoryDiscoveryPanel } from "../components/DirectoryDiscoveryPanel";
 import { HostCsvImportPanel } from "../components/HostCsvImportPanel";
 import { HostSelectionToolbar } from "../components/HostSelectionToolbar";
@@ -359,6 +360,7 @@ export function HostsPage() {
     os_type: "linux",
     site: "",
     environment: "",
+    zone: "",
     criticality: "" as HostCriticality | "",
     network_vendor: "" as NetworkVendor | "",
     os_family: "",
@@ -386,6 +388,7 @@ export function HostsPage() {
   const [hostEnvironmentFilter, setHostEnvironmentFilter] = useState("all");
   const [hostCriticalityFilter, setHostCriticalityFilter] = useState<HostCriticality | "all">("all");
   const [selectedHostIds, setSelectedHostIds] = useState<number[]>([]);
+  const [historyHost, setHistoryHost] = useState<Host | null>(null);
   const [bulkSite, setBulkSite] = useState("");
   const [bulkEnvironment, setBulkEnvironment] = useState("");
   const [bulkCriticality, setBulkCriticality] = useState<HostCriticality | "">("");
@@ -477,6 +480,7 @@ export function HostsPage() {
         os_type: host.os_type ?? "linux",
         site: host.site ?? "",
         environment: host.environment ?? "",
+        zone: host.zone ?? "",
         criticality: host.criticality ?? "",
         network_vendor: host.network_vendor ?? "",
         os_family: host.os_family ?? "",
@@ -1178,6 +1182,31 @@ export function HostsPage() {
               />
             </div>
             <div className="pf-form__group">
+              <label htmlFor="host-zone" className="pf-host-zone__label">
+                {t("hosts.zone")}
+                <span className="pf-canary__help">
+                  <button
+                    type="button"
+                    className="pf-canary__help-btn"
+                    aria-describedby="host-zone-tip"
+                    aria-label={t("hosts.zoneHint")}
+                  >
+                    ?
+                  </button>
+                  <span id="host-zone-tip" className="pf-canary__tip" role="tooltip">
+                    {t("hosts.zoneHint")}
+                  </span>
+                </span>
+              </label>
+              <input
+                id="host-zone"
+                className="pf-input"
+                value={form.zone}
+                onChange={(e) => setForm({ ...form, zone: e.target.value })}
+                placeholder={t("hosts.zonePlaceholder")}
+              />
+            </div>
+            <div className="pf-form__group">
               <label htmlFor="host-criticality">{t("hosts.criticality")}</label>
               <select
                 id="host-criticality"
@@ -1214,7 +1243,6 @@ export function HostsPage() {
                   </option>
                 ))}
               </select>
-              <p className="pf-form__hint">{t("hosts.credentialFormHint")}</p>
             </div>
             <div className="pf-form__group">
               <label htmlFor="host-tags">{t("hosts.tags")}</label>
@@ -1271,6 +1299,7 @@ export function HostsPage() {
                         os_type: form.os_type,
                         site: form.site.trim() || null,
                         environment: form.environment.trim() || null,
+                        zone: form.zone.trim() || null,
                         criticality: form.criticality || null,
                         network_vendor: form.os_type === "network" ? form.network_vendor || null : null,
                         os_family: form.os_type === "network" ? form.os_family.trim() || null : null,
@@ -1299,6 +1328,7 @@ export function HostsPage() {
                       os_type: form.os_type,
                       site: form.site.trim() || null,
                       environment: form.environment.trim() || null,
+                      zone: form.zone.trim() || null,
                       criticality: form.criticality || null,
                       network_vendor: form.os_type === "network" ? form.network_vendor || null : null,
                       os_family: form.os_type === "network" ? form.os_family.trim() || null : null,
@@ -1326,6 +1356,13 @@ export function HostsPage() {
         </>
       ) : null}
 
+      {historyHost ? (
+        <HostHistoryPanel
+          hostId={historyHost.id}
+          hostName={historyHost.name}
+          onClose={() => setHistoryHost(null)}
+        />
+      ) : null}
       <Panel title={t("hosts.list")} noPadding>
         {hosts.isLoading ? (
           <Spinner />
@@ -1663,6 +1700,7 @@ export function HostsPage() {
                     />
                     <th className="pf-hosts-table__credential">{t("hosts.credential")}</th>
                     <th>{t("hosts.sshFingerprint")}</th>
+                    <th>{t("hosts.zone")}</th>
                     <SortableTh<HostSortKey>
                       label={t("common.status")}
                       sortKey="is_active"
@@ -1679,7 +1717,9 @@ export function HostsPage() {
                     <tr
                       key={host.id}
                       className={
-                        editingId === host.id || selectedHostIds.includes(host.id)
+                        editingId === host.id ||
+                        selectedHostIds.includes(host.id) ||
+                        historyHost?.id === host.id
                           ? "pf-table__row--selected"
                           : undefined
                       }
@@ -1696,7 +1736,17 @@ export function HostsPage() {
                         </td>
                       ) : null}
                       <td>
-                        {host.name}
+                        <button
+                          type="button"
+                          className="pf-btn pf-btn--link pf-btn--sm"
+                          aria-label={t("hosts.historyOpen", { name: host.name })}
+                          aria-expanded={historyHost?.id === host.id}
+                          onClick={() =>
+                            setHistoryHost((current) => (current?.id === host.id ? null : host))
+                          }
+                        >
+                          {host.name}
+                        </button>
                         {host.tags?.length ? (
                           <div className="pf-host-tags">
                             {host.tags.map((tag) => (
@@ -1751,6 +1801,17 @@ export function HostsPage() {
                         {host.ssh_host_key_fingerprint ? (
                           <span title={host.ssh_host_key_fingerprint}>
                             {host.ssh_host_key_fingerprint.slice(0, 20)}…
+                          </span>
+                        ) : (
+                          t("common.dash")
+                        )}
+                      </td>
+                      <td>
+                        {host.zone ? (
+                          <span title={t("hosts.zoneHint")}>
+                            <Badge variant="neutral" literal>
+                              {host.zone}
+                            </Badge>
                           </span>
                         ) : (
                           t("common.dash")

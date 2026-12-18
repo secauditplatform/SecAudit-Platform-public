@@ -205,7 +205,7 @@ def render_run_sarif(
     severity_by_rule: dict[str, str],
     waived_by_check_id: dict[int, object] | None = None,
     profile_name: str = "",
-    tool_version: str = "2.1.0",
+    tool_version: str = "2.2.0",
     status_filter: str | None = None,
     severity_filter: str | None = None,
     host_id_filter: int | None = None,

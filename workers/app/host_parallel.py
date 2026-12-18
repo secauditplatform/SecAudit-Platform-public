@@ -27,6 +27,7 @@ def run_hosts_parallel(
     worker_fn: Callable[[T], R],
     *,
     should_cancel: Callable[[], bool] | None = None,
+    on_finished: Callable[[T, R | None, BaseException | None], None] | None = None,
 ) -> list[R]:
     """Run worker_fn per item with bounded thread parallelism.
 
@@ -69,9 +70,16 @@ def run_hosts_parallel(
                 )
                 poller.start()
                 try:
-                    results.append(worker_fn(item))
+                    result = worker_fn(item)
+                except BaseException as exc:
+                    if on_finished:
+                        on_finished(item, None, exc)
+                    raise
                 finally:
                     stop_poll.set()
+                if on_finished:
+                    on_finished(item, result, None)
+                results.append(result)
                 if _cancelled():
                     raise InterruptedError("Job run cancelled")
             return results
@@ -114,7 +122,15 @@ def run_hosts_parallel(
                             pending.cancel()
                         cancel_event.set()
                         raise InterruptedError("Job run cancelled")
-                    results_map[index] = future.result()
+                    try:
+                        result = future.result()
+                    except BaseException as exc:
+                        if on_finished:
+                            on_finished(items[index], None, exc)
+                        raise
+                    if on_finished:
+                        on_finished(items[index], result, None)
+                    results_map[index] = result
         finally:
             # Python 3.9+: cancel_futures drops queued work; running threads
             # rely on the cancel event / executor abort paths.

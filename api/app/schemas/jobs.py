@@ -247,10 +247,14 @@ class JobBase(BaseModel):
     webhook_events: list[NotificationEventType] = Field(
         default_factory=lambda: [NotificationEventType.RUN_COMPLETED, NotificationEventType.RUN_FAILED]
     )
+    # Opt-in auto-enforce (R&D §3.2.3). Empty list with enabled=True is rejected in the router.
+    auto_enforce_enabled: bool = False
+    auto_enforce_rules: list[str] = Field(default_factory=list)
 
 
 class JobCreate(JobBase):
     host_ids: list[int] = Field(default_factory=list)
+    profile_ids: list[int] | None = None
     webhook_url: str | None = None
 
     @field_validator("cron_expression")
@@ -270,6 +274,7 @@ class JobUpdate(BaseModel):
     profile_id: int | None = None
     profile_version_id: int | None = None
     playbook_id: int | None = None
+    profile_ids: list[int] | None = None
     execution_type: ExecutionType | None = None
     dynamic_filter: DynamicHostFilter | None = None
     cron_expression: str | None = None
@@ -282,6 +287,8 @@ class JobUpdate(BaseModel):
     webhook_events: list[NotificationEventType] | None = None
     webhook_url: str | None = None
     clear_webhook_url: bool | None = None
+    auto_enforce_enabled: bool | None = None
+    auto_enforce_rules: list[str] | None = None
 
     @field_validator("cron_expression")
     @classmethod
@@ -301,6 +308,7 @@ class JobRead(JobBase):
     id: int
     created_at: datetime
     host_ids: list[int] = Field(default_factory=list)
+    profile_ids: list[int] = Field(default_factory=list)
     owner_sub: str | None = None
     has_webhook_url: bool = False
 
@@ -489,8 +497,18 @@ class JobRunRead(BaseModel):
     check_mode: bool = False
     host_ids: list[int] | None = None
     is_partial: bool = False
-    subset_kind: Literal["failed", "skipped", "selected"] | None = None
+    subset_kind: Literal["failed", "skipped", "selected", "central", "zone", "collector"] | None = None
+    zone: str | None = None
     source_run_id: int | None = None
+    hosts_total: int | None = None
+    hosts_done: int | None = None
+    hosts_failed: int | None = None
+
+
+class JobRunHostRead(BaseModel):
+    host_id: int
+    host_name: str
+    status: str
 
 
 class JobRunRerunRequest(BaseModel):

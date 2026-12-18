@@ -19,7 +19,22 @@ from app.core.auth import AuthUser
 from app.core.roles import require_admin, require_jobs_run, require_reports
 from app.core.config import settings
 from app.core.database import get_db
-from app.models import CheckResult, Host, Job, JobHost, JobRun, JobScope, JobStatus, Profile, ProfileVersion, ReportArtifact
+from app.models import (
+    CheckResult,
+    Host,
+    Job,
+    JobHost,
+    JobProfile,
+    JobRun,
+    JobRunHost,
+    JobScope,
+    JobStatus,
+    Profile,
+    ProfileVersion,
+    RemediationRisk,
+    ReportArtifact,
+    Rule,
+)
 from app.pagination import paginate_scalars, pagination_params
 from app.schemas import (
     CheckResultRead,
@@ -28,6 +43,7 @@ from app.schemas import (
     JobPreflightStatus,
     JobRead,
     JobRunDetail,
+    JobRunHostRead,
     JobRunRead,
     JobRunRerunRequest,
     JobRunRerunTargets,
@@ -54,6 +70,41 @@ from app.services.object_rbac import (
 router = APIRouter()
 
 
+async def _validate_auto_enforce_rules(
+    db: AsyncSession, *, profile_id: int | None, rules: list[str]
+) -> list[str]:
+    """Auto-enforce only accepts rules of this profile marked remediation_risk=safe."""
+    cleaned = sorted({str(name).strip() for name in rules if str(name).strip()})
+    if not profile_id or not cleaned:
+        raise HTTPException(
+            status_code=400,
+            detail="auto_enforce_rules must list rules of the job profile",
+        )
+    safe = set(
+        (
+            await db.execute(
+                select(Rule.tech_name).where(
+                    Rule.profile_id == profile_id,
+                    Rule.tech_name.in_(cleaned),
+                    Rule.remediation_risk == RemediationRisk.SAFE.value,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    unknown = [name for name in cleaned if name not in safe]
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Auto-enforce rules must exist on the profile and be marked "
+                f"remediation_risk=safe: {', '.join(unknown)}"
+            ),
+        )
+    return cleaned
+
+
 def _revoke_celery_task(task_id: str, *, terminate: bool = False) -> None:
     # job_runs.celery_task_id holds comma-separated ids (run task + chord shards).
     for single_id in [tid for tid in task_id.split(",") if tid]:
@@ -72,11 +123,47 @@ async def _validate_profile_version(
         raise HTTPException(status_code=400, detail="Profile version does not belong to the profile")
 
 
+def _ordered_profile_ids(
+    profile_id: int | None, profile_ids: list[int] | None, playbook_id: int | None
+) -> list[int]:
+    if playbook_id:
+        return []
+    if profile_ids is not None:
+        ordered: list[int] = []
+        for pid in profile_ids:
+            if pid not in ordered:
+                ordered.append(pid)
+        return ordered
+    return [profile_id] if profile_id else []
+
+
+def _loaded_profile_ids(job: Job) -> list[int]:
+    rows = job.__dict__.get("job_profiles") or []
+    ids = [row.profile_id for row in rows]
+    if ids:
+        return ids
+    return [job.profile_id] if job.profile_id else []
+
+
+async def _replace_job_profiles(db: AsyncSession, job: Job, profile_ids: list[int]) -> None:
+    await db.execute(delete(JobProfile).where(JobProfile.job_id == job.id))
+    for index, profile_id in enumerate(profile_ids):
+        db.add(
+            JobProfile(
+                job_id=job.id,
+                profile_id=profile_id,
+                profile_version_id=job.profile_version_id if index == 0 else None,
+                position=index,
+            )
+        )
+
+
 def _job_to_read(job: Job) -> JobRead:
     return JobRead(
         id=job.id,
         name=job.name,
         profile_id=job.profile_id,
+        profile_ids=_loaded_profile_ids(job),
         profile_version_id=job.profile_version_id,
         playbook_id=job.playbook_id,
         execution_type=job.execution_type,
@@ -86,6 +173,8 @@ def _job_to_read(job: Job) -> JobRead:
         cron_expression=job.cron_expression,
         is_scheduled=job.is_scheduled,
         is_active=job.is_active,
+        auto_enforce_enabled=bool(job.auto_enforce_enabled),
+        auto_enforce_rules=list(job.auto_enforce_rules or []),
         created_at=job.created_at,
         owner_sub=job.owner_sub,
         host_ids=[jh.host_id for jh in job.job_hosts],
@@ -99,7 +188,7 @@ async def list_jobs(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_reports),
 ) -> list[JobRead]:
-    stmt = select(Job).options(selectinload(Job.job_hosts)).order_by(Job.created_at.desc())
+    stmt = select(Job).options(selectinload(Job.job_hosts), selectinload(Job.job_profiles)).order_by(Job.created_at.desc())
     if scope is not None:
         stmt = stmt.where(Job.scope == scope)
     stmt = apply_job_scope(apply_owner_scope(stmt, Job.owner_sub, user), user)
@@ -114,9 +203,24 @@ async def create_job(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_jobs_run),
 ) -> JobRead:
+    profile_ids = _ordered_profile_ids(data.profile_id, data.profile_ids, data.playbook_id)
+    if profile_ids:
+        data = data.model_copy(update={"profile_id": profile_ids[0]})
     if not data.profile_id and not data.playbook_id:
         raise HTTPException(status_code=400, detail="profile_id or playbook_id is required")
     await _validate_profile_version(db, data.profile_id, data.profile_version_id)
+    if data.auto_enforce_enabled:
+        if data.scope != JobScope.STANDARD:
+            raise HTTPException(
+                status_code=400, detail="auto_enforce is only available for standard-scope jobs"
+            )
+        data = data.model_copy(
+            update={
+                "auto_enforce_rules": await _validate_auto_enforce_rules(
+                    db, profile_id=data.profile_id, rules=data.auto_enforce_rules
+                )
+            }
+        )
     network_check_mode = await validate_job_scope(
         db,
         scope=data.scope,
@@ -126,7 +230,14 @@ async def create_job(
     )
     job = Job(
         **data.model_dump(
-            exclude={"host_ids", "webhook_url", "webhook_enabled", "webhook_events", "network_check_mode"}
+            exclude={
+                "host_ids",
+                "profile_ids",
+                "webhook_url",
+                "webhook_enabled",
+                "webhook_events",
+                "network_check_mode",
+            }
         ),
         network_check_mode=network_check_mode,
     )
@@ -145,9 +256,10 @@ async def create_job(
     await assert_hosts_accessible(db, user, data.host_ids)
     for host_id in data.host_ids:
         db.add(JobHost(job_id=job.id, host_id=host_id))
+    await _replace_job_profiles(db, job, profile_ids)
 
     await db.flush()
-    result = await db.execute(select(Job).options(selectinload(Job.job_hosts)).where(Job.id == job.id))
+    result = await db.execute(select(Job).options(selectinload(Job.job_hosts), selectinload(Job.job_profiles)).where(Job.id == job.id))
     await log_audit_event(
         db,
         request,
@@ -169,7 +281,7 @@ async def update_job(
     user: AuthUser = Depends(require_jobs_run),
 ) -> JobRead:
     result = await db.execute(
-        select(Job).options(selectinload(Job.job_hosts)).where(Job.id == job_id)
+        select(Job).options(selectinload(Job.job_hosts), selectinload(Job.job_profiles)).where(Job.id == job_id)
     )
     job = result.scalar_one_or_none()
     if not job:
@@ -178,12 +290,22 @@ async def update_job(
 
     updates = data.model_dump(exclude_unset=True)
     host_ids = updates.pop("host_ids", None)
+    profile_ids = updates.pop("profile_ids", None)
     webhook_url = updates.pop("webhook_url", None)
     clear_webhook_url = updates.pop("clear_webhook_url", None)
     webhook_enabled = updates.pop("webhook_enabled", None)
     webhook_events = updates.pop("webhook_events", None)
     network_check_mode = updates.pop("network_check_mode", None)
 
+    merged_playbook_id = updates.get("playbook_id", job.playbook_id)
+    if profile_ids is not None:
+        ordered = _ordered_profile_ids(None, profile_ids, merged_playbook_id)
+        if ordered:
+            updates["profile_id"] = ordered[0]
+        elif not merged_playbook_id:
+            raise HTTPException(status_code=400, detail="profile_id or playbook_id is required")
+        else:
+            updates["profile_id"] = None
     merged_scope = updates.get("scope", job.scope)
     merged_profile_id = updates.get("profile_id", job.profile_id)
     profile_changed = "profile_id" in updates and updates["profile_id"] != job.profile_id
@@ -201,6 +323,19 @@ async def update_job(
     )
     job.network_check_mode = resolved_network_mode
 
+    if "auto_enforce_enabled" in updates or "auto_enforce_rules" in updates:
+        merged_enforce_enabled = updates.get("auto_enforce_enabled", job.auto_enforce_enabled)
+        if merged_enforce_enabled:
+            if merged_scope != JobScope.STANDARD:
+                raise HTTPException(
+                    status_code=400, detail="auto_enforce is only available for standard-scope jobs"
+                )
+            updates["auto_enforce_rules"] = await _validate_auto_enforce_rules(
+                db,
+                profile_id=merged_profile_id,
+                rules=updates.get("auto_enforce_rules", job.auto_enforce_rules or []),
+            )
+
     for field, value in updates.items():
         setattr(job, field, value)
     job.profile_version_id = merged_profile_version_id
@@ -216,6 +351,10 @@ async def update_job(
 
     if not job.profile_id and not job.playbook_id:
         raise HTTPException(status_code=400, detail="profile_id or playbook_id is required")
+    if profile_ids is not None or "profile_id" in data.model_fields_set or "playbook_id" in data.model_fields_set:
+        await _replace_job_profiles(
+            db, job, _ordered_profile_ids(job.profile_id, profile_ids, job.playbook_id)
+        )
     if host_ids is not None:
         await assert_hosts_accessible(db, user, host_ids)
         for jh in list(job.job_hosts):
@@ -224,7 +363,7 @@ async def update_job(
             db.add(JobHost(job_id=job.id, host_id=host_id))
 
     await db.flush()
-    result = await db.execute(select(Job).options(selectinload(Job.job_hosts)).where(Job.id == job.id))
+    result = await db.execute(select(Job).options(selectinload(Job.job_hosts), selectinload(Job.job_profiles)).where(Job.id == job.id))
     await log_audit_event(
         db,
         request,
@@ -243,12 +382,15 @@ async def list_job_runs(
     user: AuthUser = Depends(require_reports),
     page: tuple[int, int] = Depends(pagination_params),
     job_id: int | None = None,
+    subset_kind: str | None = None,
 ) -> PaginatedResponse[JobRunRead]:
     offset, limit = page
     stmt = select(JobRun).join(Job, Job.id == JobRun.job_id)
     stmt = apply_job_scope(apply_owner_scope(stmt, Job.owner_sub, user), user)
     if job_id is not None:
         stmt = stmt.where(JobRun.job_id == job_id)
+    if subset_kind:
+        stmt = stmt.where(JobRun.subset_kind == subset_kind)
     stmt = stmt.order_by(JobRun.created_at.desc())
     runs, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
     return PaginatedResponse(
@@ -299,6 +441,15 @@ async def run_job(
     from app.services.run_start import start_job_run
 
     job_run = await start_job_run(db, request, user, job)
+    extra = (
+        await db.execute(
+            select(JobProfile.profile_id)
+            .where(JobProfile.job_id == job.id, JobProfile.profile_id != job.profile_id)
+            .order_by(JobProfile.position)
+        )
+    ).scalars().all()
+    for profile_id in extra:
+        await start_job_run(db, request, user, job, profile_id=profile_id)
     return JobRunRead.model_validate(job_run)
 
 
@@ -309,6 +460,30 @@ async def get_job_run_rerun_targets(
     user: AuthUser = Depends(require_jobs_run),
 ) -> JobRunRerunTargets:
     return JobRunRerunTargets.model_validate(await preview_rerun_targets(db, user, run_id))
+
+
+@router.get("/runs/{run_id}/hosts", response_model=list[JobRunHostRead])
+async def list_job_run_hosts(
+    run_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_reports),
+) -> list[JobRunHostRead]:
+    run = await db.get(JobRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="Job run not found")
+    await assert_job_access(db, user, run.job_id)
+    rows = (
+        await db.execute(
+            select(JobRunHost, Host.name)
+            .join(Host, Host.id == JobRunHost.host_id)
+            .where(JobRunHost.job_run_id == run_id)
+            .order_by(Host.name)
+        )
+    ).all()
+    return [
+        JobRunHostRead(host_id=host_row.host_id, host_name=name, status=host_row.status)
+        for host_row, name in rows
+    ]
 
 
 @router.post("/runs/{run_id}/rerun", response_model=JobRunRead, status_code=201)
@@ -335,6 +510,24 @@ async def rerun_job_run(
         await assert_demo_exec_host_ids(db, [int(host_id) for host_id in job_run.host_ids])
     else:
         await assert_demo_exec_job(db, job)
+
+    # Execution zones (§3.3.1): zoned subset targets split off into relay runs.
+    from app.services.zones import apply_zone_split
+
+    dispatch_central = await apply_zone_split(db, job, job_run, host_ids=job_run.host_ids)
+
+    if not dispatch_central:
+        await log_audit_event(
+            db,
+            request,
+            user,
+            action="job.rerun",
+            resource_type="job",
+            resource_id=job.id,
+            resource_name=job.name,
+            metadata={"run_id": job_run.id, "zone_runs": True},
+        )
+        return JobRunRead.model_validate(job_run)
 
     outbox = await enqueue_run_dispatch(
         db,
@@ -597,7 +790,7 @@ async def delete_job(
         select(Job)
         .options(
             selectinload(Job.runs).selectinload(JobRun.check_results),
-            selectinload(Job.job_hosts),
+            selectinload(Job.job_hosts), selectinload(Job.job_profiles),
         )
         .where(Job.id == job_id)
     )

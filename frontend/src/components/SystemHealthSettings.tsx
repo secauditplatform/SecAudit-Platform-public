@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { api, type SystemHealth } from "../api/client";
 import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
-import { IconCheck, IconUserRound, IconUsers } from "./ui/Icons";
+import { IconCheck, IconDownload, IconUserRound, IconUsers } from "./ui/Icons";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
@@ -102,6 +102,12 @@ export function SystemHealthSettings() {
     saveRetention.mutate(parsed);
   };
 
+  const stepRetention = (delta: number) => {
+    const current = Number.parseInt(retentionDays, 10);
+    const base = Number.isFinite(current) ? current : 0;
+    setRetentionDays(String(Math.min(3650, Math.max(0, base + delta))));
+  };
+
   if (health.isLoading) {
     return (
       <div className="pf-settings-health pf-settings-health--loading">
@@ -182,42 +188,57 @@ export function SystemHealthSettings() {
               : t("settings.healthRetentionIdle")}
           </Badge>
         </div>
-        <div className="pf-settings-health__retention-card">
+        <div className="pf-settings-health__retention-row">
           <label className="pf-settings-health__retention-label" htmlFor="health-retention-days">
             {t("settings.healthRetentionLabel")}
           </label>
-          <div className="pf-settings-health__retention-controls">
-            <div className="pf-settings-health__retention-field">
-              <input
-                id="health-retention-days"
-                className="pf-input pf-settings-health__retention-input"
-                type="number"
-                min={0}
-                max={3650}
-                step={1}
-                value={retentionDays}
-                onChange={(event) => setRetentionDays(event.target.value)}
-                aria-describedby="health-retention-hint"
-              />
-              <span className="pf-settings-health__retention-unit" aria-hidden>
-                {t("settings.healthRetentionUnit")}
-              </span>
-            </div>
-            <Button
-              variant="primary"
-              onClick={onApplyRetention}
-              disabled={!dirty || saveRetention.isPending}
-              loading={saveRetention.isPending}
+          <div className="pf-settings-health__stepper">
+            <button
+              type="button"
+              className="pf-settings-health__step"
+              aria-label={t("settings.healthRetentionDecrease")}
+              disabled={saveRetention.isPending}
+              onClick={() => stepRetention(-1)}
             >
-              {t("settings.healthRetentionApply")}
-            </Button>
+              −
+            </button>
+            <input
+              id="health-retention-days"
+              className="pf-settings-health__retention-input"
+              type="number"
+              min={0}
+              max={3650}
+              step={1}
+              value={retentionDays}
+              onChange={(event) => setRetentionDays(event.target.value)}
+              aria-describedby="health-retention-hint"
+            />
+            <span className="pf-settings-health__retention-unit">{t("settings.healthRetentionUnit")}</span>
+            <button
+              type="button"
+              className="pf-settings-health__step"
+              aria-label={t("settings.healthRetentionIncrease")}
+              disabled={saveRetention.isPending}
+              onClick={() => stepRetention(1)}
+            >
+              +
+            </button>
           </div>
-          <p id="health-retention-hint" className="pf-settings-health__retention-hint">
-            {data.retention_days > 0
-              ? t("settings.healthRetentionDays", { days: data.retention_days })
-              : t("settings.healthRetentionOff")}
-          </p>
+          <Button
+            className="pf-btn--sm"
+            variant="primary"
+            onClick={onApplyRetention}
+            disabled={!dirty || saveRetention.isPending}
+            loading={saveRetention.isPending}
+          >
+            {t("settings.healthRetentionApply")}
+          </Button>
         </div>
+        <p id="health-retention-hint" className="pf-settings-health__retention-hint">
+          {data.retention_days > 0
+            ? t("settings.healthRetentionDays", { days: data.retention_days })
+            : t("settings.healthRetentionOff")}
+        </p>
       </section>
 
       <section className="pf-settings-block" aria-labelledby="settings-remediation-approval">
@@ -269,13 +290,23 @@ export function SystemHealthSettings() {
           </h3>
           <p className="pf-settings-block__desc">{t("settings.healthExportDesc")}</p>
         </div>
-        <div className="pf-settings-health__actions">
-          <Button variant="secondary" onClick={() => void onExport("csv")}>
-            {t("settings.healthExportCsv")}
-          </Button>
-          <Button variant="secondary" onClick={() => void onExport("json")}>
-            {t("settings.healthExportJson")}
-          </Button>
+        <div className="pf-theme-tiles pf-theme-tiles--two pf-theme-tiles--compact">
+          <button type="button" className="pf-theme-tile" onClick={() => void onExport("csv")}>
+            <span className="pf-theme-tile__icon" aria-hidden>
+              <IconDownload />
+            </span>
+            <span className="pf-theme-tile__copy">
+              <span className="pf-theme-tile__label">{t("settings.healthExportCsv")}</span>
+            </span>
+          </button>
+          <button type="button" className="pf-theme-tile" onClick={() => void onExport("json")}>
+            <span className="pf-theme-tile__icon" aria-hidden>
+              <IconDownload />
+            </span>
+            <span className="pf-theme-tile__copy">
+              <span className="pf-theme-tile__label">{t("settings.healthExportJson")}</span>
+            </span>
+          </button>
         </div>
       </section>
     </div>

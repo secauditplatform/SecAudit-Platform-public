@@ -93,6 +93,36 @@ export function IconRemediation({ className }: IconProps) {
   );
 }
 
+export function IconOffline({ className }: IconProps) {
+  return (
+    <StrokeIcon className={className}>
+      <path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z" />
+      <path d="M12 22V12" />
+      <path d="m3.3 7 8.7 5 8.7-5" />
+    </StrokeIcon>
+  );
+}
+
+export function IconDownload({ className }: IconProps) {
+  return (
+    <StrokeIcon className={className}>
+      <path d="M12 4v11" />
+      <path d="m7 11 5 5 5-5" />
+      <path d="M5 20h14" />
+    </StrokeIcon>
+  );
+}
+
+export function IconImport({ className }: IconProps) {
+  return (
+    <StrokeIcon className={className}>
+      <path d="M12 15V4" />
+      <path d="m7 8 5-5 5 5" />
+      <path d="M5 20h14" />
+    </StrokeIcon>
+  );
+}
+
 export function IconReports({ className }: IconProps) {
   return (
     <StrokeIcon className={className}>
@@ -536,6 +566,29 @@ export function IconAagGenerate({ className }: IconProps) {
       <AiSpark cx={8.6} cy={11} r={5.4} />
       <AiSpark cx={18.6} cy={5.8} r={2.05} />
       <AiSpark cx={18} cy={17.8} r={1.45} />
+    </StrokeIcon>
+  );
+}
+
+/** Recent-runs view toggle — list rows. */
+export function IconListView({ className }: IconProps) {
+  return (
+    <StrokeIcon className={className}>
+      <path d="M4 6h16" />
+      <path d="M4 12h16" />
+      <path d="M4 18h16" />
+    </StrokeIcon>
+  );
+}
+
+/** Recent-runs view toggle — card tiles. */
+export function IconGridView({ className }: IconProps) {
+  return (
+    <StrokeIcon className={className}>
+      <rect x="3.5" y="3.5" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+      <rect x="3.5" y="13.5" width="7" height="7" rx="1.5" />
+      <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
     </StrokeIcon>
   );
 }

@@ -12,6 +12,7 @@ from secaudit_core.job_run_retention import archive_check_raw_output, purge_old_
 from secaudit_core.retention import sweep_retention
 from secaudit_core.enums import JobStatus, NotificationEventType
 from secaudit_core.models import Job, JobRun, RemediationJob, RemediationRun
+from secaudit_core.inbox import record_waiver_inbox
 from secaudit_core.notifications import deliver_notifications, enqueue_platform_notification
 from secaudit_core.redis_client import sync_redis
 from secaudit_core.celery_reliability import (
@@ -250,6 +251,13 @@ def _notify_expiring_waivers(db) -> int:
             if not client.set(dedupe_key, "1", nx=True, ex=ttl):
                 continue
             days_left = max(0, (expires.date() - datetime.now(UTC).date()).days)
+            record_waiver_inbox(
+                db,
+                waiver_id=waiver.id,
+                rule_name=waiver.rule_tech_name,
+                days_left=days_left,
+                expires_on=expires.date().isoformat(),
+            )
             enqueue_platform_notification(
                 broker_url=settings.celery_broker_url,
                 settings=settings,

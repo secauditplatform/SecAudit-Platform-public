@@ -2,7 +2,7 @@ import { forwardRef, useState, type ReactNode } from "react";
 import { useTranslation } from "../../i18n/I18nProvider";
 
 type PanelProps = {
-  title?: string;
+  title?: ReactNode;
   description?: string;
   toolbar?: ReactNode;
   children?: ReactNode;

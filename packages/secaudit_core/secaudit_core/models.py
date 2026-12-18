@@ -302,6 +302,35 @@ class NotificationDelivery(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class InboxNotification(Base):
+    """In-app notice for run completion, run failure, and a waiver about to expire."""
+
+    __tablename__ = "inbox_notifications"
+    __table_args__ = (UniqueConstraint("dedupe_key", name="uq_inbox_notifications_dedupe"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    job_name: Mapped[str | None] = mapped_column(String(256))
+    run_id: Mapped[int | None] = mapped_column(Integer)
+    waiver_id: Mapped[int | None] = mapped_column(Integer)
+    rule_name: Mapped[str | None] = mapped_column(String(256))
+    days_left: Mapped[int | None] = mapped_column(Integer)
+    href: Mapped[str] = mapped_column(String(256), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class InboxNotificationRead(Base):
+    __tablename__ = "inbox_notification_reads"
+
+    notification_id: Mapped[int] = mapped_column(
+        ForeignKey("inbox_notifications.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_sub: Mapped[str] = mapped_column(String(256), primary_key=True)
+    read_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    dismissed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default="false")
+
+
 class Credential(Base):
     __tablename__ = "credentials"
 
@@ -337,6 +366,9 @@ class Host(Base):
     site: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     environment: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     criticality: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    # Execution zone (R&D §3.3.1): set = a relay worker in that segment runs the
+    # host's checks; null = the central worker.
+    zone: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     credential_id: Mapped[int | None] = mapped_column(ForeignKey("credentials.id", ondelete="SET NULL"))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_ephemeral: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -639,6 +671,10 @@ class Job(Base):
     webhook_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     encrypted_webhook_url: Mapped[str | None] = mapped_column(Text)
     webhook_events: Mapped[list | None] = mapped_column(JSON)
+    # Opt-in auto-enforce (R&D §3.2.3): rule tech names remediated automatically
+    # after a completed scheduled run. Empty list + disabled flag = off.
+    auto_enforce_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    auto_enforce_rules: Mapped[list | None] = mapped_column(JSON)
     scope: Mapped[JobScope] = mapped_column(
         _pg_str_enum(JobScope, "jobscope"),
         default=JobScope.STANDARD,
@@ -657,6 +693,11 @@ class Job(Base):
         foreign_keys="JobRun.job_id",
     )
     job_hosts: Mapped[list["JobHost"]] = relationship(back_populates="job", cascade="all, delete-orphan")
+    job_profiles: Mapped[list["JobProfile"]] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        order_by="JobProfile.position",
+    )
 
 
 class JobHost(Base):
@@ -667,6 +708,23 @@ class JobHost(Base):
 
     job: Mapped["Job"] = relationship(back_populates="job_hosts")
     host: Mapped["Host"] = relationship()
+
+
+class JobProfile(Base):
+    """Extra audit profiles for one job. jobs.profile_id stays the first profile."""
+
+    __tablename__ = "job_profiles"
+    __table_args__ = (UniqueConstraint("job_id", "profile_id", name="uq_job_profile"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False)
+    profile_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("profile_versions.id", ondelete="SET NULL"), nullable=True
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    job: Mapped["Job"] = relationship(back_populates="job_profiles")
 
 
 class JobRun(Base):
@@ -690,6 +748,9 @@ class JobRun(Base):
     host_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)
     is_partial: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     subset_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # Execution zone (R&D §3.3.1): set = this run is claimed by the zone relay
+    # through the /relay API, never dispatched to the central worker.
+    zone: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     source_run_id: Mapped[int | None] = mapped_column(
         ForeignKey("job_runs.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -699,10 +760,34 @@ class JobRun(Base):
     skip_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     check_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    hosts_total: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    hosts_done: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    hosts_failed: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Set when this run checks a profile other than jobs.profile_id.
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     job: Mapped["Job"] = relationship(back_populates="runs", foreign_keys=[job_id])
     check_results: Mapped[list["CheckResult"]] = relationship(back_populates="job_run")
+    run_hosts: Mapped[list["JobRunHost"]] = relationship(
+        back_populates="job_run",
+        passive_deletes="all",
+    )
+
+
+class JobRunHost(Base):
+    """Per-host progress for one job run. JobHost is the job's target set, not this."""
+
+    __tablename__ = "job_run_hosts"
+
+    job_run_id: Mapped[int] = mapped_column(
+        ForeignKey("job_runs.id", ondelete="CASCADE"), primary_key=True
+    )
+    host_id: Mapped[int] = mapped_column(ForeignKey("hosts.id", ondelete="CASCADE"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+
+    job_run: Mapped["JobRun"] = relationship(back_populates="run_hosts")
+    host: Mapped["Host"] = relationship()
 
 
 class ReportArtifact(Base):
@@ -787,6 +872,32 @@ class ComplianceWaiver(Base):
     job: Mapped["Job | None"] = relationship()
 
 
+class FindingCampaign(Base):
+    """One finding chased to closure: a profile rule, a scope, an owner, a status.
+
+    Progress is computed from the latest CheckResult of the rule per host in
+    scope — no dedicated scorecard rows (R&D §3.2.4).
+    """
+
+    __tablename__ = "finding_campaigns"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id"), nullable=False, index=True)
+    rule_tech_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    scope_site: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scope_environment: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scope_tags: Mapped[list | None] = mapped_column(JSON)
+    # open | in_progress | closed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="open", server_default="open")
+    owner_sub: Mapped[str | None] = mapped_column(String(256), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    profile: Mapped["Profile"] = relationship()
+
+
 class RemediationJob(Base):
     __tablename__ = "remediation_jobs"
 
@@ -823,6 +934,10 @@ class RemediationJob(Base):
     rule_tech_names: Mapped[list | None] = mapped_column(JSON)
     check_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     auto_recheck_failed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    canary_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    canary_environment: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    canary_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    canary_stop_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     profile: Mapped["Profile"] = relationship(back_populates="remediation_jobs")
@@ -831,6 +946,30 @@ class RemediationJob(Base):
     job_hosts: Mapped[list["RemediationJobHost"]] = relationship(
         back_populates="remediation_job", cascade="all, delete-orphan"
     )
+    profiles: Mapped[list["RemediationJobProfile"]] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        order_by="RemediationJobProfile.position",
+    )
+
+
+class RemediationJobProfile(Base):
+    """Extra remediation profiles. remediation_jobs.profile_id stays the first."""
+
+    __tablename__ = "remediation_job_profiles"
+    __table_args__ = (UniqueConstraint("job_id", "profile_id", name="uq_remediation_job_profile"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey("remediation_jobs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    profile_id: Mapped[int] = mapped_column(ForeignKey("profiles.id", ondelete="CASCADE"), nullable=False)
+    remediation_script_id: Mapped[int | None] = mapped_column(
+        ForeignKey("check_scripts.id", ondelete="SET NULL"), nullable=True
+    )
+    position: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    job: Mapped["RemediationJob"] = relationship(back_populates="profiles")
 
 
 class RemediationJobHost(Base):
@@ -862,11 +1001,22 @@ class RemediationRun(Base):
     celery_task_id: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)
     change_ticket: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    profile_id: Mapped[int | None] = mapped_column(ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
+    remediation_script_id: Mapped[int | None] = mapped_column(
+        ForeignKey("check_scripts.id", ondelete="SET NULL"), nullable=True
+    )
     # none | skipped | ok | failed
     backup_status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="none", server_default="none"
     )
     rollback_results_json: Mapped[dict | None] = mapped_column(JSON)
+    # Set on a canary wave. Null host_ids means the whole job target list.
+    host_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    wave_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    wave_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    wave_plan: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    canary_stopped: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    error_host_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     remediation_job: Mapped["RemediationJob"] = relationship(back_populates="runs")

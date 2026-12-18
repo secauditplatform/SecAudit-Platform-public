@@ -74,6 +74,8 @@ class HostBase(BaseModel):
     network_vendor: NetworkVendor | None = None
     os_family: str | None = Field(default=None, max_length=32)
     credential_id: int | None = None
+    # Execution zone: set = a relay worker in that segment runs this host's checks.
+    zone: str | None = Field(default=None, max_length=64)
     is_active: bool = True
 
     @field_validator("hostname", mode="after")
@@ -81,7 +83,7 @@ class HostBase(BaseModel):
     def _check_hostname(cls, value: str) -> str:
         return _validate_host_address(value)
 
-    @field_validator("site", "environment", mode="before")
+    @field_validator("site", "environment", "zone", mode="before")
     @classmethod
     def _normalize_site_environment(cls, value: object) -> str | None:
         if value is None:
@@ -125,6 +127,7 @@ class HostUpdate(BaseModel):
     os_family: str | None = Field(default=None, max_length=32)
     credential_id: int | None = None
     credential_ids: list[int] | None = None
+    zone: str | None = Field(default=None, max_length=64)
     is_active: bool | None = None
     ssh_host_key_fingerprint: str | None = None
     clear_ssh_host_key: bool = False
@@ -134,7 +137,7 @@ class HostUpdate(BaseModel):
     def _check_hostname(cls, value: str | None) -> str | None:
         return None if value is None else _validate_host_address(value)
 
-    @field_validator("site", "environment", mode="before")
+    @field_validator("site", "environment", "zone", mode="before")
     @classmethod
     def _normalize_site_environment(cls, value: object) -> str | None:
         if value is None:
@@ -169,6 +172,39 @@ class HostRead(HostBase):
     ssh_host_key_fingerprint: str | None = None
     credential_ids: list[int] = Field(default_factory=list)
     linked_credentials: list[HostLinkedCredentialRead] = Field(default_factory=list)
+
+
+class HostHistoryProfile(BaseModel):
+    id: int
+    name: str
+
+
+class HostHistoryRun(BaseModel):
+    id: int
+    job_id: int
+    job_name: str
+    profile_id: int | None
+    profile_name: str | None
+    status: str
+    at: datetime
+    pass_count: int = 0
+    fail_count: int = 0
+    job_scope: str = "standard"
+    job_platform: str = "linux"
+
+
+class HostHistoryPoint(BaseModel):
+    at: datetime
+    job_run_id: int
+    status: str
+    waived: bool
+
+
+class HostHistoryRead(BaseModel):
+    profiles: list[HostHistoryProfile]
+    rules: list[str]
+    runs: list[HostHistoryRun]
+    timeline: list[HostHistoryPoint]
 
 
 class HostsSummary(BaseModel):

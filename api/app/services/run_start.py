@@ -26,24 +26,36 @@ async def start_job_run(
     *,
     audit_action: str = "job.run",
     audit_metadata: dict | None = None,
+    profile_id: int | None = None,
 ) -> JobRun:
     """Create a compliance JobRun with demo-guard and shared outbox dispatch."""
     await assert_demo_exec_job(db, job)
 
-    job_run = JobRun(job_id=job.id, status=JobStatus.PENDING)
+    job_run = JobRun(
+        job_id=job.id,
+        status=JobStatus.PENDING,
+        profile_id=None if profile_id in (None, job.profile_id) else profile_id,
+    )
     db.add(job_run)
     await db.flush()
 
-    outbox = await enqueue_run_dispatch(
-        db,
-        task_name="app.tasks.run_compliance_job",
-        args=[job_run.id],
-        queue="compliance",
-        callback_kind="job_run",
-        callback_ref_id=job_run.id,
-        correlation=correlation_from_request(request, run_kind="job", run_id=job_run.id),
-    )
-    await commit_and_try_dispatch(db, outbox_id=outbox.id, pending_entity=job_run)
+    # Execution zones (§3.3.1): zoned targets split off into relay runs and the
+    # central worker is skipped when nothing unzoned remains.
+    from app.services.zones import apply_zone_split
+
+    dispatch_central = await apply_zone_split(db, job, job_run)
+
+    if dispatch_central:
+        outbox = await enqueue_run_dispatch(
+            db,
+            task_name="app.tasks.run_compliance_job",
+            args=[job_run.id],
+            queue="compliance",
+            callback_kind="job_run",
+            callback_ref_id=job_run.id,
+            correlation=correlation_from_request(request, run_kind="job", run_id=job_run.id),
+        )
+        await commit_and_try_dispatch(db, outbox_id=outbox.id, pending_entity=job_run)
 
     meta = {"run_id": job_run.id, **(audit_metadata or {})}
     if job_run.status == JobStatus.FAILED:

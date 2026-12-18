@@ -55,6 +55,7 @@ from app.host_lock_guard import hold_host_lock, host_tcp_ready, wrap_process_hos
 from app.host_parallel import run_hosts_parallel
 from app.logging_pub import publish_remediation_log
 from app.notify import emit_run_notification
+from secaudit_core.canary import next_wave_hosts, split_canary_waves, wave_over_threshold
 from secaudit_core.hosts import load_active_hosts, resolve_remediation_host_ids
 from secaudit_core.run_state import (
     claim_pending_run,
@@ -363,6 +364,100 @@ def _enqueue_failed_host_recheck(db: Session, remediation_job: RemediationJob) -
     remediation_job.workflow_reaudit_run_id = job_run.id
     db.flush()
     return job_run.id
+
+
+def _enqueue_wave_recheck(db: Session, job: RemediationJob, host_ids: list[int]) -> int | None:
+    """Partial compliance run for the hosts this canary wave just touched."""
+    if not job.source_run_id or not host_ids:
+        return None
+    source = db.get(JobRun, job.source_run_id)
+    if not source:
+        return None
+    job_run = JobRun(
+        job_id=source.job_id,
+        status=JobStatus.PENDING,
+        host_ids=[int(host_id) for host_id in host_ids],
+        is_partial=True,
+        subset_kind="selected",
+        source_run_id=source.id,
+    )
+    db.add(job_run)
+    db.flush()
+    enqueue_outbox_row(
+        db,
+        task_name="app.tasks.run_compliance_job",
+        args=[job_run.id],
+        queue="compliance",
+        callback_kind="job_run",
+        callback_ref_id=job_run.id,
+        correlation={
+            "source": "remediation_canary_recheck",
+            "run_kind": "job",
+            "run_id": job_run.id,
+            "remediation_job_id": job.id,
+        },
+    )
+    job.workflow_reaudit_run_id = job_run.id
+    db.flush()
+    return job_run.id
+
+
+def _finish_canary_wave(db: Session, job: RemediationJob, run: RemediationRun, *, hard_fail: bool) -> None:
+    """Record the wave, recheck its hosts, and open the next wave unless the stop line tripped."""
+    plan = run.wave_plan if isinstance(run.wave_plan, list) else None
+    if not plan or not run.wave_index or run.profile_id is not None:
+        return
+    host_ids = [int(host_id) for host_id in (run.host_ids or [])]
+    error_ids: set[int] = set()
+    if host_ids:
+        rows = db.execute(
+            select(RemediationResult.host_id)
+            .where(
+                RemediationResult.remediation_run_id == run.id,
+                RemediationResult.status == CheckStatus.ERROR,
+                RemediationResult.host_id.in_(host_ids),
+            )
+            .distinct()
+        ).scalars().all()
+        error_ids = {int(host_id) for host_id in rows}
+    if hard_fail and not error_ids:
+        error_ids = set(host_ids)
+    run.error_host_count = len(error_ids)
+    stopped = hard_fail or wave_over_threshold(
+        len(error_ids), len(host_ids), job.canary_stop_percent or 0
+    )
+    run.canary_stopped = stopped
+    recheck_id = _enqueue_wave_recheck(db, job, host_ids)
+    nxt_ids = None if stopped else next_wave_hosts(plan, run.wave_index)
+    if not nxt_ids:
+        db.commit()
+        if recheck_id:
+            publish_remediation_log(run.id, f"Queued canary recheck JobRun #{recheck_id}")
+        return
+    nxt = RemediationRun(
+        remediation_job_id=job.id,
+        status=JobStatus.PENDING,
+        change_ticket=run.change_ticket,
+        host_ids=nxt_ids,
+        wave_index=run.wave_index + 1,
+        wave_count=run.wave_count,
+        wave_plan=plan,
+    )
+    db.add(nxt)
+    db.flush()
+    enqueue_outbox_row(
+        db,
+        task_name="app.tasks.run_remediation_job",
+        args=[nxt.id],
+        queue="remediation",
+        callback_kind="remediation_run",
+        callback_ref_id=nxt.id,
+        correlation={"source": "canary", "run_kind": "remediation", "run_id": nxt.id},
+    )
+    db.commit()
+    publish_remediation_log(run.id, f"Queued canary wave {nxt.wave_index} as run #{nxt.id}")
+    if recheck_id:
+        publish_remediation_log(run.id, f"Queued canary recheck JobRun #{recheck_id}")
 
 
 def _scripts_without_rule_scope(
@@ -792,7 +887,9 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
         if not remediation_run:
             return {"error": "remediation_run not found"}
 
-        job = db.get(RemediationJob, remediation_run.remediation_job_id)
+        from app.run_profile import apply_run_profile
+
+        job = apply_run_profile(db, db.get(RemediationJob, remediation_run.remediation_job_id), remediation_run)
         if not job:
             transition_running_run(
                 db,
@@ -817,6 +914,9 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
         publish_remediation_log(remediation_run_id, f"Remediation run #{remediation_run_id} started")
 
         hosts = _resolve_remediation_hosts(db, job)
+        if remediation_run.host_ids:
+            wanted = {int(host_id) for host_id in remediation_run.host_ids}
+            hosts = [host for host in hosts if host.id in wanted]
         if not hosts:
             publish_remediation_log(remediation_run_id, "No hosts available", level="error")
             transition_running_run(
@@ -949,10 +1049,25 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
             remediation_run = db.get(RemediationRun, remediation_run_id)
 
             recheck_run_id = None
+            if remediation_run.wave_index:
+                try:
+                    _finish_canary_wave(
+                        db, job, remediation_run, hard_fail=final_status == JobStatus.FAILED
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to advance canary after remediation_run=%s",
+                        remediation_run_id,
+                        exc_info=True,
+                    )
             want_recheck = bool(getattr(job, "auto_recheck_failed", False)) and not bool(
                 getattr(job, "check_mode", False)
             )
-            if final_status == JobStatus.COMPLETED and want_recheck:
+            if (
+                remediation_run.wave_index is None
+                and final_status == JobStatus.COMPLETED
+                and want_recheck
+            ):
                 try:
                     fresh_job = db.get(RemediationJob, job.id) or job
                     recheck_run_id = _enqueue_failed_host_recheck(db, fresh_job)
@@ -1005,6 +1120,15 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
                 reraise_if_transient(exc)
                 raise
             publish_remediation_log(remediation_run_id, f"Remediation failed: {exc}", level="error")
+            if remediation_run.wave_index:
+                try:
+                    _finish_canary_wave(db, job, remediation_run, hard_fail=True)
+                except Exception:
+                    logger.warning(
+                        "Failed to stop canary after remediation_run=%s",
+                        remediation_run_id,
+                        exc_info=True,
+                    )
             transition_running_run(
                 db,
                 RemediationRun,
@@ -1111,32 +1235,59 @@ def _run_scheduled_remediation_jobs_locked() -> dict:
                 job.last_scheduled_at = now
                 continue
 
-            remediation_run = RemediationRun(
-                remediation_job_id=job.id,
-                status=JobStatus.PENDING,
-            )
-            db.add(remediation_run)
-            db.flush()
+            profile_ids = [row.profile_id for row in job.profiles] or [job.profile_id]
+            # shortcut: an approval request covers the first profile; the rest wait for a manual run
             if needs_approval:
-                # Nobody is here to approve: the schedule files a request, not a run.
-                db.add(RemediationApproval(remediation_run_id=remediation_run.id, requested_by="schedule"))
-            else:
-                enqueue_outbox_row(
-                    db,
-                    task_name="app.tasks.run_remediation_job",
-                    args=[remediation_run.id],
-                    queue="remediation",
-                    callback_kind="remediation_run",
-                    callback_ref_id=remediation_run.id,
-                    correlation={
-                        "source": "schedule",
-                        "run_kind": "remediation",
-                        "run_id": remediation_run.id,
-                    },
+                profile_ids = profile_ids[:1]
+            canary_plan = None
+            if job.canary_enabled:
+                canary_hosts = _resolve_remediation_hosts(db, job)
+                canary_plan = split_canary_waves(
+                    [(host.id, host.environment) for host in canary_hosts],
+                    environment=job.canary_environment,
+                    second_percent=job.canary_percent or 10,
                 )
+                if not canary_plan:
+                    logger.warning("Skipping scheduled canary job id=%s: first wave is empty", job.id)
+                    job.last_scheduled_at = now
+                    continue
+            for profile_id in profile_ids:
+                primary = profile_id == job.profile_id
+                remediation_run = RemediationRun(
+                    remediation_job_id=job.id,
+                    status=JobStatus.PENDING,
+                    profile_id=None if primary else profile_id,
+                    host_ids=canary_plan[0] if canary_plan else None,
+                    wave_index=1 if canary_plan and primary else None,
+                    wave_count=len(canary_plan) if canary_plan and primary else None,
+                    wave_plan=canary_plan if canary_plan and primary else None,
+                )
+                db.add(remediation_run)
+                db.flush()
+                if needs_approval:
+                    # Nobody is here to approve: the schedule files a request, not a run.
+                    db.add(
+                        RemediationApproval(
+                            remediation_run_id=remediation_run.id, requested_by="schedule"
+                        )
+                    )
+                else:
+                    enqueue_outbox_row(
+                        db,
+                        task_name="app.tasks.run_remediation_job",
+                        args=[remediation_run.id],
+                        queue="remediation",
+                        callback_kind="remediation_run",
+                        callback_ref_id=remediation_run.id,
+                        correlation={
+                            "source": "schedule",
+                            "run_kind": "remediation",
+                            "run_id": remediation_run.id,
+                        },
+                    )
+                triggered.append(remediation_run.id)
 
             job.last_scheduled_at = now
-            triggered.append(remediation_run.id)
 
         db.commit()
 
@@ -1158,7 +1309,9 @@ def run_remediation_rollback(self, remediation_run_id: int, host_id: int | None 
             return {"error": "not_found"}
         if run.backup_status != "ok":
             return {"error": "no_backup", "backup_status": run.backup_status}
-        job = db.get(RemediationJob, run.remediation_job_id)
+        from app.run_profile import apply_run_profile
+
+        job = apply_run_profile(db, db.get(RemediationJob, run.remediation_job_id), run)
         if not job:
             return {"error": "job_not_found"}
         if job.scope == JobScope.NETWORK:

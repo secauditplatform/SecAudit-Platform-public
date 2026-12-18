@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, type DiffRow, type DriftChange, type CheckResult, type JobRun } from "../api/client";
 import { CveFeedPanel } from "../components/CveFeedPanel";
+import { FindingCampaignsPanel } from "../components/FindingCampaignsPanel";
 import { ScheduledReportsPanel } from "../components/ScheduledReportsPanel";
 import { ReportsRunsPanel } from "../components/ReportsRunsPanel";
 import { RemediationWorkflowPanel } from "../components/RemediationWorkflowPanel";
@@ -486,6 +487,12 @@ export function ReportsPage() {
       {(canManageScheduledReports || canOperate) && (
         <Panel title={t("scheduledReports.title")} description={t("scheduledReports.description")} noPadding>
           <ScheduledReportsPanel canManage={canManageScheduledReports} />
+        </Panel>
+      )}
+
+      {canAccessRemediation && (
+        <Panel title={t("campaigns.title")} description={t("campaigns.description")}>
+          <FindingCampaignsPanel canOperate={canOperate} />
         </Panel>
       )}
 

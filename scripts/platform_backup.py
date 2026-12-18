@@ -320,7 +320,7 @@ def encrypt_staging(dest: Path, staging: Path) -> None:
             "-e", "SECAUDIT_BACKUP_PASSPHRASE",
             "-v", f"{dest.resolve()}:/backup",
             "api",
-            "/scripts/platform_backup.py", "encrypt-dir",
+            "/opt/secaudit/platform_backup.py", "encrypt-dir",
             "--src", "/backup/staging",
             "--dst", "/backup/platform.enc",
             "--public-out", "/backup/evidence_ed25519.pub.pem",
@@ -434,7 +434,7 @@ def decrypt_backup(backup_dir: Path) -> Path:
                 "-e", "SECAUDIT_BACKUP_PASSPHRASE",
                 "-v", f"{backup_dir.resolve()}:/backup",
                 "api",
-                "/scripts/platform_backup.py", "decrypt-dir",
+                "/opt/secaudit/platform_backup.py", "decrypt-dir",
                 "--src", "/backup/platform.enc",
                 "--dst", "/backup/.plain",
             ]
