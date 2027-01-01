@@ -7,6 +7,7 @@ import { IconCheck, IconDownload, IconUserRound, IconUsers } from "./ui/Icons";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 const COMPONENT_ORDER = ["postgres", "redis", "worker", "beat"] as const;
 const QUEUE_ORDER = ["compliance", "remediation", "inventory", "aag", "maintenance"] as const;
@@ -49,8 +50,8 @@ export function SystemHealthSettings() {
   const [retentionDays, setRetentionDays] = useState("0");
 
   const health = useQuery({
-    queryKey: ["system-health"],
-    queryFn: api.systemHealth,
+    queryKey: qk.of("system-health"),
+    queryFn: ({ signal }) => api.systemHealth(signal),
     refetchInterval: 10_000,
   });
 
@@ -290,21 +291,23 @@ export function SystemHealthSettings() {
           </h3>
           <p className="pf-settings-block__desc">{t("settings.healthExportDesc")}</p>
         </div>
-        <div className="pf-theme-tiles pf-theme-tiles--two pf-theme-tiles--compact">
-          <button type="button" className="pf-theme-tile" onClick={() => void onExport("csv")}>
+        <div className="pf-theme-tiles pf-theme-tiles--two">
+          <button type="button" className="pf-theme-tile pf-theme-tile--action" onClick={() => void onExport("csv")}>
             <span className="pf-theme-tile__icon" aria-hidden>
               <IconDownload />
             </span>
             <span className="pf-theme-tile__copy">
               <span className="pf-theme-tile__label">{t("settings.healthExportCsv")}</span>
+              <span className="pf-theme-tile__hint">{t("settings.healthExportCsvHint")}</span>
             </span>
           </button>
-          <button type="button" className="pf-theme-tile" onClick={() => void onExport("json")}>
+          <button type="button" className="pf-theme-tile pf-theme-tile--action" onClick={() => void onExport("json")}>
             <span className="pf-theme-tile__icon" aria-hidden>
               <IconDownload />
             </span>
             <span className="pf-theme-tile__copy">
               <span className="pf-theme-tile__label">{t("settings.healthExportJson")}</span>
+              <span className="pf-theme-tile__hint">{t("settings.healthExportJsonHint")}</span>
             </span>
           </button>
         </div>

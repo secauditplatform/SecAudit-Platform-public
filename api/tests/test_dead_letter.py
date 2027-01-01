@@ -54,13 +54,14 @@ def test_record_and_list_dead_letters():
         args=[99],
         kwargs={"connection_mode": "ssh"},
         exc=RuntimeError("host unreachable"),
-        traceback_text="Traceback...",
+        traceback_text="Traceback...\npassword=SuperSecret123\n",
         retry_count=3,
     )
 
     assert row.id == 7
     assert row.status == DeadLetterStatus.PENDING
     assert json.loads(row.args_json) == [99]
+    assert "SuperSecret123" not in (row.traceback_text or "")
     session.commit.assert_called_once()
 
     session.reset_mock()

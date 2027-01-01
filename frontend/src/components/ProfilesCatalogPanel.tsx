@@ -6,6 +6,8 @@ import { Button } from "./ui/Button";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
+
 
 function formatSyncInterval(seconds: number, t: (key: string, vars?: Record<string, string | number>) => string): string {
   if (seconds >= 3600 && seconds % 3600 === 0) {
@@ -84,13 +86,13 @@ export function ProfilesCatalogPanel() {
   const pendingEntriesRef = useRef<ProfilesCatalogEntry[]>([]);
 
   const syncStatus = useQuery({
-    queryKey: ["profiles-catalog-sync-status"],
+    queryKey: qk.of("profiles-catalog-sync-status"),
     queryFn: () => api.profilesCatalogSyncStatus(),
     staleTime: 60_000,
   });
 
   const preview = useQuery({
-    queryKey: ["catalog-rules-preview", previewEntry?.package_path ?? null],
+    queryKey: qk.of("catalog-rules-preview", previewEntry?.package_path ?? null),
     queryFn: () => api.previewCatalogRules(previewEntry!.package_path, 200),
     enabled: previewEntry != null,
   });
@@ -212,8 +214,8 @@ export function ProfilesCatalogPanel() {
   const bulkImport = useMutation({
     mutationFn: (paths: string[]) => api.importProfilesBulk(paths, true, updateExisting),
     onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["profiles"] });
-      queryClient.invalidateQueries({ queryKey: ["profiles-catalog-sync-status"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("profiles") });
+      queryClient.invalidateQueries({ queryKey: qk.of("profiles-catalog-sync-status") });
       setCatalogReloadToken((token) => token + 1);
       setSelectedPaths(new Set());
       const imported = result.imported.length;

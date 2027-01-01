@@ -18,6 +18,8 @@ _KIND_ALIASES: dict[str, AssetIdentityKind] = {
     "machine_id": AssetIdentityKind.MACHINE_ID,
     "machineguid": AssetIdentityKind.MACHINE_ID,
     "mac": AssetIdentityKind.MAC,
+    "external_id": AssetIdentityKind.EXTERNAL_ID,
+    "external": AssetIdentityKind.EXTERNAL_ID,
 }
 
 

@@ -25,6 +25,15 @@ router = APIRouter()
 _ALLOWED_BECOME = frozenset({"sudo", "doas", "su", "dzdo"})
 
 
+def _normalize_winrm_auth(value: str | None) -> str:
+    from secaudit_core.transports import normalize_winrm_auth
+
+    try:
+        return normalize_winrm_auth(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 def _normalize_become_method(value: str | None) -> str | None:
     method = (value or "").strip().lower() or None
     if method is None:
@@ -47,6 +56,7 @@ def _credential_to_read(credential: Credential) -> CredentialRead:
         become_method=credential.become_method,
         become_username=credential.become_username,
         snmp_priv_protocol=credential.snmp_priv_protocol,
+        winrm_auth=credential.winrm_auth or "ntlm",
         description=credential.description,
         has_service_secret=bool(credential.encrypted_service_secret),
         has_become_password=bool(credential.encrypted_become_secret),
@@ -134,6 +144,7 @@ async def create_credential(
         ),
         description=data.description,
         snmp_priv_protocol=data.snmp_priv_protocol,
+        winrm_auth=_normalize_winrm_auth(data.winrm_auth),
     )
     _apply_snmp_credential_fields(credential, data)
     assign_owner(credential, user)
@@ -218,6 +229,8 @@ async def update_credential(
         )
     if data.snmp_priv_protocol is not None:
         credential.snmp_priv_protocol = data.snmp_priv_protocol or None
+    if "winrm_auth" in fields_set:
+        credential.winrm_auth = _normalize_winrm_auth(data.winrm_auth)
     _apply_snmp_credential_fields(credential, data)
 
     await db.flush()

@@ -17,6 +17,28 @@ def _note_host(job_run_id: int):
     return on_finished
 
 
+def _run_script_hashes(job_run: JobRun) -> dict[str, str] | None:
+    """script_hashes captured with the profile snapshot; None when absent."""
+    snapshot = job_run.profile_snapshot if isinstance(job_run.profile_snapshot, dict) else {}
+    hashes = snapshot.get("script_hashes")
+    return hashes if isinstance(hashes, dict) else None
+
+
+def _verify_script_unchanged(script_path, script_file: str, hashes: dict[str, str] | None) -> None:
+    """Raise before executing when the script file differs from the run's captured hash."""
+    import hashlib
+
+    expected = (hashes or {}).get(script_file)
+    if not expected:
+        return
+    try:
+        actual = hashlib.sha256(script_path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ValueError(f"Check script is unreadable: {script_file}: {exc}") from exc
+    if actual != expected:
+        raise ValueError(f"Check script changed during the run (sha256 mismatch): {script_file}")
+
+
 def _run_scap_profile_job(
     db: Session,
     job: Job,
@@ -80,6 +102,7 @@ def _run_scap_profile_job(
     requires_service = bool(audit_script) and _scripts_need_service_credentials(
         package_dir, [audit_script.script_file]
     )
+    script_hashes = _run_script_hashes(job_run)
 
     job_run_id = job_run.id
     raw_limit = _raw_output_limit()
@@ -94,23 +117,33 @@ def _run_scap_profile_job(
             raw_oscap = ""
             script_parsed: list[dict] = []
 
+            winrm_cred = next(
+                (item for item in linked_credentials(host) if item.credential_type == CredentialType.WINRM),
+                None,
+            )
             try:
                 username, password, private_key, key_passphrase, ssh_cred = _host_ssh_credentials(host)
             except ValueError as exc:
-                message = str(exc)
-                publish_job_log(job_run_id, f"ERROR [{host.name}]: {message}", level="error")
-                upsert_check_result(
-                    host_db,
-                    job_run_id=job_run_id,
-                    host_id=host.id,
-                    rule_tech_name="EXEC_ERROR",
-                    status=CheckStatus.ERROR,
-                    message=message,
-                )
-                host_db.commit()
-                return 1, [f"{host.name}: {message}"]
+                if winrm_cred is None:
+                    message = str(exc)
+                    publish_job_log(job_run_id, f"ERROR [{host.name}]: {message}", level="error")
+                    upsert_check_result(
+                        host_db,
+                        job_run_id=job_run_id,
+                        host_id=host.id,
+                        rule_tech_name="EXEC_ERROR",
+                        status=CheckStatus.ERROR,
+                        message=message,
+                    )
+                    host_db.commit()
+                    return 1, [f"{host.name}: {message}"]
+                username = winrm_cred.username or "Administrator"
+                password = _credential_secret(winrm_cred)
+                private_key = None
+                key_passphrase = None
+                ssh_cred = None
 
-            become = _become_kwargs(ssh_cred)
+            become = _become_kwargs(ssh_cred) if ssh_cred is not None else {}
             tailoring = None if mode == "oval" else _tailoring_file(db, job, profile, profile_id)
             publish_job_log(
                 job_run_id,
@@ -118,7 +151,21 @@ def _run_scap_profile_job(
                 + (f" (profile {profile_id})" if profile_id else ""),
             )
             try:
-                if mode == "oval":
+                if ssh_cred is None and winrm_cred is not None:
+                    from app.executors.oscap_exec import run_oscap_eval_over_winrm
+
+                    scap_outcomes, raw_oscap = run_oscap_eval_over_winrm(
+                        hostname=host.hostname.strip(),
+                        port=host.port,
+                        username=username,
+                        password=password or "",
+                        benchmark_path=benchmark_path,
+                        content_files=content_files,
+                        profile_id=profile_id,
+                        winrm_auth=getattr(winrm_cred, "winrm_auth", None),
+                        rule_ids=selected_scap_ids,
+                    )
+                elif mode == "oval":
                     scap_outcomes, raw_oscap = run_oval_eval_over_ssh(
                         hostname=host.hostname.strip(),
                         port=host.port,
@@ -166,6 +213,7 @@ def _run_scap_profile_job(
                 script_path = resolve_script_under_package(package_dir, audit_script.script_file)
                 rules = _load_interpreter_rules(host_db, audit_script)
                 try:
+                    _verify_script_unchanged(script_path, audit_script.script_file, script_hashes)
                     service_env = _service_env_for_profile(
                         host, profile, requires_service=requires_service
                     )
@@ -473,8 +521,11 @@ def _run_profile_job(
     requires_service = _scripts_need_service_credentials(
         package_dir, [script.script_file for script in scripts]
     )
+    script_hashes = _run_script_hashes(job_run)
     job_run_id = job_run.id
     raw_limit = _raw_output_limit()
+    # Raw output is stored once per (run, host) instead of per rule row (R&D 3.3.4).
+    raw_parts: list[str] = []
 
     def process_host(host: Host) -> tuple[int, list[str]]:
         with SessionLocal() as host_db:
@@ -517,6 +568,7 @@ def _run_profile_job(
                     rules = _load_interpreter_rules(host_db, script)
 
                     try:
+                        _verify_script_unchanged(script_path, script.script_file, script_hashes)
                         output = _execute_check(
                             host,
                             script_path,
@@ -544,7 +596,20 @@ def _run_profile_job(
                         host_results += 1
                         continue
 
-                    parsed_all = apply_interpreter_rules(output, rules)
+                    try:
+                        raw_parts.append(output)
+                        parsed_all = apply_interpreter_rules(output, rules, deadline_seconds=30)
+                    except InterpreterTimeoutError as exc:
+                        upsert_check_result(
+                            host_db,
+                            job_run_id=job_run_id,
+                            host_id=host.id,
+                            rule_tech_name="EXEC_ERROR",
+                            status=CheckStatus.ERROR,
+                            message=f"Regex parsing timed out: {exc}",
+                        )
+                        host_results += 1
+                        continue
                     parsed = _filter_rule_results(parsed_all, allowed)
                     if not parsed_all:
                         if allowed is not None:
@@ -570,13 +635,30 @@ def _run_profile_job(
                             rule_tech_name=item["tech_name"],
                             status=_safe_status(item["status"]),
                             message=item["message"],
-                            raw_output=output[:raw_limit],
                         )
                         host_results += 1
 
+                if raw_parts:
+                    from secaudit_core.models import CheckOutput
+                    combined = "\n".join(raw_parts)[:raw_limit]
+                    out = CheckOutput(job_run_id=job_run_id, host_id=host.id, output=combined)
+                    host_db.add(out)
+                    host_db.flush()
+                    host_db.execute(
+                        update(CheckResult)
+                        .where(
+                            CheckResult.job_run_id == job_run_id,
+                            CheckResult.host_id == host.id,
+                        )
+                        .values(output_id=out.id)
+                    )
                 host_db.commit()
                 return host_results, host_errors
             finally:
+                # Close the per-host SSH connection cache entry (R&D 3.3.2).
+                from app.executors.ssh import release_host_connections
+
+                release_host_connections()
                 if config_path is not None:
                     try:
                         config_path.unlink(missing_ok=True)
@@ -609,39 +691,58 @@ def _run_network_compliance_job(
     results_count = 0
     errors: list[str] = []
 
-    for host in hosts:
-        if _is_run_cancelled(db, job_run.id):
-            break
-        crashed = False
-        try:
-            ok, detail = host_tcp_ready(host)
-            if not ok:
-                skipped, _ = _skip_host_unreachable(job_run.id, host, detail)
-                results_count += skipped
-                continue
-            with hold_host_lock(settings, host.id, label=f"job_run:{job_run.id}") as acquired:
-                if not acquired:
-                    skipped, _ = _skip_host_busy(job_run.id, host)
-                    results_count += skipped
-                    continue
-                host_results, host_errors = _network_compliance_for_host(
-                    db,
-                    job=job,
-                    job_run=job_run,
-                    host=host,
-                    configs=configs,
-                    mode=mode,
-                    allowed=allowed,
-                )
-                results_count += host_results
-                errors.extend(host_errors)
-        except Exception:
-            crashed = True
-            raise
-        finally:
-            _note_host(job_run.id)(host, None, Exception("crashed") if crashed else None)
-
+    # Parallel per-host sessions (R&D 3.3.8): network jobs no longer walk hosts
+    # one by one. Each worker thread opens its own session and re-loads configs.
+    job_id = job.id
+    job_run_id = job_run.id
     db.commit()
+
+    def process_host(host: Host) -> tuple[int, list[str]]:
+        with SessionLocal() as host_db:
+            configs = list(
+                host_db.execute(
+                    select(NetworkDeviceConfig).where(NetworkDeviceConfig.job_id == job_id)
+                ).scalars().all()
+            )
+            fresh_job = host_db.get(Job, job_id)
+            fresh_run = host_db.get(JobRun, job_run_id)
+            crashed = False
+            try:
+                ok, detail = host_tcp_ready(host)
+                if not ok:
+                    skipped, _ = _skip_host_unreachable(job_run_id, host, detail)
+                    host_db.commit()
+                    return skipped, []
+                with hold_host_lock(settings, host.id, label=f"job_run:{job_run_id}") as acquired:
+                    if not acquired:
+                        skipped, _ = _skip_host_busy(job_run_id, host)
+                        host_db.commit()
+                        return skipped, []
+                    host_results, host_errors = _network_compliance_for_host(
+                        host_db,
+                        job=fresh_job,
+                        job_run=fresh_run,
+                        host=host,
+                        configs=configs,
+                        mode=mode,
+                        allowed=allowed,
+                    )
+                    host_db.commit()
+                    return host_results, host_errors
+            except Exception:
+                crashed = True
+                raise
+            finally:
+                _note_host(job_run_id)(host, None, Exception("crashed") if crashed else None)
+
+    host_results = run_hosts_parallel(
+        hosts,
+        settings.job_host_concurrency_for(len(hosts)),
+        process_host,
+        should_cancel=lambda: _is_run_cancelled(db, job_run.id),
+    )
+    results_count = sum(count for count, _ in host_results)
+    errors = [err for _, errs in host_results for err in errs]
     return results_count, errors
 
 
@@ -695,8 +796,12 @@ def _network_compliance_for_host(
                     key_passphrase=key_passphrase,
                     known_hosts_entry=host.ssh_known_hosts_entry,
                     vendor=vendor,
+                    transport=host.network_transport,
                 )
-                publish_job_log(job_run.id, f"Fetched running-config from {host.name} via Netmiko")
+                publish_job_log(
+                    job_run.id,
+                    f"Fetched running-config from {host.name} via {host.network_transport or 'cli'}",
+                )
                 last_error = None
                 break
             except Exception as exc:

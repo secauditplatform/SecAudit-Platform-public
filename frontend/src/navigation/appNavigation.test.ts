@@ -4,6 +4,7 @@ import {
   isNavItemActive,
   isOperationsPath,
   NAV_GROUPS,
+  ROUTE_BREADCRUMBS,
 } from "../navigation/appNavigation";
 
 describe("filterNavGroups", () => {
@@ -16,6 +17,8 @@ describe("filterNavGroups", () => {
     expect(ids).not.toContain("auditLogs");
     expect(ids).toContain("jobs");
     expect(ids).toContain("reports");
+    expect(ids).toContain("auditMap");
+    expect(ids).not.toContain("auditMapCoverage");
   });
 
   it("hides audit logs for operator without audit access", () => {
@@ -31,16 +34,60 @@ describe("filterNavGroups", () => {
     expect(ids).toContain("auditLogs");
   });
 
-  it("shows only overview and reports for auditor portal", () => {
+  it("places Audit Map in the Audit section, under AuditFlow", () => {
+    const audit = NAV_GROUPS.find((group) => group.id === "audit");
+    const ids = audit?.items.map((item) => item.id) ?? [];
+    expect(ids.indexOf("auditMap")).toBe(ids.indexOf("auditFlow") + 1);
+    expect(NAV_GROUPS.map((group) => group.id)).not.toContain("auditMap");
+  });
+
+  it("shows overview, audit map, and reports for auditor portal", () => {
     const groups = filterNavGroups(NAV_GROUPS, true, false, false, false);
     const ids = groups.flatMap((g) => g.items.map((i) => i.id));
     expect(ids).toContain("dashboard");
     expect(ids).toContain("overview");
+    expect(ids).toContain("auditMap");
+    expect(ids).not.toContain("auditMapCoverage");
     expect(ids).toContain("trends");
     expect(ids).toContain("reports");
-    expect(ids).not.toContain("waivers");
+    expect(ids).toContain("waivers");
     expect(ids).not.toContain("auditLogs");
     expect(ids).not.toContain("console");
+  });
+
+  it("exposes the AAG group without brief, search, or drafts", () => {
+    const aag = NAV_GROUPS.find((group) => group.id === "aag");
+    expect(aag?.items.map((item) => item.id)).toEqual([
+      "aagConnection",
+      "aagExplain",
+      "aagGenerate",
+      "aagRemediation",
+    ]);
+  });
+
+  it("restricts AAG connection and generation to admins", () => {
+    const groups = filterNavGroups(NAV_GROUPS, false, false, true, true);
+    const ids = groups.flatMap((g) => g.items.map((i) => i.id));
+    expect(ids).not.toContain("aagConnection");
+    expect(ids).not.toContain("aagGenerate");
+    expect(ids).toContain("aagExplain");
+    expect(ids).not.toContain("aagSearch");
+  });
+
+  it("shows only explain to the auditor portal", () => {
+    const groups = filterNavGroups(NAV_GROUPS, true, false, false, false);
+    const aag = groups.find((group) => group.id === "aag");
+    expect(aag?.items.map((item) => item.id)).toEqual(["aagExplain"]);
+  });
+
+  it("has AAG breadcrumbs under the AAG group", () => {
+    for (const path of [
+      "/aag/connection",
+      "/aag/explain",
+      "/aag/generate",
+    ]) {
+      expect(ROUTE_BREADCRUMBS[path]?.groupKey).toBe("nav.groups.aag");
+    }
   });
 });
 

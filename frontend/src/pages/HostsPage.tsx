@@ -1,4 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "../components/table-filters.css";
+import "./hosts-scan.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, type Host, type HostCriticality, type InventoryScan, type NetworkVendor } from "../api/client";
@@ -24,6 +26,7 @@ const NETWORK_VENDORS: NetworkVendor[] = [
 import { HostCredentialPopover } from "../components/HostCredentialPopover";
 import { HostHistoryPanel } from "../components/HostHistoryPanel";
 import { DirectoryDiscoveryPanel } from "../components/DirectoryDiscoveryPanel";
+import { InventoryConnectorsPanel } from "../components/InventoryConnectorsPanel";
 import { HostCsvImportPanel } from "../components/HostCsvImportPanel";
 import { HostSelectionToolbar } from "../components/HostSelectionToolbar";
 import { isUnixOsType } from "../components/OperationsTabs";
@@ -46,6 +49,8 @@ import { ObjectOwnerCell } from "../components/ObjectOwnerCell";
 import { useTableSort } from "../hooks/useTableSort";
 import { sliceOpsList } from "../utils/opsListLimit";
 import { hostCriticalityVariant } from "../utils/statusVariant";
+import { qk } from "../api/queryKeys";
+
 
 function useDebouncedValue<T>(value: T, delayMs: number): T {
   const [debounced, setDebounced] = useState(value);
@@ -142,8 +147,8 @@ function ScanTaskRow({
   const { t, dateLocale } = useTranslation();
   const queryClient = useQueryClient();
   const detail = useQuery({
-    queryKey: ["inventory-scan", scan.id],
-    queryFn: () => api.getInventoryScan(scan.id),
+    queryKey: qk.of("inventory-scan", scan.id),
+    queryFn: ({ signal }) => api.getInventoryScan(scan.id, signal),
     enabled: expanded,
     refetchInterval: (query) => {
       const status = query.state.data?.status;
@@ -153,7 +158,7 @@ function ScanTaskRow({
 
   useEffect(() => {
     if ((detail.data?.hosts_created ?? 0) > 0) {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
     }
   }, [detail.data?.hosts_created, queryClient]);
 
@@ -363,6 +368,7 @@ export function HostsPage() {
     zone: "",
     criticality: "" as HostCriticality | "",
     network_vendor: "" as NetworkVendor | "",
+    network_transport: "cli",
     os_family: "",
     credential_id: "" as number | "",
     is_active: true,
@@ -416,7 +422,7 @@ export function HostsPage() {
 
   const hostsOffset = (hostsPage - 1) * HOSTS_PAGE_SIZE;
   const hosts = useQuery({
-    queryKey: [
+    queryKey: qk.of(
       "hosts",
       hostsOffset,
       HOSTS_PAGE_SIZE,
@@ -426,7 +432,7 @@ export function HostsPage() {
       hostSiteFilter,
       hostEnvironmentFilter,
       hostCriticalityFilter,
-    ],
+    ),
     queryFn: () =>
       api.hosts({
         offset: hostsOffset,
@@ -440,11 +446,11 @@ export function HostsPage() {
       }),
   });
   const hostsTotal = hosts.data?.total ?? 0;
-  const credentials = useQuery({ queryKey: ["credentials"], queryFn: api.credentials });
-  const hostTagSuggestions = useQuery({ queryKey: ["host-tags"], queryFn: api.hostTags });
+  const credentials = useQuery({ queryKey: qk.of("credentials"), queryFn: api.credentials });
+  const hostTagSuggestions = useQuery({ queryKey: qk.of("host-tags"), queryFn: api.hostTags });
   const scans = useQuery({
-    queryKey: ["inventory-scans"],
-    queryFn: api.inventoryScans,
+    queryKey: qk.of("inventory-scans"),
+    queryFn: ({ signal }) => api.inventoryScans(signal),
     refetchInterval: (query) => {
       const hasActive = query.state.data?.some((s) => s.status === "pending" || s.status === "running");
       return hasActive ? 3000 : false;
@@ -483,6 +489,7 @@ export function HostsPage() {
         zone: host.zone ?? "",
         criticality: host.criticality ?? "",
         network_vendor: host.network_vendor ?? "",
+        network_transport: host.network_transport ?? "cli",
         os_family: host.os_family ?? "",
         credential_id: host.credential_id ?? "",
         is_active: host.is_active,
@@ -525,8 +532,8 @@ export function HostsPage() {
       return host;
     },
     onSuccess: (_host, { tags }) => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
-      queryClient.invalidateQueries({ queryKey: ["host-tags"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
+      queryClient.invalidateQueries({ queryKey: qk.of("host-tags") });
       setForm(emptyHostForm());
       toast.success(t("toast.hostCreated"));
       if (tags.length > 0) toast.success(t("hosts.tagsSaved"));
@@ -549,8 +556,8 @@ export function HostsPage() {
       return host;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
-      queryClient.invalidateQueries({ queryKey: ["host-tags"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
+      queryClient.invalidateQueries({ queryKey: qk.of("host-tags") });
       setEditingId(null);
       setForm(emptyHostForm());
       if (searchParams.has("edit")) {
@@ -564,7 +571,7 @@ export function HostsPage() {
   const bulkClassifyMutation = useMutation({
     mutationFn: api.bulkClassifyHosts,
     onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       setBulkSite("");
       setBulkEnvironment("");
       setBulkCriticality("");
@@ -580,7 +587,7 @@ export function HostsPage() {
   const bulkDeleteMutation = useMutation({
     mutationFn: api.bulkDeleteHosts,
     onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       setSelectedHostIds([]);
       if (result.deleted.length > 0) toast.success(t("toast.hostDeleted"));
       if (result.conflicts.length > 0) {
@@ -598,7 +605,7 @@ export function HostsPage() {
     mutationFn: ({ hostIds, credentialId }: { hostIds: number[]; credentialId: number }) =>
       Promise.allSettled(hostIds.map((id) => api.linkHostCredential(id, credentialId))),
     onSuccess: (results) => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       const failed = results.filter((r) => r.status === "rejected").length;
       const params = { count: results.length - failed, failed };
       if (failed > 0) toast.error(t("hosts.bulkBindDone", params));
@@ -612,7 +619,7 @@ export function HostsPage() {
     mutationFn: (hostIds: number[]) =>
       Promise.allSettled(hostIds.map((id) => api.updateHost(id, { clear_ssh_host_key: true }))),
     onSuccess: (results) => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       const failed = results.filter((r) => r.status === "rejected").length;
       const params = { count: results.length - failed, failed };
       if (failed > 0) toast.error(t("hosts.bulkClearDone", params));
@@ -624,7 +631,7 @@ export function HostsPage() {
   const deleteMutation = useMutation({
     mutationFn: api.deleteHost,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       toast.success(t("toast.hostDeleted"));
     },
     onError: (err) =>
@@ -636,7 +643,7 @@ export function HostsPage() {
   const scanFingerprintMutation = useMutation({
     mutationFn: api.scanHostSshFingerprint,
     onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       toast.success(t("hosts.sshFingerprintSaved", { fingerprint: result.fingerprint }));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -665,7 +672,7 @@ export function HostsPage() {
   const scanMutation = useMutation({
     mutationFn: api.startInventoryScan,
     onSuccess: (scan) => {
-      queryClient.invalidateQueries({ queryKey: ["inventory-scans"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("inventory-scans") });
       setExpandedScanId(scan.id);
       setScanHistoryCollapsed(false);
     },
@@ -673,13 +680,13 @@ export function HostsPage() {
 
   const stopScanMutation = useMutation({
     mutationFn: api.stopInventoryScan,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["inventory-scans"] }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: qk.of("inventory-scans") }),
   });
 
   const deleteScanMutation = useMutation({
     mutationFn: api.deleteInventoryScan,
     onSuccess: (_data, scanId) => {
-      queryClient.invalidateQueries({ queryKey: ["inventory-scans"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("inventory-scans") });
       if (expandedScanId === scanId) {
         setExpandedScanId(null);
       }
@@ -805,7 +812,6 @@ export function HostsPage() {
     setHostSiteFilter("all");
     setHostEnvironmentFilter("all");
     setHostCriticalityFilter("all");
-    setHostListExpanded(false);
   };
 
   const handleStopScan = async (id: number, target: string) => {
@@ -867,222 +873,14 @@ export function HostsPage() {
     <>
       <PageHeader title={t("hosts.title")} description={t("hosts.description")} />
 
+      {historyHost ? (
+        <HostHistoryPanel
+          hostId={historyHost.id}
+          hostName={historyHost.name}
+          onClose={() => setHistoryHost(null)}
+        />
+      ) : null}
       {canOperate ? (
-        <>
-          <Panel title={t("hosts.inventoryTitle")}>
-        <div className="pf-form pf-form--wide">
-          <div className="pf-form__row">
-            <div className="pf-form__group">
-              <label htmlFor="scan-target">{t("hosts.scanTarget")}</label>
-              <input
-                id="scan-target"
-                className="pf-input"
-                value={scanTarget}
-                onChange={(e) => setScanTarget(e.target.value)}
-                placeholder="192.168.1.0/24"
-              />
-              <p className="pf-form__hint">{t("hosts.scanTargetHint")}</p>
-              {detectTargetType(scanTarget) === "ipv6prefix" ? (
-                <div className="pf-alert pf-alert--error">{t("hosts.ipv6PrefixRejected")}</div>
-              ) : null}
-            </div>
-            <div className="pf-form__group">
-              <label htmlFor="scan-method">{t("hosts.scanMethod")}</label>
-              <select
-                id="scan-method"
-                className="pf-select"
-                value={scanMethod}
-                onChange={(e) => setScanMethod(e.target.value === "snmp" ? "snmp" : "nmap")}
-              >
-                <option value="nmap">{t("hosts.scanMethodNmap")}</option>
-                <option value="snmp">{t("hosts.scanMethodSnmp")}</option>
-              </select>
-            </div>
-            {scanMethod === "nmap" ? (
-              <div className="pf-form__group">
-                <label htmlFor="scan-nmap-flags">{t("hosts.scanNmapFlags")}</label>
-                <input
-                  id="scan-nmap-flags"
-                  className="pf-input"
-                  value={scanNmapFlags}
-                  onChange={(e) => setScanNmapFlags(e.target.value)}
-                  placeholder="-sT -p 22,80,443"
-                />
-                <p className="pf-form__hint">{t("hosts.scanNmapFlagsHint")}</p>
-              </div>
-            ) : (
-              <>
-                <div className="pf-form__group">
-                  <label htmlFor="scan-snmp-credential">{t("hosts.scanSnmpCredential")}</label>
-                  <select
-                    id="scan-snmp-credential"
-                    className="pf-select"
-                    value={scanCredentialId}
-                    onChange={(e) => setScanCredentialId(e.target.value ? Number(e.target.value) : "")}
-                  >
-                    <option value="">{t("hosts.scanSnmpCredentialEmpty")}</option>
-                    {(credentials.data ?? [])
-                      .filter((cred) => cred.credential_type === "snmp_v2c" || cred.credential_type === "snmp_v3")
-                      .map((cred) => (
-                        <option key={cred.id} value={cred.id}>
-                          {cred.name}
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div className="pf-form__group">
-                  <label htmlFor="scan-snmp-port">{t("hosts.scanSnmpPort")}</label>
-                  <input
-                    id="scan-snmp-port"
-                    className="pf-input"
-                    value={scanSnmpPort}
-                    onChange={(e) => setScanSnmpPort(e.target.value)}
-                    inputMode="numeric"
-                  />
-                  <p className="pf-form__hint">{t("hosts.scanSnmpHint")}</p>
-                </div>
-              </>
-            )}
-          </div>
-          <div className="pf-form__actions">
-            <Button
-              onClick={() => {
-                if (detectTargetType(scanTarget) === "ipv6prefix") {
-                  toast.error(t("hosts.ipv6PrefixRejected"));
-                  return;
-                }
-                scanMutation.mutate(
-                  scanMethod === "snmp"
-                    ? {
-                        target: scanTarget.trim(),
-                        method: "snmp",
-                        credential_id: Number(scanCredentialId),
-                        ...(scanSnmpPort.trim() && scanSnmpPort.trim() !== "161"
-                          ? { snmp_port: Number(scanSnmpPort) }
-                          : {}),
-                      }
-                    : {
-                        target: scanTarget.trim(),
-                        method: "nmap",
-                        ...(scanNmapFlags.trim() ? { nmap_flags: scanNmapFlags.trim() } : {}),
-                      },
-                );
-              }}
-              disabled={
-                !canDiscover ||
-                !scanTarget.trim() ||
-                detectTargetType(scanTarget) === "ipv6prefix" ||
-                scanMutation.isPending ||
-                (scanMethod === "snmp" && scanCredentialId === "")
-              }
-              title={!canDiscover ? t("common.demoActionDisabled") : undefined}
-            >
-              {t("hosts.scanStart")}
-            </Button>
-          </div>
-          {scanMutation.isError && (
-            <div className="pf-alert pf-alert--error">
-              {(scanMutation.error as Error).message}
-            </div>
-          )}
-        </div>
-      </Panel>
-
-      <Panel
-        title={t("hosts.scanHistory")}
-        noPadding
-        collapsed={scanHistoryCollapsed}
-        onCollapsedChange={setScanHistoryCollapsed}
-      >
-        {scans.isLoading ? (
-          <Spinner />
-        ) : scans.data?.length === 0 ? (
-          <EmptyState title={t("hosts.scanEmpty")} description={t("hosts.scanEmptyDesc")} />
-        ) : (
-          <>
-            <div className="pf-filters">
-              <div className="pf-filters__grid pf-filters__grid--scans">
-                <div className="pf-filters__group">
-                  <label htmlFor="scan-filter-search">{t("hosts.scanListSearchLabel")}</label>
-                  <input
-                    id="scan-filter-search"
-                    className="pf-input"
-                    value={scanSearch}
-                    onChange={(e) => setScanSearch(e.target.value)}
-                    placeholder={t("hosts.scanListSearch")}
-                  />
-                </div>
-                <div className="pf-filters__group">
-                  <label htmlFor="scan-filter-status">{t("hosts.scanListStatusFilter")}</label>
-                  <select
-                    id="scan-filter-status"
-                    className="pf-select"
-                    value={scanStatusFilter}
-                    onChange={(e) => setScanStatusFilter(e.target.value as ScanStatusFilter)}
-                  >
-                    {SCAN_STATUS_OPTIONS.map((status) => (
-                      <option key={status} value={status}>
-                        {status === "all" ? t("hosts.scanListStatusAll") : status}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="pf-filters__footer">
-                <p className="pf-filters__summary">
-                  {hasActiveScanFilters
-                    ? t("profiles.filterResultsActive", {
-                        count: filteredScans.length,
-                        total: scans.data?.length ?? 0,
-                      })
-                    : t("profiles.filterShown", {
-                        count: filteredScans.length,
-                        total: scans.data?.length ?? 0,
-                      })}
-                </p>
-                {hasActiveScanFilters ? (
-                  <Button variant="secondary" className="pf-btn--sm" type="button" onClick={clearScanFilters}>
-                    {t("profiles.clearFilters")}
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-            {filteredScans.length === 0 ? (
-              <EmptyState title={t("jobs.noFilterResults")} description={t("jobs.noFilterResultsDesc")} />
-            ) : (
-              <>
-                <div className="pf-scan-list">
-                  {visibleScans.map((scan) => (
-                    <ScanTaskRow
-                      key={scan.id}
-                      scan={scan}
-                      expanded={expandedScanId === scan.id}
-                      onToggle={() => setExpandedScanId(expandedScanId === scan.id ? null : scan.id)}
-                      onStop={() => handleStopScan(scan.id, scan.target)}
-                      onDelete={() => handleDeleteScan(scan.id)}
-                      hostNameById={hostNameById}
-                      onEditHost={canOperate ? startEditById : undefined}
-                      stopPending={stopScanMutation.isPending}
-                      deletePending={deleteScanMutation.isPending}
-                    />
-                  ))}
-                </div>
-                <OpsListExpandFooter
-                  shown={visibleScans.length}
-                  total={filteredScans.length}
-                  expanded={scanListExpanded}
-                  onToggle={() => setScanListExpanded((value) => !value)}
-                />
-              </>
-            )}
-          </>
-        )}
-      </Panel>
-
-      <DirectoryDiscoveryPanel canExecute={canDiscover} />
-
-      {canOperate ? <HostCsvImportPanel canExecute={canDiscover} /> : null}
-
       <div ref={hostFormPanelRef}>
       <Panel title={isEditing ? t("hosts.editTitle", { name: form.name }) : t("hosts.addHost")}>
         <div className="pf-form pf-form--wide">
@@ -1158,6 +956,22 @@ export function HostsPage() {
                       {vendor}
                     </option>
                   ))}
+                </select>
+              </div>
+            ) : null}
+            {form.os_type === "network" ? (
+              <div className="pf-form__group">
+                <label htmlFor="host-network-transport">{t("hosts.networkTransport")}</label>
+                <select
+                  id="host-network-transport"
+                  className="pf-select"
+                  value={form.network_transport}
+                  onChange={(e) => setForm({ ...form, network_transport: e.target.value })}
+                >
+                  <option value="cli">{t("hosts.networkTransportCli")}</option>
+                  <option value="netconf">{t("hosts.networkTransportNetconf")}</option>
+                  <option value="restconf">{t("hosts.networkTransportRestconf")}</option>
+                  <option value="rest">{t("hosts.networkTransportRest")}</option>
                 </select>
               </div>
             ) : null}
@@ -1302,6 +1116,7 @@ export function HostsPage() {
                         zone: form.zone.trim() || null,
                         criticality: form.criticality || null,
                         network_vendor: form.os_type === "network" ? form.network_vendor || null : null,
+                        network_transport: form.os_type === "network" ? form.network_transport || "cli" : null,
                         os_family: form.os_type === "network" ? form.os_family.trim() || null : null,
                         credential_id: form.credential_id === "" ? null : form.credential_id,
                         is_active: form.is_active,
@@ -1331,6 +1146,7 @@ export function HostsPage() {
                       zone: form.zone.trim() || null,
                       criticality: form.criticality || null,
                       network_vendor: form.os_type === "network" ? form.network_vendor || null : null,
+                      network_transport: form.os_type === "network" ? form.network_transport || "cli" : null,
                       os_family: form.os_type === "network" ? form.os_family.trim() || null : null,
                       credential_id: form.credential_id === "" ? undefined : form.credential_id,
                       is_active: true,
@@ -1353,16 +1169,8 @@ export function HostsPage() {
         </div>
       </Panel>
       </div>
-        </>
       ) : null}
 
-      {historyHost ? (
-        <HostHistoryPanel
-          hostId={historyHost.id}
-          hostName={historyHost.name}
-          onClose={() => setHistoryHost(null)}
-        />
-      ) : null}
       <Panel title={t("hosts.list")} noPadding>
         {hosts.isLoading ? (
           <Spinner />
@@ -1818,8 +1626,20 @@ export function HostsPage() {
                         )}
                       </td>
                       <td>
-                        <Badge variant={host.is_active ? "success" : "danger"}>
-                          {host.is_active ? t("common.active") : t("common.inactive")}
+                        <Badge
+                          variant={
+                            host.power_state === "powered_off"
+                              ? "warning"
+                              : host.is_active
+                                ? "success"
+                                : "danger"
+                          }
+                        >
+                          {host.power_state === "powered_off"
+                            ? t("hosts.poweredOff")
+                            : host.is_active
+                              ? t("common.active")
+                              : t("common.inactive")}
                         </Badge>
                       </td>
                       {canSeeObjectOwners ? (
@@ -1893,6 +1713,228 @@ export function HostsPage() {
           </>
         )}
       </Panel>
+
+      {canOperate ? (
+        <>
+          <Panel title={t("hosts.inventoryTitle")}>
+        <div className="pf-form pf-form--wide">
+          <div className="pf-form__row">
+            <div className="pf-form__group">
+              <label htmlFor="scan-target">{t("hosts.scanTarget")}</label>
+              <input
+                id="scan-target"
+                className="pf-input"
+                value={scanTarget}
+                onChange={(e) => setScanTarget(e.target.value)}
+                placeholder="192.168.1.0/24"
+              />
+              <p className="pf-form__hint">{t("hosts.scanTargetHint")}</p>
+              {detectTargetType(scanTarget) === "ipv6prefix" ? (
+                <div className="pf-alert pf-alert--error">{t("hosts.ipv6PrefixRejected")}</div>
+              ) : null}
+            </div>
+            <div className="pf-form__group">
+              <label htmlFor="scan-method">{t("hosts.scanMethod")}</label>
+              <select
+                id="scan-method"
+                className="pf-select"
+                value={scanMethod}
+                onChange={(e) => setScanMethod(e.target.value === "snmp" ? "snmp" : "nmap")}
+              >
+                <option value="nmap">{t("hosts.scanMethodNmap")}</option>
+                <option value="snmp">{t("hosts.scanMethodSnmp")}</option>
+              </select>
+            </div>
+            {scanMethod === "nmap" ? (
+              <div className="pf-form__group">
+                <label htmlFor="scan-nmap-flags">{t("hosts.scanNmapFlags")}</label>
+                <input
+                  id="scan-nmap-flags"
+                  className="pf-input"
+                  value={scanNmapFlags}
+                  onChange={(e) => setScanNmapFlags(e.target.value)}
+                  placeholder="-sT -p 22,80,443"
+                />
+                <p className="pf-form__hint">{t("hosts.scanNmapFlagsHint")}</p>
+              </div>
+            ) : (
+              <>
+                <div className="pf-form__group">
+                  <label htmlFor="scan-snmp-credential">{t("hosts.scanSnmpCredential")}</label>
+                  <select
+                    id="scan-snmp-credential"
+                    className="pf-select"
+                    value={scanCredentialId}
+                    onChange={(e) => setScanCredentialId(e.target.value ? Number(e.target.value) : "")}
+                  >
+                    <option value="">{t("hosts.scanSnmpCredentialEmpty")}</option>
+                    {(credentials.data ?? [])
+                      .filter((cred) => cred.credential_type === "snmp_v2c" || cred.credential_type === "snmp_v3")
+                      .map((cred) => (
+                        <option key={cred.id} value={cred.id}>
+                          {cred.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="pf-form__group">
+                  <label htmlFor="scan-snmp-port">{t("hosts.scanSnmpPort")}</label>
+                  <input
+                    id="scan-snmp-port"
+                    className="pf-input"
+                    value={scanSnmpPort}
+                    onChange={(e) => setScanSnmpPort(e.target.value)}
+                    inputMode="numeric"
+                  />
+                  <p className="pf-form__hint">{t("hosts.scanSnmpHint")}</p>
+                </div>
+              </>
+            )}
+          </div>
+          <div className="pf-form__actions">
+            <Button
+              onClick={() => {
+                if (detectTargetType(scanTarget) === "ipv6prefix") {
+                  toast.error(t("hosts.ipv6PrefixRejected"));
+                  return;
+                }
+                scanMutation.mutate(
+                  scanMethod === "snmp"
+                    ? {
+                        target: scanTarget.trim(),
+                        method: "snmp",
+                        credential_id: Number(scanCredentialId),
+                        ...(scanSnmpPort.trim() && scanSnmpPort.trim() !== "161"
+                          ? { snmp_port: Number(scanSnmpPort) }
+                          : {}),
+                      }
+                    : {
+                        target: scanTarget.trim(),
+                        method: "nmap",
+                        ...(scanNmapFlags.trim() ? { nmap_flags: scanNmapFlags.trim() } : {}),
+                      },
+                );
+              }}
+              disabled={
+                !canDiscover ||
+                !scanTarget.trim() ||
+                detectTargetType(scanTarget) === "ipv6prefix" ||
+                scanMutation.isPending ||
+                (scanMethod === "snmp" && scanCredentialId === "")
+              }
+              title={!canDiscover ? t("common.demoActionDisabled") : undefined}
+            >
+              {t("hosts.scanStart")}
+            </Button>
+          </div>
+          {scanMutation.isError && (
+            <div className="pf-alert pf-alert--error">
+              {(scanMutation.error as Error).message}
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      <Panel
+        title={t("hosts.scanHistory")}
+        noPadding
+        collapsed={scanHistoryCollapsed}
+        onCollapsedChange={setScanHistoryCollapsed}
+      >
+        {scans.isLoading ? (
+          <Spinner />
+        ) : scans.data?.length === 0 ? (
+          <EmptyState title={t("hosts.scanEmpty")} description={t("hosts.scanEmptyDesc")} />
+        ) : (
+          <>
+            <div className="pf-filters">
+              <div className="pf-filters__grid pf-filters__grid--scans">
+                <div className="pf-filters__group">
+                  <label htmlFor="scan-filter-search">{t("hosts.scanListSearchLabel")}</label>
+                  <input
+                    id="scan-filter-search"
+                    className="pf-input"
+                    value={scanSearch}
+                    onChange={(e) => setScanSearch(e.target.value)}
+                    placeholder={t("hosts.scanListSearch")}
+                  />
+                </div>
+                <div className="pf-filters__group">
+                  <label htmlFor="scan-filter-status">{t("hosts.scanListStatusFilter")}</label>
+                  <select
+                    id="scan-filter-status"
+                    className="pf-select"
+                    value={scanStatusFilter}
+                    onChange={(e) => setScanStatusFilter(e.target.value as ScanStatusFilter)}
+                  >
+                    {SCAN_STATUS_OPTIONS.map((status) => (
+                      <option key={status} value={status}>
+                        {status === "all" ? t("hosts.scanListStatusAll") : status}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="pf-filters__footer">
+                <p className="pf-filters__summary">
+                  {hasActiveScanFilters
+                    ? t("profiles.filterResultsActive", {
+                        count: filteredScans.length,
+                        total: scans.data?.length ?? 0,
+                      })
+                    : t("profiles.filterShown", {
+                        count: filteredScans.length,
+                        total: scans.data?.length ?? 0,
+                      })}
+                </p>
+                {hasActiveScanFilters ? (
+                  <Button variant="secondary" className="pf-btn--sm" type="button" onClick={clearScanFilters}>
+                    {t("profiles.clearFilters")}
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+            {filteredScans.length === 0 ? (
+              <EmptyState title={t("jobs.noFilterResults")} description={t("jobs.noFilterResultsDesc")} />
+            ) : (
+              <>
+                <div className="pf-scan-list">
+                  {visibleScans.map((scan) => (
+                    <ScanTaskRow
+                      key={scan.id}
+                      scan={scan}
+                      expanded={expandedScanId === scan.id}
+                      onToggle={() => setExpandedScanId(expandedScanId === scan.id ? null : scan.id)}
+                      onStop={() => handleStopScan(scan.id, scan.target)}
+                      onDelete={() => handleDeleteScan(scan.id)}
+                      hostNameById={hostNameById}
+                      onEditHost={canOperate ? startEditById : undefined}
+                      stopPending={stopScanMutation.isPending}
+                      deletePending={deleteScanMutation.isPending}
+                    />
+                  ))}
+                </div>
+                <OpsListExpandFooter
+                  shown={visibleScans.length}
+                  total={filteredScans.length}
+                  expanded={scanListExpanded}
+                  onToggle={() => setScanListExpanded((value) => !value)}
+                />
+              </>
+            )}
+          </>
+        )}
+      </Panel>
+
+      <DirectoryDiscoveryPanel canExecute={canDiscover} />
+
+      <InventoryConnectorsPanel canExecute={canDiscover} />
+
+      {canOperate ? <HostCsvImportPanel canExecute={canDiscover} /> : null}
+
+        </>
+      ) : null}
+
     </>
   );
 }

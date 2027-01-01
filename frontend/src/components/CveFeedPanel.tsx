@@ -14,6 +14,8 @@ import { Button } from "./ui/Button";
 import { useConfirm } from "./ui/ConfirmDialog";
 import { Panel } from "./ui/Panel";
 import { useToast } from "./ui/Toast";
+import { qk } from "../api/queryKeys";
+
 
 const CVE_ID_RE = /^CVE-\d{4}-\d{4,}$/i;
 
@@ -122,13 +124,13 @@ export function CveFeedPanel() {
   const formOpen = adding || editingId != null;
 
   const status = useQuery({
-    queryKey: ["cve-feed"],
+    queryKey: qk.of("cve-feed"),
     queryFn: api.cveFeedStatus,
     enabled: isAdmin,
   });
 
   const profilesQuery = useQuery({
-    queryKey: ["profiles"],
+    queryKey: qk.of("profiles"),
     queryFn: () => api.profiles(),
     enabled: isAdmin && formOpen,
     staleTime: 120_000,
@@ -136,7 +138,7 @@ export function CveFeedPanel() {
   const profileList = profilesQuery.data ?? [];
   const rulesQueries = useQueries({
     queries: profileList.map((profile) => ({
-      queryKey: ["profile-rules", profile.id],
+      queryKey: qk.of("profile-rules", profile.id),
       queryFn: () => api.getProfileRules(profile.id),
       enabled: isAdmin && formOpen,
       staleTime: 120_000,
@@ -145,7 +147,7 @@ export function CveFeedPanel() {
 
   const applyStatus = (next: CveFeedStatus, message: string) => {
     queryClient.setQueryData(["cve-feed"], next);
-    queryClient.invalidateQueries({ queryKey: ["run-detail"] });
+    queryClient.invalidateQueries({ queryKey: qk.of("run-detail") });
     setAdding(false);
     setEditingId(null);
     setDraft(emptyDraft());

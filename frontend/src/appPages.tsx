@@ -1,7 +1,7 @@
 import { lazy, type ComponentType } from "react";
 
-function lazyPage(load: () => Promise<Record<string, ComponentType<any>>>, name: string) {
-  return lazy(() => load().then((mod) => ({ default: mod[name] })));
+function lazyPage(load: () => Promise<Record<string, unknown>>, name: string) {
+  return lazy(() => load().then((mod) => ({ default: mod[name] as ComponentType })));
 }
 
 export const DashboardPage = lazyPage(() => import("./pages/DashboardPage"), "DashboardPage");
@@ -31,3 +31,4 @@ const aagPages = () => import("./pages/aag/AagPages");
 export const AagConnectionPage = lazyPage(aagPages, "AagConnectionPage");
 export const AagExplainPage = lazyPage(aagPages, "AagExplainPage");
 export const AagGeneratePage = lazyPage(aagPages, "AagGeneratePage");
+export const AagRemediationPage = lazyPage(aagPages, "AagRemediationPage");

@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 import { api } from "../api/client";
 import { useTranslation } from "../i18n/I18nProvider";
 import { IconBell } from "./ui/Icons";
+import { qk } from "../api/queryKeys";
 
 type PopBox = { top: number; right: number; width: number; caret: number };
 
@@ -35,8 +36,8 @@ export function InboxBell() {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const inbox = useQuery({
-    queryKey: ["inbox"],
-    queryFn: () => api.inbox(),
+    queryKey: qk.of("inbox"),
+    queryFn: ({ signal }) => api.inbox(signal),
     refetchInterval: 30000,
   });
   const unread = inbox.data?.unread ?? 0;
@@ -66,7 +67,7 @@ export function InboxBell() {
     setOpen(false);
     if (!read) {
       await api.markInboxRead(id);
-      void queryClient.invalidateQueries({ queryKey: ["inbox"] });
+      void queryClient.invalidateQueries({ queryKey: qk.of("inbox") });
     }
     navigate(href);
   };
@@ -102,7 +103,7 @@ export function InboxBell() {
                         type="button"
                         className="pf-inbox__clear"
                         onClick={() => {
-                          void api.clearInbox().then(() => queryClient.invalidateQueries({ queryKey: ["inbox"] }));
+                          void api.clearInbox().then(() => queryClient.invalidateQueries({ queryKey: qk.of("inbox") }));
                         }}
                       >
                         {t("inbox.clear")}
@@ -113,7 +114,7 @@ export function InboxBell() {
                         type="button"
                         className="pf-inbox__mark"
                         onClick={() => {
-                          void api.markInboxReadAll().then(() => queryClient.invalidateQueries({ queryKey: ["inbox"] }));
+                          void api.markInboxReadAll().then(() => queryClient.invalidateQueries({ queryKey: qk.of("inbox") }));
                         }}
                       >
                         {t("inbox.markAll")}

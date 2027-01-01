@@ -10,6 +10,7 @@ import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { useAuth } from "../auth/AuthProvider";
 import { ObjectOwnerCell } from "./ObjectOwnerCell";
+import { qk } from "../api/queryKeys";
 import {
   buildCronExpression,
   DEFAULT_SCHEDULE,
@@ -140,11 +141,11 @@ export function AuditFlowTemplatesPanel({
   const [editForm, setEditForm] = useState<SaveDraft>(emptySave());
 
   const templates = useQuery({
-    queryKey: ["audit-flow-templates"],
+    queryKey: qk.of("audit-flow-templates"),
     queryFn: api.listAuditFlowTemplates,
   });
   const tagsQuery = useQuery({
-    queryKey: ["host-tags"],
+    queryKey: qk.of("host-tags"),
     queryFn: api.hostTags,
     enabled: canManage,
   });
@@ -152,7 +153,7 @@ export function AuditFlowTemplatesPanel({
   const createMutation = useMutation({
     mutationFn: api.createAuditFlowTemplate,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["audit-flow-templates"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("audit-flow-templates") });
       setSaveForm(emptySave());
       setShowSave(false);
       toast.success(t("toast.auditFlowTemplateCreated"));
@@ -177,7 +178,7 @@ export function AuditFlowTemplatesPanel({
       };
     }) => api.updateAuditFlowTemplate(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["audit-flow-templates"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("audit-flow-templates") });
       setEditingId(null);
       setEditForm(emptySave());
       toast.success(t("toast.auditFlowTemplateUpdated"));
@@ -188,7 +189,7 @@ export function AuditFlowTemplatesPanel({
   const deleteMutation = useMutation({
     mutationFn: api.deleteAuditFlowTemplate,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["audit-flow-templates"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("audit-flow-templates") });
       if (editingId != null) {
         setEditingId(null);
         setEditForm(emptySave());
@@ -201,7 +202,7 @@ export function AuditFlowTemplatesPanel({
   const runMutation = useMutation({
     mutationFn: api.runAuditFlowTemplate,
     onSuccess: (run) => {
-      queryClient.invalidateQueries({ queryKey: ["audit-flow-runs"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("audit-flow-runs") });
       toast.success(t("toast.auditFlowTemplateRun"));
       onRunStarted?.(run);
     },

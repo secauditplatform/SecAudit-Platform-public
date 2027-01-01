@@ -9,6 +9,27 @@ from app.models import Host, Job, JobScope, UserRole
 from secaudit_core.models import AuditLog, TaskOutbox
 from app.schemas import JobCreate
 from app.services import audit_log as audit_log_service
+from secaudit_core.enums import NotificationEventType
+
+
+class _SiemResult:
+    def scalars(self):
+        return self
+
+    def all(self):
+        return [
+            type(
+                "Channel",
+                (),
+                {
+                    "owner_sub": None,
+                    "events": [
+                        NotificationEventType.AUDIT_EVENT.value,
+                        NotificationEventType.AUDIT_FAILED.value,
+                    ],
+                },
+            )()
+        ]
 
 
 @pytest.mark.asyncio
@@ -26,6 +47,9 @@ async def test_log_audit_event_uses_request_session(monkeypatch):
             for index, row in enumerate(self.saved, start=1):
                 if row.id is None:
                     row.id = index
+
+        async def execute(self, _stmt):
+            return _SiemResult()
 
     db = _Db()
     request = type("Req", (), {"headers": {"user-agent": "pytest"}, "client": None})()
@@ -70,6 +94,9 @@ async def test_log_audit_event_commits_with_local_user_context(monkeypatch):
         async def commit(self):
             self.committed = True
 
+        async def execute(self, _stmt):
+            return _SiemResult()
+
     session = _AuditSession()
     monkeypatch.setattr(audit_log_service, "async_session", lambda: session)
 
@@ -109,6 +136,9 @@ async def test_log_audit_event_supports_sso_user_without_username(monkeypatch):
             for index, row in enumerate(self.saved, start=1):
                 if row.id is None:
                     row.id = index
+
+        async def execute(self, _stmt):
+            return _SiemResult()
 
         async def commit(self):
             return None
@@ -178,11 +208,21 @@ async def test_audit_overview_timeline_query_uses_single_day_bucket(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_audit_log_list_authz_checker():
-    checker = require_roles(UserRole.AUDITOR, UserRole.OPERATOR, UserRole.ADMIN)
+    from app.api.v1.routers.audit_logs import _AUDIT_READ_ROLES
+
+    checker = require_roles(*_AUDIT_READ_ROLES)
     with pytest.raises(Exception):
-        await checker(AuthUser(sub="u:1", username="viewer", roles=[UserRole.OPERATOR.value]))
+        await checker(AuthUser(sub="u:1", username="guest", roles=["guest"]))
+    allowed_operator = await checker(
+        AuthUser(sub="u:1", username="operator", roles=[UserRole.OPERATOR.value])
+    )
+    assert allowed_operator.username == "operator"
     allowed = await checker(AuthUser(sub="u:1", username="auditor", roles=[UserRole.AUDITOR.value]))
     assert allowed.username == "auditor"
+    approver = await checker(
+        AuthUser(sub="u:1", username="approver", roles=[UserRole.SECURITY_APPROVER.value])
+    )
+    assert approver.username == "approver"
 
 
 @pytest.mark.asyncio

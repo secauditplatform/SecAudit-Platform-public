@@ -1,38 +1,7 @@
-import ipaddress
-import json
 from datetime import datetime
 from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
-
-from app.models import (
-    CategoryType,
-    CheckStatus,
-    CredentialType,
-    DeadLetterStatus,
-    ExecutionType,
-    JobScope,
-    JobStatus,
-    NetworkCheckMode,
-    NetworkVendor,
-    NotificationChannelType,
-    NotificationEventType,
-    ScriptKind,
-    ScheduledReportDelivery,
-    ScheduledReportFormat,
-    UserRole,
-    WaiverStatus,
-)
-
-from secaudit_core.aag_client import AAG_MAX_TIMEOUT_SECONDS
-from secaudit_core.cron import validate_cron_expression
-from secaudit_core.directory_discovery import (
-    DIRECTORY_IMPORT_LIMIT_MAX,
-    normalize_ou_field_map,
-    validate_computer_filter,
-)
-from secaudit_core.maintenance_windows import validate_hhmm, validate_tz
-from secaudit_core.sensitive_data import reject_secret_config
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 T = TypeVar("T")
 
@@ -65,7 +34,7 @@ class AuditLogRead(BaseModel):
     resource_type: str
     resource_id: str | None = None
     resource_name: str | None = None
-    outcome: Literal["success", "failed"]
+    outcome: Literal["success", "failed", "skipped"]
     ip_address: str | None = None
     user_agent: str | None = None
     metadata_json: dict | None = None
@@ -112,7 +81,7 @@ class SearchResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str
     app_name: str
-    version: str = "2.2.0"
+    version: str = "2.3.0"
 
 
 class ComponentHealth(BaseModel):
@@ -123,7 +92,7 @@ class ComponentHealth(BaseModel):
 class ReadinessResponse(BaseModel):
     status: Literal["ok", "error"]
     app_name: str
-    version: str = "2.2.0"
+    version: str = "2.3.0"
     components: dict[str, ComponentHealth]
 
 

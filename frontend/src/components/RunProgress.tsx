@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, type JobRun } from "../api/client";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 export function RunProgress({ run, interactive = true }: { run: JobRun; interactive?: boolean }) {
   const { t } = useTranslation();
@@ -9,8 +10,8 @@ export function RunProgress({ run, interactive = true }: { run: JobRun; interact
   const total = run.hosts_total ?? 0;
   const active = run.status === "running" || run.status === "pending";
   const hosts = useQuery({
-    queryKey: ["run-hosts", run.id],
-    queryFn: () => api.runHosts(run.id),
+    queryKey: qk.of("run-hosts", run.id),
+    queryFn: ({ signal }) => api.runHosts(run.id, signal),
     enabled: open && total > 0,
     refetchInterval: open && run.status === "running" ? 3000 : false,
   });

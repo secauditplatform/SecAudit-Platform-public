@@ -31,6 +31,7 @@ validate_production_secrets_backend(
     vault_token=settings.vault_token,
     vault_token_file=settings.vault_token_file,
     aws_kms_key_id=settings.aws_kms_key_id,
+    secrets_key=settings.secrets_key,
 )
 
 celery_app = create_celery_app(
@@ -42,6 +43,7 @@ celery_app = create_celery_app(
         "app.tasks.maintenance",
         "app.tasks.inventory",
         "app.tasks.directory",
+        "app.tasks.inventory_sources",
         "app.tasks.aag",
         "app.tasks.audit_flow",
         "app.tasks.preflight",
@@ -72,6 +74,7 @@ celery_app.conf.update(
         "app.tasks.remediation.*": {"queue": "remediation"},
         "app.tasks.inventory.*": {"queue": "inventory"},
         "app.tasks.directory.*": {"queue": "inventory"},
+        "app.tasks.inventory_sources.*": {"queue": "inventory"},
         "app.tasks.aag.*": {"queue": "aag"},
         "app.tasks.audit_flow.*": {"queue": "inventory"},
         "app.tasks.preflight.*": {"queue": "inventory"},
@@ -92,6 +95,11 @@ celery_app.conf.update(
         },
         "run-scheduled-directory-sources": {
             "task": "app.tasks.directory.run_scheduled_directory_sources",
+            "schedule": 60.0,
+            "options": {"queue": "inventory"},
+        },
+        "run-scheduled-inventory-sources": {
+            "task": "app.tasks.inventory_sources.run_scheduled_inventory_sources",
             "schedule": 60.0,
             "options": {"queue": "inventory"},
         },

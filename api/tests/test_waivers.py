@@ -1,9 +1,13 @@
-"""Compliance waiver matching, scoring, and expiry."""
+"""Compliance waiver matching, scoring, expiry, and bulk approve transitions."""
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
-from secaudit_core.enums import CheckStatus, WaiverStatus
+import pytest
+from fastapi import HTTPException
+
+from secaudit_core.enums import CheckStatus, UserRole, WaiverStatus
 from secaudit_core.reports import build_report_summary_dict
 from secaudit_core.waivers import expire_due_waivers, find_matching_waiver
 
@@ -18,6 +22,12 @@ def _waiver(**kwargs):
         status=WaiverStatus.APPROVED,
         is_active=True,
         expires_at=None,
+        change_ticket=None,
+        requested_by="bob",
+        scope_site=None,
+        scope_environment=None,
+        scope_tag=None,
+        rule_tech_names=None,
     )
     defaults.update(kwargs)
     return SimpleNamespace(**defaults)
@@ -90,3 +100,44 @@ def test_expire_due_waivers_marks_expired():
     assert expired_ids == [9]
     assert waiver.status == WaiverStatus.EXPIRED
     assert waiver.is_active is False
+
+
+def test_transition_approve_sets_change_ticket():
+    from app.core.auth import AuthUser
+    from app.services.waivers import transition_approve
+
+    waiver = _waiver(status=WaiverStatus.PENDING, is_active=True, change_ticket=None)
+    user = AuthUser(sub="local:admin", username="admin", roles=[UserRole.ADMIN])
+    transition_approve(waiver, user, change_ticket="  CHG-42  ")
+    assert waiver.status == WaiverStatus.APPROVED
+    assert waiver.change_ticket == "CHG-42"
+
+
+@pytest.mark.asyncio
+async def test_bulk_transition_approve_partial_failures(monkeypatch):
+    from app.core.auth import AuthUser
+    from app.services import waivers as waiver_service
+
+    pending = _waiver(id=1, status=WaiverStatus.PENDING, is_active=True)
+    already = _waiver(id=2, status=WaiverStatus.APPROVED, is_active=True)
+    user = AuthUser(sub="local:admin", username="admin", roles=[UserRole.ADMIN])
+
+    async def get_or_404(_db, waiver_id: int):
+        if waiver_id == 1:
+            return pending
+        if waiver_id == 2:
+            return already
+        raise HTTPException(status_code=404, detail="Waiver not found")
+
+    monkeypatch.setattr(waiver_service, "get_waiver_or_404", get_or_404)
+    result = await waiver_service.bulk_transition(
+        AsyncMock(),
+        user,
+        [1, 2, 1, 3],
+        action="approve",
+        change_ticket="INC-9",
+    )
+    assert result["succeeded"] == [1]
+    assert [item["waiver_id"] for item in result["failed"]] == [2, 3]
+    assert pending.change_ticket == "INC-9"
+    assert pending.status == WaiverStatus.APPROVED

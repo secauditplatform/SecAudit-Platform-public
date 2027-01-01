@@ -49,15 +49,23 @@ async def test_delete_host_if_allowed_blocks_active_runs(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_delete_host_if_allowed_denies_foreign_engineer_host():
+async def test_delete_host_if_allowed_allows_cross_owner_for_operator(monkeypatch):
     host = Host(id=9, name="h9", hostname="10.0.0.9", port=22, is_active=True, owner_sub="local:bob")
     fake_db = AsyncMock()
     fake_db.get = AsyncMock(return_value=host)
+    fake_db.delete = AsyncMock()
+    fake_db.flush = AsyncMock()
+
+    monkeypatch.setattr(hosts, "_host_has_active_runs", AsyncMock(return_value=False))
+    cleanup = AsyncMock()
+    monkeypatch.setattr(hosts, "_cleanup_host_references", cleanup)
 
     user = AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value])
     result = await hosts._delete_host_if_allowed(9, fake_db, user)
 
-    assert result == hosts._HOST_NOT_FOUND
+    assert result is None
+    cleanup.assert_awaited_once_with(fake_db, 9)
+    fake_db.delete.assert_awaited_once_with(host)
 
 
 @pytest.mark.asyncio

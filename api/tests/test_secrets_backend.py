@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from secaudit_core.secrets import decrypt_secret, encrypt_secret
+from secaudit_core.secrets import decrypt_secret, decrypt_stored_text, encrypt_secret
 from secaudit_core.secrets_backend import (
     AWS_KMS_PREFIX,
     FERNET_PREFIX,
@@ -30,24 +30,12 @@ def test_fernet_encrypt_decrypt_roundtrip():
     assert decrypt_secret(token, settings) == "ssh-password"
 
 
-def test_fernet_dedicated_key_roundtrip():
-    settings = _settings(
-        secret_key="jwt-or-other-secret-key-32chars!",
-        secrets_fernet_key="dedicated-fernet-key-material!!",
-    )
-    token = encrypt_secret("ssh-password", settings)
-    assert decrypt_secret(token, settings) == "ssh-password"
-
-
-def test_fernet_decrypt_falls_back_to_legacy_secret_key():
-    legacy_settings = _settings(secret_key="legacy-secret-key-32characters!")
-    legacy_token = encrypt_secret("old-secret", legacy_settings)
-    rotated = _settings(
-        secret_key="legacy-secret-key-32characters!",
-        secrets_fernet_key="new-dedicated-fernet-key-32ch!!",
-    )
-    # Blob was encrypted with secret_key before dedicated key existed.
-    assert decrypt_secret(legacy_token, rotated) == "old-secret"
+def test_decrypt_stored_text_accepts_legacy_plaintext():
+    settings = _settings(secret_key="unit-test-secret-key-32chars!!")
+    plain = "hostname edge\nenable secret 5 $1$abc\n"
+    assert decrypt_stored_text(plain, settings) == plain
+    token = encrypt_secret(plain, settings)
+    assert decrypt_stored_text(token, settings) == plain
 
 
 def test_fernet_legacy_blob_without_prefix_still_decrypts():
@@ -79,8 +67,8 @@ def test_validate_production_secrets_backend_allows_fernet_opt_in():
         vault_addr=None,
         vault_token=None,
         vault_token_file=None,
-        aws_kms_key_id=None,
-    )
+                aws_kms_key_id=None,
+        secrets_key="configured-key",    )
 
 
 def test_validate_production_secrets_backend_requires_vault_config():

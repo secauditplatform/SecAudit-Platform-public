@@ -31,6 +31,7 @@ function resolveTheme(preference: ThemePreference): ResolvedTheme {
 function applyTheme(theme: ResolvedTheme) {
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
+  if (theme === "dark") void import("./dark.css");
 }
 
 const initialPreference = readThemePreference();

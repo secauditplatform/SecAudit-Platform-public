@@ -17,4 +17,4 @@ export { ReportsPage } from "./pages/ReportsPage";
 export { WaiversPage } from "./pages/WaiversPage";
 export { TrendsPage } from "./pages/TrendsPage";
 export { AuditLogsPage } from "./pages/AuditLogsPage";
-export { AagConnectionPage, AagExplainPage, AagGeneratePage } from "./pages/aag/AagPages";
+export { AagConnectionPage, AagExplainPage, AagGeneratePage, AagRemediationPage } from "./pages/aag/AagPages";

@@ -15,11 +15,7 @@ from secaudit_core.models import Job, JobRun, RemediationJob, RemediationRun
 from secaudit_core.inbox import record_waiver_inbox
 from secaudit_core.notifications import deliver_notifications, enqueue_platform_notification
 from secaudit_core.redis_client import sync_redis
-from secaudit_core.celery_reliability import (
-    PENDING_ORPHAN_ERROR_MESSAGE,
-    STALE_RUN_ERROR_MESSAGE,
-    WORKER_LOST_ERROR_MESSAGE,
-)
+from secaudit_core.celery_reliability import WORKER_LOST_ERROR_MESSAGE
 from secaudit_core.stale_runs import reconcile_worker_lost_runs, sweep_stale_runs
 from secaudit_core.profiles_sync import sync_profiles_catalog
 from secaudit_core.profiles_sync_status import record_catalog_sync_status

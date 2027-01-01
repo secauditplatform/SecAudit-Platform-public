@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import AuthUser, require_roles
+from app.core.blocking import run_blocking
 from app.core.roles import require_operate, require_reports
 from app.core.config import settings
 from app.core.database import get_db
@@ -12,6 +13,9 @@ from app.schemas import (
     CheckScriptContentRead,
     CheckScriptContentUpdate,
     CheckScriptRead,
+    CheckScriptVersionContentRead,
+    CheckScriptVersionListRead,
+    ScriptHashesRead,
     CollectorImportRead,
     ScapProfilePreview,
     ProfileApplicabilityRequest,
@@ -41,6 +45,8 @@ from app.schemas import (
 from app.services.scap import preview_xccdf_profiles_from_uploads
 from app.services.upload_limits import read_upload_limited
 from app.services.profiles import (
+    current_script_hashes,
+
     ProfileActiveRunsError,
     ProfileDependencyError,
     ProfileService,
@@ -354,7 +360,7 @@ async def preview_scap_profiles(
     uploads: list[tuple[str, bytes]] = []
     for upload in files:
         uploads.append((upload.filename or "file", await read_upload_limited(upload)))
-    profiles = preview_xccdf_profiles_from_uploads(uploads)
+    profiles = await run_blocking(preview_xccdf_profiles_from_uploads, uploads)
     return [ScapProfilePreview.model_validate(item) for item in profiles]
 
 
@@ -485,6 +491,22 @@ async def get_profile_version(
         "requirement_ids": version.requirement_ids or []
     }
     return ProfileVersionDetail.model_validate(payload)
+
+
+@router.get("/{profile_id}/script-hashes", response_model=ScriptHashesRead)
+async def list_profile_script_hashes(
+    profile_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
+) -> ScriptHashesRead:
+    """Current sha256 per check script file; the run form compares it with the version snapshot."""
+    try:
+        profile = await profile_service.get_profile(db, profile_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return ScriptHashesRead(hashes=await current_script_hashes(db, profile))
 
 
 @router.post(
@@ -666,12 +688,13 @@ async def update_check_script_content(
     profile_id: int,
     script_id: int,
     data: CheckScriptContentUpdate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: AuthUser = Depends(require_roles(UserRole.ADMIN)),
+    user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
 ) -> CheckScriptContentRead:
     try:
         payload = await profile_service.update_check_script_content(
-            db, profile_id, script_id, data.content
+            db, profile_id, script_id, data.content, actor=user.username
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -679,7 +702,60 @@ async def update_check_script_content(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="profile.script.update",
+        resource_type="profile",
+        resource_id=profile_id,
+        resource_name=payload["script_file"],
+        metadata={
+            "script_file": payload["script_file"],
+            "sha256": payload["sha256"],
+            "sha256_before": payload["sha256_before"],
+            "version_id": payload["version_id"],
+        },
+    )
     return CheckScriptContentRead.model_validate(payload)
+
+
+@router.get(
+    "/{profile_id}/scripts/{script_id}/versions",
+    response_model=CheckScriptVersionListRead,
+)
+async def list_check_script_versions(
+    profile_id: int,
+    script_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: AuthUser = Depends(require_roles(UserRole.ADMIN)),
+) -> CheckScriptVersionListRead:
+    try:
+        payload = await profile_service.list_check_script_versions(db, profile_id, script_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return CheckScriptVersionListRead.model_validate(payload)
+
+
+@router.get(
+    "/{profile_id}/scripts/{script_id}/versions/{version_id}/content",
+    response_model=CheckScriptVersionContentRead,
+)
+async def get_check_script_version_content(
+    profile_id: int,
+    script_id: int,
+    version_id: int,
+    db: AsyncSession = Depends(get_db),
+    _: AuthUser = Depends(require_roles(UserRole.ADMIN)),
+) -> CheckScriptVersionContentRead:
+    try:
+        payload = await profile_service.get_check_script_version_content(
+            db, profile_id, script_id, version_id
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return CheckScriptVersionContentRead.model_validate(payload)
 
 
 @router.post(
@@ -701,7 +777,7 @@ async def upload_check_scripts(
     ]
     try:
         scripts = await profile_service.add_check_scripts(
-            db, profile_id, script_kind, uploads, rules_from=rules_from
+            db, profile_id, script_kind, uploads, rules_from=rules_from, actor=user.username
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -781,10 +857,21 @@ async def set_primary_check_script(
 @router.post("", response_model=ProfileRead, status_code=201)
 async def create_profile(
     data: ProfileCreate,
+    request: Request,
     db: AsyncSession = Depends(get_db),
-    _: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
+    user: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
 ) -> ProfileRead:
     profile = await profile_service.create_profile(db, data)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="profile.create",
+        resource_type="profile",
+        resource_id=profile.id,
+        resource_name=profile.profile_name,
+        metadata={"source_format": profile.source_format},
+    )
     return _profile_read(profile)
 
 
@@ -1008,6 +1095,7 @@ async def download_profile_collector(
 async def import_collector_bundle(
     profile_id: int,
     request: Request,
+    confirm_new_host: bool = Query(default=False),
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
 ) -> CollectorImportRead:
@@ -1015,7 +1103,7 @@ async def import_collector_bundle(
     from app.services.offline_collector import import_bundle
 
     data = await request.body()
-    summary = await import_bundle(db, profile_id, data, user)
+    summary = await import_bundle(db, profile_id, data, user, confirm_new_host=confirm_new_host)
     await log_audit_event(
         db,
         request,
@@ -1030,6 +1118,8 @@ async def import_collector_bundle(
             "host_created": summary["host_created"],
             "results_count": summary["results_count"],
             "status": summary["status"],
+            "ingress": summary.get("ingress"),
+            "host_created": summary["host_created"],
         },
     )
     return CollectorImportRead(**summary)

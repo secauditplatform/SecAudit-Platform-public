@@ -141,6 +141,7 @@ def _apply_connection_settings(
 
         host_vars["ansible_connection"] = "winrm"
         host_vars.setdefault("ansible_winrm_transport", "ntlm")
+        host_vars.setdefault("ansible_shell_type", "powershell")
         validation = winrm_cert_validation
         if validation is None:
             from secaudit_core.settings import SecAuditSettings
@@ -248,20 +249,6 @@ def _failure_message(runner, errors: list[str], output: str) -> str:
     return "Ansible playbook failed"
 
 
-_SHARED_COLLECTIONS_PATH = "/usr/share/ansible/collections"
-
-
-def _ansible_collections_envvars() -> dict[str, str]:
-    collections = Path(_SHARED_COLLECTIONS_PATH)
-    if collections.is_dir():
-        path = str(collections)
-        return {
-            "ANSIBLE_COLLECTIONS_PATH": path,
-            "ANSIBLE_COLLECTIONS_PATHS": path,
-        }
-    return {}
-
-
 def _ansible_local_envvars(work_dir: Path) -> dict[str, str]:
     """Overrides for ansible-runner when the process HOME is /nonexistent (Docker worker user)."""
     ssh_dir = work_dir / ".ssh"
@@ -275,7 +262,6 @@ def _ansible_local_envvars(work_dir: Path) -> dict[str, str]:
     return {
         "HOME": str(work_dir),
         "ANSIBLE_LOCAL_TMP": str(local_tmp),
-        **_ansible_collections_envvars(),
     }
 
 
@@ -592,6 +578,9 @@ def _run_playbook(
 
     # Defense in depth: same local-execution policy as API validate.
     assert_playbook_local_execution_policy(playbook_content)
+    from secaudit_core.connectivity_playbook import upgrade_connectivity_check_content
+
+    playbook_content = upgrade_connectivity_check_content(playbook_content)
 
     settings = SecAuditSettings()
     with tempfile.TemporaryDirectory(prefix="secaudit_ansible_") as tmp:

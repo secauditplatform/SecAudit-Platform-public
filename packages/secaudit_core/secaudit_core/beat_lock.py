@@ -5,8 +5,6 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING
 
-import redis
-
 from secaudit_core.redis_client import sync_redis
 
 if TYPE_CHECKING:

@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import "../components/table-filters.css";
+import "./trends.css";
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type ComplianceTimelinePoint, type ProfileCompliancePoint, type WeekdayHeatCell } from "../api/client";
@@ -20,6 +22,8 @@ import { Panel } from "../components/ui/Panel";
 import { Spinner } from "../components/ui/Spinner";
 import { scrollAppToTop } from "../components/ScrollToTop";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
+
 
 function complianceBarClass(percent: number): string {
   if (percent >= 80) return "pf-trends-bar--good";
@@ -143,23 +147,23 @@ export function TrendsPage() {
   const [refineOpen, setRefineOpen] = useState(false);
   const [selectedHeatCell, setSelectedHeatCell] = useState<WeekdayHeatCell | null>(null);
 
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs() });
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
+  const jobs = useQuery({ queryKey: qk.of("jobs"), queryFn: () => api.jobs() });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
 
   const jobId = jobFilter === "all" ? undefined : Number(jobFilter);
   const profileId = profileFilter === "all" ? undefined : Number(profileFilter);
 
   const timeline = useQuery({
-    queryKey: ["trends-timeline", period.from, period.to, jobId, profileId],
+    queryKey: qk.of("trends-timeline", period.from, period.to, jobId, profileId),
     queryFn: () => api.complianceTimeline({ job_id: jobId, profile_id: profileId, ...periodQuery }),
   });
 
   const byProfile = useQuery({
-    queryKey: ["trends-by-profile", period.from, period.to],
+    queryKey: qk.of("trends-by-profile", period.from, period.to),
     queryFn: () => api.complianceByProfile(periodQuery),
   });
   const operations = useQuery({
-    queryKey: ["trends-operations", period.from, period.to],
+    queryKey: qk.of("trends-operations", period.from, period.to),
     queryFn: () => api.complianceOperations(periodQuery),
   });
 

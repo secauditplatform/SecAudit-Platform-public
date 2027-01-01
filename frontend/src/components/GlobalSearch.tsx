@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { api, type SearchResultItem, type SearchResultType } from "../api/client";
 import { useTranslation } from "../i18n/I18nProvider";
 import { IconSearch } from "./ui/Icons";
+import { qk } from "../api/queryKeys";
 
 const TYPE_ORDER: SearchResultType[] = ["host", "job", "run", "profile", "remediation"];
 
@@ -35,7 +36,7 @@ export function GlobalSearch() {
   const debouncedQuery = useDebouncedValue(query.trim(), 250);
 
   const search = useQuery({
-    queryKey: ["global-search", debouncedQuery],
+    queryKey: qk.of("global-search", debouncedQuery),
     queryFn: () => api.search({ q: debouncedQuery, limit: 25, per_type: 5 }),
     enabled: open && debouncedQuery.length > 0,
   });

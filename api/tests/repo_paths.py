@@ -11,7 +11,7 @@ def _api_tests_dir() -> Path:
 
 
 def monorepo_root() -> Path | None:
-    """Host checkout root. None in API-only containers."""
+    """Host checkout root (Sec_Project). None in API-only containers."""
     api_dir = _api_tests_dir().parent
     root = api_dir.parent
     if (root / "api").is_dir() and (root / "scripts").is_dir():

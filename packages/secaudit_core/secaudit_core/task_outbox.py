@@ -19,6 +19,7 @@ from secaudit_core.models import (
     AuditFlowRun,
     DirectorySync,
     InventoryScan,
+    InventorySourceSync,
     JobRun,
     RemediationRun,
     TaskOutbox,
@@ -77,6 +78,7 @@ def _mark_dispatch_failed(db: Session, row: TaskOutbox, exc: Exception) -> None:
         "inventory_scan": InventoryScan,
         "audit_flow_run": AuditFlowRun,
         "directory_sync": DirectorySync,
+        "inventory_source_sync": InventorySourceSync,
     }.get(row.callback_kind)
     if model is not None and row.callback_ref_id:
         failed_status = AuditFlowStatus.FAILED if model is AuditFlowRun else JobStatus.FAILED
@@ -123,6 +125,7 @@ def _callback_is_dispatchable(db: Session, row: TaskOutbox) -> bool:
         "inventory_scan": InventoryScan,
         "audit_flow_run": AuditFlowRun,
         "directory_sync": DirectorySync,
+        "inventory_source_sync": InventorySourceSync,
     }.get(row.callback_kind)
     if model is None or not row.callback_ref_id:
         return True
@@ -247,7 +250,14 @@ def reconcile_stuck_outbox_dispatches(
             TaskOutbox.sent_at.isnot(None),
             TaskOutbox.sent_at < cutoff,
             TaskOutbox.callback_kind.in_(
-                ("job_run", "remediation_run", "inventory_scan", "audit_flow_run", "directory_sync")
+                (
+                    "job_run",
+                    "remediation_run",
+                    "inventory_scan",
+                    "audit_flow_run",
+                    "directory_sync",
+                    "inventory_source_sync",
+                )
             ),
         )
         .with_for_update(skip_locked=True)

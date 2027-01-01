@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "./users.css";
 import { useMemo, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { api, type PlatformUser, type UserRole } from "../api/client";
@@ -14,6 +15,7 @@ import { Spinner } from "../components/ui/Spinner";
 import { useConfirm } from "../components/ui/ConfirmDialog";
 import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 type UserForm = {
   username: string;
@@ -111,7 +113,7 @@ export function UsersPage() {
   const [showForm, setShowForm] = useState(false);
 
   const users = useQuery({
-    queryKey: ["users"],
+    queryKey: qk.of("users"),
     queryFn: api.users,
     enabled: isAdmin,
   });
@@ -124,7 +126,7 @@ export function UsersPage() {
   const createMutation = useMutation({
     mutationFn: api.createUser,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["users"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("users") });
       setForm(emptyForm());
       setShowForm(false);
       toast.success(t("toast.userCreated"));
@@ -136,7 +138,7 @@ export function UsersPage() {
     mutationFn: ({ id, data }: { id: number; data: Parameters<typeof api.updateUser>[1] }) =>
       api.updateUser(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["users"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("users") });
       setEditingId(null);
       setForm(emptyForm());
       setShowForm(false);
@@ -148,7 +150,7 @@ export function UsersPage() {
   const deleteMutation = useMutation({
     mutationFn: api.deleteUser,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["users"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("users") });
       if (editingId != null) {
         setEditingId(null);
         setForm(emptyForm());
@@ -162,7 +164,7 @@ export function UsersPage() {
   const resetMfaMutation = useMutation({
     mutationFn: api.resetUserMfa,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["users"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("users") });
       toast.success(t("users.mfaResetDone"));
     },
     onError: (err) => toast.error(formatUserMutationError(err, t)),

@@ -1,7 +1,7 @@
 {
   "name": "secaudit-frontend",
   "private": true,
-  "version": "2.2.0",
+  "version": "2.3.0",
   "license": "FSL-1.1-ALv2",
   "author": "secauditplatform@proton.me",
   "type": "module",
@@ -45,7 +45,7 @@
     "happy-dom": "^21.0.1",
     "typescript": "~5.6.3",
     "typescript-eslint": "^8.26.1",
-    "vite": "^6.0.3",
+    "vite": "^6.4.6",
     "vitest": "^4.1.12"
   },
   "overrides": {

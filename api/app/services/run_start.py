@@ -27,6 +27,7 @@ async def start_job_run(
     audit_action: str = "job.run",
     audit_metadata: dict | None = None,
     profile_id: int | None = None,
+    idempotency_key: str | None = None,
 ) -> JobRun:
     """Create a compliance JobRun with demo-guard and shared outbox dispatch."""
     await assert_demo_exec_job(db, job)
@@ -35,6 +36,7 @@ async def start_job_run(
         job_id=job.id,
         status=JobStatus.PENDING,
         profile_id=None if profile_id in (None, job.profile_id) else profile_id,
+        idempotency_key=idempotency_key,
     )
     db.add(job_run)
     await db.flush()

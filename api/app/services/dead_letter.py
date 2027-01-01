@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import asyncio
 
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-
+from app.core.sync_db import sync_session_factory
 from secaudit_core.dead_letter import discard_dead_letter, list_dead_letters, replay_dead_letter
 from secaudit_core.enums import DeadLetterStatus
 from secaudit_core.models import TaskDeadLetter
 
 
 def _session_factory(database_url: str):
-    engine = create_engine(database_url, pool_pre_ping=True)
-    return sessionmaker(bind=engine)
+    return sync_session_factory(database_url)
 
 
 async def list_dead_letters_async(

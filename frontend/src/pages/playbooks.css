@@ -1,0 +1,1489 @@
+/* ---- Playbooks ---- */
+
+.pf-playbooks-list-panel {
+  margin-bottom: 1.25rem;
+}
+
+.pf-playbooks-jobs-panel__hint {
+  margin: 0;
+  padding: 1rem 1rem 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.pf-playbooks-list-empty {
+  padding: 1.5rem 1rem 1.75rem;
+}
+
+.pf-playbooks-list-empty__action {
+  display: flex;
+  justify-content: center;
+  margin-top: 0.75rem;
+}
+
+.pf-playbooks-list__name {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-playbooks-list__desc {
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  max-width: 36rem;
+}
+
+.pf-playbooks-editor-view {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  margin-bottom: 1.25rem;
+}
+
+.pf-playbooks-editor-view__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+
+.pf-playbooks-editor-panel:not(.pf-panel--collapsed) .pf-panel__body {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-height: 36rem;
+}
+
+.pf-playbooks-editor-form {
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
+.pf-playbook-editor-workspace {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--surface-radius);
+  background: var(--pf-black-100);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+}
+
+.pf-playbook-editor-workspace__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.875rem 1rem;
+  border-bottom: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+  flex-shrink: 0;
+}
+
+.pf-playbook-editor-workspace__title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-playbook-editor-workspace__subtitle {
+  margin: 0.25rem 0 0;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.pf-playbook-editor-workspace__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.pf-playbook-editor-workspace > .pf-alert {
+  flex-shrink: 0;
+  margin: 0.75rem 1rem 0;
+}
+
+.pf-playbook-editor {
+  flex: 1;
+  min-height: 32rem;
+  border: none;
+  border-radius: 0;
+  overflow: hidden;
+  background: #1e1e1e;
+}
+
+.pf-playbook-editor .monaco-editor,
+.pf-playbook-editor > section {
+  min-height: inherit;
+}
+
+.pf-template-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.pf-template-group {
+  padding: 1rem 1rem 1.125rem;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+}
+
+.pf-template-group--extended {
+  border-inline-start: 3px solid var(--pf-blue-400);
+}
+
+.pf-template-group--fast {
+  border-inline-start: 3px solid var(--pf-green-500);
+}
+
+.pf-template-group__header {
+  margin-bottom: 0.75rem;
+}
+
+.pf-template-group__title {
+  margin: 0 0 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+}
+
+.pf-template-group__hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pf-template-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+}
+
+.pf-template-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.5rem;
+  width: 100%;
+  padding: 1rem;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--control-radius);
+  background: var(--panel-bg);
+  text-align: start;
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    background-color 0.16s ease,
+    box-shadow 0.16s ease,
+    transform 0.16s ease;
+}
+
+.pf-template-card:hover {
+  border-color: color-mix(in srgb, var(--pf-blue-400) 55%, var(--panel-border));
+  background: color-mix(in srgb, var(--pf-blue-400) 6%, var(--panel-bg));
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 18px rgba(43, 154, 243, 0.1);
+  transform: translateY(-1px);
+}
+
+.pf-template-card:focus-visible {
+  outline: none;
+  border-color: var(--pf-blue-400);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pf-blue-400) 22%, transparent);
+}
+
+.pf-template-card--fast {
+  border-style: dashed;
+  background: var(--surface-subtle);
+}
+
+.pf-template-card--fast:hover {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--pf-green-500) 55%, var(--panel-border));
+  background: color-mix(in srgb, var(--pf-green-500) 7%, var(--surface-subtle));
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.04),
+    0 8px 18px rgba(62, 134, 53, 0.1);
+}
+
+.pf-template-card:hover .pf-template-card__action {
+  color: var(--pf-blue-500, var(--pf-blue-400));
+}
+
+.pf-template-card--fast:hover .pf-template-card__action {
+  color: var(--pf-green-600, var(--pf-green-500));
+}
+
+.pf-template-card__title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-template-card__desc {
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pf-template-card__action {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--pf-blue-400);
+  margin-top: auto;
+  transition: color 0.16s ease;
+}
+
+.pf-playbooks-compliance-tasks .pf-panel__body {
+  padding-top: 0;
+}
+
+.pf-playbooks-compliance-tasks__bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem 0;
+}
+
+.pf-playbooks-compliance-tasks__empty {
+  margin: 0;
+  padding: 0.75rem 0;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
+
+.pf-compliance-tasks-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.pf-compliance-tasks-table th,
+.pf-compliance-tasks-table td {
+  vertical-align: middle;
+}
+
+.pf-compliance-tasks-table thead th {
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  padding-top: 0.7rem;
+  padding-bottom: 0.7rem;
+}
+
+.pf-compliance-tasks-table tbody td {
+  padding-top: 0.65rem;
+  padding-bottom: 0.65rem;
+}
+
+.pf-compliance-tasks-table__check {
+  width: 2.5rem;
+  padding-inline-start: 0.85rem;
+  padding-inline-end: 0.35rem;
+  text-align: center;
+}
+
+.pf-compliance-tasks-table .pf-checkbox-control {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+  border-radius: 2px;
+  box-shadow: none;
+}
+
+.pf-compliance-tasks-table__name {
+  width: auto;
+  padding-inline-start: 0.55rem;
+  padding-inline-end: 0.85rem;
+}
+
+.pf-compliance-tasks-table__name-text {
+  display: block;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-compliance-tasks-table__category {
+  width: 13.75rem;
+  padding-inline-start: 0.5rem;
+  padding-inline-end: 0.5rem;
+}
+
+.pf-compliance-tasks-table__category-text {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 1.5rem;
+  padding: 0.1rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--pf-blue-400) 18%, var(--panel-border));
+  background: color-mix(in srgb, var(--pf-blue-400) 8%, var(--panel-bg));
+  color: var(--text-primary);
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-compliance-tasks-table__version {
+  width: 7.25rem;
+  padding-inline-start: 0.5rem;
+  padding-inline-end: 0.5rem;
+}
+
+.pf-compliance-tasks-table__version-value {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.5rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, var(--surface-subtle) 90%, #fff);
+  border: 1px solid color-mix(in srgb, var(--border-default) 80%, transparent);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  color: var(--text-primary);
+}
+
+.pf-compliance-tasks-table__actions {
+  width: 22.5rem;
+  padding-inline-start: 0.75rem;
+  padding-inline-end: 0.75rem;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.pf-compliance-tasks-table__row-actions {
+  width: 100%;
+}
+
+.pf-compliance-tasks-table__row-actions .pf-btn {
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .pf-compliance-tasks-table__category {
+    width: 11.5rem;
+  }
+
+  .pf-compliance-tasks-table__actions {
+    width: 18.5rem;
+  }
+
+  .pf-compliance-tasks-table__row-actions {
+    gap: 0.35rem;
+  }
+}
+
+.pf-compliance-editor-bar__date {
+  font-size: 0.75rem;
+  line-height: 1.35;
+  font-family: "Red Hat Mono", "Consolas", monospace;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-compliance-batch-run {
+  margin-top: 1.125rem;
+  padding: 1rem 1.125rem;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--surface-radius);
+  background:
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--pf-blue-400) 5%, var(--panel-bg)) 0%,
+      var(--panel-bg) 100%
+    );
+}
+
+.pf-compliance-batch-run__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  margin-bottom: 0.875rem;
+}
+
+.pf-compliance-batch-run__title {
+  margin: 0 0 0.25rem;
+  font-size: 0.9375rem;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.pf-compliance-batch-run__hint {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pf-playbooks-quick-run__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  justify-content: flex-end;
+}
+
+.pf-compliance-editor-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 1.125rem;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--control-radius);
+  background:
+    linear-gradient(
+      135deg,
+      color-mix(in srgb, var(--pf-blue-400) 8%, var(--panel-bg)) 0%,
+      var(--panel-bg) 58%
+    );
+  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--pf-blue-400) 72%, transparent);
+}
+
+.pf-compliance-editor-bar__identity {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: min(100%, 16rem);
+}
+
+.pf-compliance-editor-bar__kind {
+  font-size: 0.6875rem;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.pf-compliance-editor-bar__name {
+  margin: 0;
+  font-size: 1.0625rem;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--text-primary);
+}
+
+.pf-compliance-editor-bar__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+}
+
+.pf-compliance-editor-bar__profile {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.pf-compliance-editor-bar__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+
+.pf-playbook-changelog {
+  margin-top: 1rem;
+  display: grid;
+  gap: 0.875rem;
+}
+
+.pf-playbook-changelog__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.pf-playbook-changelog__title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.pf-playbook-changelog__empty {
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.pf-playbook-changelog__groups {
+  display: grid;
+  gap: 0.875rem;
+}
+
+.pf-playbook-changelog__group {
+  border: 1px solid var(--panel-border);
+  border-radius: var(--control-radius);
+  overflow: hidden;
+  background: var(--panel-bg);
+}
+
+.pf-playbook-changelog__group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.7rem 0.95rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--panel-border) 85%, transparent);
+  background: color-mix(in srgb, var(--surface-subtle) 65%, var(--panel-bg));
+}
+
+.pf-playbook-changelog__version {
+  font-size: 0.8125rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.pf-playbook-changelog__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.45rem;
+  height: 1.45rem;
+  padding: 0 0.35rem;
+  border-radius: 999px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+  font-size: 0.75rem;
+  font-weight: 650;
+  color: var(--text-secondary);
+}
+
+.pf-playbook-changelog__entries {
+  display: grid;
+}
+
+.pf-playbook-changelog__entry {
+  padding: 0.85rem 0.95rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--panel-border) 88%, transparent);
+}
+
+.pf-playbook-changelog__entry:last-child {
+  border-bottom: none;
+}
+
+.pf-playbook-changelog__entry-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.85rem;
+  margin-bottom: 0.65rem;
+}
+
+.pf-playbook-changelog__entry-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.75rem;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-playbook-changelog__bump {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.pf-playbook-changelog__stats {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--pf-green-500) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pf-green-500) 28%, var(--panel-border));
+  font-size: 0.75rem;
+  font-weight: 650;
+  color: var(--pf-green-600, var(--pf-green-500));
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-playbook-changelog__change {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.pf-playbook-changelog__change-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.pf-playbook-changelog__field {
+  font-size: 0.75rem;
+  font-weight: 650;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.pf-playbook-changelog__toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--pf-blue-500, var(--pf-blue-400));
+  cursor: pointer;
+}
+
+.pf-playbook-changelog__toggle:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.14em;
+}
+
+.pf-playbook-changelog__diff {
+  margin: 0;
+  max-height: 18rem;
+  overflow: auto;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--panel-border);
+  border-radius: calc(var(--control-radius) - 2px);
+  background: color-mix(in srgb, var(--surface-subtle) 70%, var(--panel-bg));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pf-playbook-changelog__diff-line {
+  display: block;
+}
+
+.pf-playbook-changelog__diff-line--add {
+  background: color-mix(in srgb, var(--pf-green-500) 12%, transparent);
+  color: color-mix(in srgb, var(--pf-green-700, #166534) 80%, var(--text-primary));
+}
+
+.pf-playbook-changelog__diff-line--del {
+  background: color-mix(in srgb, var(--pf-red-500, #ef4444) 12%, transparent);
+  color: color-mix(in srgb, var(--pf-red-700, #b91c1c) 80%, var(--text-primary));
+}
+
+.pf-playbook-changelog__diff-line--context {
+  color: var(--text-secondary);
+}
+
+.pf-playbooks-run .pf-host-picker {
+  margin-top: 0.75rem;
+}
+
+.pf-playbooks-results__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-bottom: 1.25rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 0.875rem;
+  background: linear-gradient(180deg, var(--surface-subtle) 0%, var(--panel-bg) 100%);
+}
+
+.pf-playbooks-results__error {
+  font-size: 0.875rem;
+  color: var(--pf-red-600);
+}
+
+.pf-playbook-run-results {
+  display: grid;
+  gap: 1.25rem;
+  margin-bottom: 1.25rem;
+}
+
+.pf-playbook-run-results__summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  gap: 0.75rem;
+}
+
+.pf-playbook-run-results__metric {
+  display: grid;
+  gap: 0.35rem;
+  min-height: 4.75rem;
+  padding: 0.95rem 1rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 0.875rem;
+  background: var(--panel-bg);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.04));
+}
+
+.pf-playbook-run-results__metric--pass {
+  border-color: color-mix(in srgb, var(--pf-green-500) 28%, var(--panel-border));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--pf-green-500) 8%, var(--panel-bg)) 0%,
+    var(--panel-bg) 100%
+  );
+}
+
+.pf-playbook-run-results__metric--fail {
+  border-color: color-mix(in srgb, var(--pf-red-500) 28%, var(--panel-border));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--pf-red-500) 8%, var(--panel-bg)) 0%,
+    var(--panel-bg) 100%
+  );
+}
+
+.pf-playbook-run-results__metric--skip {
+  border-color: color-mix(in srgb, var(--pf-amber-500) 28%, var(--panel-border));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--pf-amber-500) 8%, var(--panel-bg)) 0%,
+    var(--panel-bg) 100%
+  );
+}
+
+.pf-playbook-run-results__metric-label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.pf-playbook-run-results__metric-value {
+  font-size: 1.375rem;
+  line-height: 1.1;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.pf-playbook-run-results__metric--pass .pf-playbook-run-results__metric-value {
+  color: var(--pf-green-700);
+}
+
+.pf-playbook-run-results__metric--fail .pf-playbook-run-results__metric-value {
+  color: var(--pf-red-700);
+}
+
+.pf-playbook-run-results__metric--skip .pf-playbook-run-results__metric-value {
+  color: var(--pf-amber-700);
+}
+
+.pf-playbook-run-results__toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.pf-playbook-run-results__toolbar-copy {
+  display: grid;
+  gap: 0.2rem;
+}
+
+.pf-playbook-run-results__toolbar-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-playbook-run-results__toolbar-subtitle {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.pf-playbook-run-results__list {
+  display: grid;
+  gap: 0.875rem;
+}
+
+.pf-playbook-run-results__card {
+  border: 1px solid var(--panel-border);
+  border-radius: 1rem;
+  overflow: hidden;
+  background: var(--panel-bg);
+  box-shadow: var(--shadow-sm, 0 1px 2px rgba(15, 23, 42, 0.04));
+  transition: box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.pf-playbook-run-results__card.is-expanded {
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(15, 23, 42, 0.08));
+}
+
+.pf-playbook-run-results__card--pass {
+  border-inline-start: 4px solid var(--pf-green-500);
+}
+
+.pf-playbook-run-results__card--fail {
+  border-inline-start: 4px solid var(--pf-red-500);
+}
+
+.pf-playbook-run-results__card--skip {
+  border-inline-start: 4px solid var(--pf-amber-500);
+}
+
+.pf-playbook-run-results__card--neutral {
+  border-inline-start: 4px solid var(--text-secondary);
+}
+
+.pf-playbook-run-results__card-header {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 0.875rem;
+  align-items: start;
+  width: 100%;
+  padding: 1rem 1.125rem;
+  border: none;
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+
+.pf-playbook-run-results__card-header:hover {
+  background: var(--table-row-hover);
+}
+
+.pf-playbook-run-results__status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  border-radius: 999px;
+  font-size: 0.9375rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.pf-playbook-run-results__status-icon--pass {
+  color: var(--pf-green-700);
+  background: color-mix(in srgb, var(--pf-green-500) 14%, transparent);
+}
+
+.pf-playbook-run-results__status-icon--fail {
+  color: var(--pf-red-700);
+  background: color-mix(in srgb, var(--pf-red-500) 14%, transparent);
+}
+
+.pf-playbook-run-results__status-icon--skip {
+  color: var(--pf-amber-700);
+  background: color-mix(in srgb, var(--pf-amber-500) 14%, transparent);
+}
+
+.pf-playbook-run-results__status-icon--neutral {
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+}
+
+.pf-playbook-run-results__card-body {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.pf-playbook-run-results__card-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+.pf-playbook-run-results__host {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-playbook-run-results__message {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pf-playbook-run-results__chevron {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  line-height: 2rem;
+}
+
+.pf-playbook-run-results__output-wrap {
+  border-top: 1px solid var(--panel-border);
+  background: #1b1d22;
+}
+
+.pf-playbook-run-results__output-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.625rem 1rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #a8adb7;
+  background: #14161a;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.pf-playbook-run-results__output-meta {
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: normal;
+  color: #8a8d90;
+}
+
+.pf-playbook-compliance-launch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  padding: 0.875rem 1rem;
+  border-top: 1px solid var(--panel-border);
+  background: color-mix(in srgb, var(--surface-subtle, #f5f5f5) 55%, var(--panel-bg, #fff));
+}
+
+.pf-playbook-compliance-launch__copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+  flex: 1 1 14rem;
+}
+
+.pf-playbook-compliance-launch__title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted, #6a6e73);
+}
+
+.pf-playbook-compliance-launch__hint {
+  font-size: 0.8125rem;
+  color: var(--text-secondary, #4f5255);
+}
+
+.pf-playbook-compliance-launch__stats {
+  display: inline-flex;
+  gap: 0.4rem;
+}
+
+.pf-playbook-compliance-launch__stat {
+  min-width: 2rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pf-playbook-compliance-launch__stat--pass {
+  color: #1e4f2a;
+  background: color-mix(in srgb, #3e8635 18%, transparent);
+}
+
+.pf-playbook-compliance-launch__stat--fail {
+  color: #7d1f1f;
+  background: color-mix(in srgb, #c9190b 16%, transparent);
+}
+
+.pf-modal--playbook-compliance {
+  align-items: flex-start;
+  padding-top: 3.5vh;
+  z-index: 320;
+}
+
+.pf-modal__panel--playbook-compliance {
+  width: min(72rem, 100%);
+  max-height: calc(100dvh - 5vh);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  padding: 1.15rem 1.25rem 1.25rem;
+  overflow: hidden;
+}
+
+.pf-playbook-compliance-modal__header {
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
+.pf-playbook-compliance-modal__heading {
+  min-width: 0;
+}
+
+.pf-playbook-compliance-modal__toolbar {
+  display: grid;
+  gap: 0.75rem;
+  flex-shrink: 0;
+}
+
+.pf-playbook-compliance-modal__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.pf-playbook-compliance-modal__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.25rem;
+  padding: 0.35rem 0.8rem;
+  border: 1px solid var(--panel-border);
+  border-radius: 999px;
+  background: var(--panel-bg);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.pf-playbook-compliance-modal__chip:hover {
+  border-color: color-mix(in srgb, var(--pf-blue-300, #6ec6f0) 55%, var(--panel-border));
+}
+
+.pf-playbook-compliance-modal__chip.is-active {
+  border-color: transparent;
+  color: #fff;
+  background: var(--pf-blue-400, #2b9af3);
+}
+
+.pf-playbook-compliance-modal__chip--pass.is-active {
+  background: #3e8635;
+}
+
+.pf-playbook-compliance-modal__chip--fail.is-active {
+  background: #c9190b;
+}
+
+.pf-playbook-compliance-modal__chip--skip.is-active {
+  background: #f0ab00;
+  color: #1f1f1f;
+}
+
+.pf-playbook-compliance-modal__chip-label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.pf-playbook-compliance-modal__chip-count {
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+}
+
+.pf-playbook-compliance-modal__filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.65rem;
+  align-items: end;
+}
+
+.pf-playbook-compliance-modal__field {
+  display: grid;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.pf-playbook-compliance-modal__field-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-muted, #6a6e73);
+}
+
+.pf-playbook-compliance-modal__clear {
+  justify-self: start;
+}
+
+.pf-playbook-compliance-modal__meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.35rem 1rem;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.pf-playbook-compliance-modal__meta-hint {
+  color: var(--text-muted, #6a6e73);
+}
+
+.pf-playbook-compliance-modal__table-wrap {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius-md, 6px);
+  background: var(--panel-bg);
+}
+
+.pf-playbook-compliance-modal__table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.pf-playbook-compliance-modal__table th,
+.pf-playbook-compliance-modal__table td {
+  vertical-align: top;
+}
+
+.pf-playbook-compliance-modal__table th:nth-child(1),
+.pf-playbook-compliance-modal__table td:nth-child(1) {
+  width: 8.5rem;
+}
+
+.pf-playbook-compliance-modal__table th:nth-child(2),
+.pf-playbook-compliance-modal__table td:nth-child(2) {
+  width: 6.5rem;
+}
+
+.pf-playbook-compliance-modal__rule {
+  white-space: nowrap;
+}
+
+.pf-playbook-compliance-modal__status {
+  white-space: nowrap;
+}
+
+.pf-playbook-compliance-modal__message {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+@media (max-width: 640px) {
+  .pf-playbook-compliance-modal__filters {
+    grid-template-columns: 1fr;
+  }
+
+  .pf-modal__panel--playbook-compliance {
+    width: 100%;
+    max-height: calc(100dvh - 2rem);
+    padding: 1rem;
+  }
+
+  .pf-playbook-compliance-launch {
+    align-items: stretch;
+  }
+
+  .pf-playbook-compliance-launch .pf-btn {
+    width: 100%;
+  }
+}
+
+.pf-playbook-output {
+  max-height: 26rem;
+  overflow: auto;
+  padding: 0.5rem 0;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  background: #1b1d22;
+  color: #d2d2d2;
+}
+
+.pf-playbook-output__empty {
+  margin: 0;
+  padding: 1rem 1.125rem;
+  font-size: 0.8125rem;
+  color: #8a8d90;
+  background: #1b1d22;
+}
+
+.pf-playbook-output__line {
+  display: grid;
+  grid-template-columns: 2.75rem minmax(0, 1fr);
+  gap: 0.75rem;
+  padding: 0.125rem 0.75rem 0.125rem 0;
+  border-inline-start: 3px solid transparent;
+}
+
+.pf-playbook-output__line:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.pf-playbook-output__gutter {
+  padding-inline-start: 0.75rem;
+  text-align: end;
+  color: #6b7280;
+  user-select: none;
+}
+
+.pf-playbook-output__text {
+  color: #e5e7eb;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pf-playbook-output__line--task {
+  border-left-color: #60a5fa;
+  background: rgba(96, 165, 250, 0.12);
+}
+
+.pf-playbook-output__line--task .pf-playbook-output__text {
+  color: #bfdbfe;
+  font-weight: 600;
+}
+
+.pf-playbook-output__line--play .pf-playbook-output__text {
+  color: #ddd6fe;
+  font-weight: 600;
+}
+
+.pf-playbook-output__line--ok .pf-playbook-output__text {
+  color: #86efac;
+}
+
+.pf-playbook-output__line--changed .pf-playbook-output__text {
+  color: #fde047;
+}
+
+.pf-playbook-output__line--failed .pf-playbook-output__text {
+  color: #f87171;
+}
+
+.pf-playbook-output__line--skipped .pf-playbook-output__text {
+  color: #cbd5e1;
+  font-style: italic;
+}
+
+.pf-job-run-logs__toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem;
+  margin-bottom: 0.75rem;
+}
+
+.pf-job-run-logs__badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border: 1px solid var(--panel-border);
+}
+
+.pf-job-run-logs__badge--live {
+  color: var(--pf-green-700);
+  background: color-mix(in srgb, var(--pf-green-500) 12%, transparent);
+  border-color: color-mix(in srgb, var(--pf-green-500) 28%, transparent);
+}
+
+.pf-job-run-logs__hint,
+.pf-job-run-logs__error {
+  font-size: 0.8125rem;
+}
+
+.pf-job-run-logs__hint {
+  color: var(--text-secondary);
+}
+
+.pf-job-run-logs__error {
+  color: var(--pf-red-600);
+}
+
+.pf-job-run-logs__console {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.8125rem;
+  background: #1b1d22;
+  color: #d2d2d2;
+  padding: 1rem;
+  max-height: 18rem;
+  overflow-y: auto;
+  border-radius: 0.75rem;
+}
+
+.pf-job-run-logs__placeholder {
+  color: #8a8d90;
+}
+
+.pf-job-run-logs__line {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  gap: 0.5rem;
+  margin-bottom: 0.35rem;
+}
+
+.pf-job-run-logs__time {
+  color: #6a6e73;
+}
+
+.pf-job-run-logs__level {
+  font-weight: 600;
+}
+
+.pf-job-run-logs__level--info {
+  color: #2b9af3;
+}
+
+.pf-job-run-logs__level--error {
+  color: #f56c6c;
+}
+
+.pf-job-run-logs__level--warning {
+  color: #e6a23c;
+}
+
+.pf-job-run-logs__message {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.pf-playbook-results-list {
+  display: grid;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+
+.pf-playbook-result {
+  border: 1px solid var(--panel-border);
+  background: var(--panel-bg);
+}
+
+.pf-playbook-result__header {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) auto minmax(10rem, 2fr) auto;
+  gap: 0.75rem;
+  align-items: center;
+  width: 100%;
+  padding: 0.75rem 1rem;
+  border: none;
+  background: var(--surface-subtle);
+  text-align: start;
+  cursor: pointer;
+}
+
+.pf-playbook-result__header:hover {
+  background: var(--table-row-hover);
+}
+
+.pf-playbook-result__host {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-playbook-result__message {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-playbook-result__chevron {
+  color: var(--text-secondary);
+}
+
+.pf-playbook-result__output {
+  margin: 0;
+  padding: 1rem;
+  max-height: 24rem;
+  overflow: auto;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  background: #1b1d22;
+  color: #d2d2d2;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 900px) {
+  .pf-playbook-editor-workspace__header {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .pf-playbook-editor-workspace__actions {
+    justify-content: flex-start;
+  }
+
+  .pf-playbook-editor {
+    min-height: 24rem;
+  }
+
+  .pf-playbook-result__header {
+    grid-template-columns: 1fr auto;
+    grid-template-areas:
+      "host chevron"
+      "badge badge"
+      "message message";
+  }
+
+  .pf-playbook-result__host {
+    grid-area: host;
+  }
+
+  .pf-playbook-result__chevron {
+    grid-area: chevron;
+  }
+
+  .pf-playbook-result__message {
+    grid-area: message;
+    white-space: normal;
+  }
+
+  .pf-playbook-run-results__summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pf-playbook-run-results__toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .pf-playbook-run-results__card-header {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+  }
+
+  .pf-playbook-run-results__message {
+    white-space: normal;
+  }
+
+  .pf-playbook-output__line {
+    grid-template-columns: 2rem minmax(0, 1fr);
+  }
+
+  .pf-job-run-logs__line {
+    grid-template-columns: 1fr;
+  }
+}
+

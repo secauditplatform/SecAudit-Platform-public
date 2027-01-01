@@ -1,10 +1,10 @@
 ---
 - name: Windows compliance baseline (fast)
   hosts: all
-  gather_facts: true
+  gather_facts: false
   tasks:
     - name: COMPLIANCE | Essential Windows checks
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         function Emit-Check($Status, $Id, $Title, $Detail) {
           Write-Output ("{0}|{1}|{2}|{3}" -f $Status, $Id, $Title, $Detail)
         }

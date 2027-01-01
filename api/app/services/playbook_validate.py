@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from app.schemas import PlaybookValidateResponse
+from secaudit_core.connectivity_playbook import upgrade_connectivity_check_content
 from secaudit_core.playbook_security import (
     PlaybookSecurityError,
     assert_playbook_local_execution_policy,
@@ -53,10 +54,6 @@ def _ansible_env(work_dir: Path) -> dict[str, str]:
     env["ANSIBLE_RETRY_FILES_ENABLED"] = "False"
     env["ANSIBLE_DEPRECATION_WARNINGS"] = "False"
     env["ANSIBLE_DISPLAY_SKIPPED_HOSTS"] = "False"
-    # Prefer shared collection path from image build when present.
-    collections = Path("/usr/share/ansible/collections")
-    if collections.is_dir():
-        env["ANSIBLE_COLLECTIONS_PATH"] = str(collections)
     return env
 
 
@@ -67,7 +64,7 @@ def _format_ansible_output(stdout: str, stderr: str) -> str:
 
 def validate_playbook_content(content: str) -> PlaybookValidateResponse:
     """Validate playbook content: YAML parse + ansible-playbook --syntax-check."""
-    stripped = (content or "").strip()
+    stripped = upgrade_connectivity_check_content(content or "").strip()
     if not stripped:
         return PlaybookValidateResponse(valid=False, message="Playbook content is empty")
 

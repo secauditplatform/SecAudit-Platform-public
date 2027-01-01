@@ -6,6 +6,7 @@ import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 import { PasswordInput, SecretTextarea } from "./ui/PasswordInput";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 type CredentialForm = {
   name: string;
@@ -174,7 +175,7 @@ export function HostCredentialPopover({ host, credentials }: HostCredentialPopov
   const linkMutation = useMutation({
     mutationFn: (credentialId: number) => api.linkHostCredential(host.id, credentialId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       setSelectedCredentialId("");
     },
   });
@@ -182,7 +183,7 @@ export function HostCredentialPopover({ host, credentials }: HostCredentialPopov
   const unlinkMutation = useMutation({
     mutationFn: (credentialId: number) => api.unlinkHostCredential(host.id, credentialId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
     },
   });
 
@@ -200,8 +201,8 @@ export function HostCredentialPopover({ host, credentials }: HostCredentialPopov
       return api.linkHostCredential(host.id, credential.id);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
-      queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
+      queryClient.invalidateQueries({ queryKey: qk.of("credentials") });
       setOpen(false);
     },
   });

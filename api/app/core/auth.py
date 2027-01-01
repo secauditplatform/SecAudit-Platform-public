@@ -2,11 +2,12 @@ import asyncio
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import httpx
-from fastapi import Depends, HTTPException, WebSocket, status
+from fastapi import Depends, HTTPException, Request, WebSocket, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 
@@ -45,6 +46,7 @@ class AuthUser:
     access_sites: tuple[str, ...] = ()
     access_environments: tuple[str, ...] = ()
     access_tags: tuple[str, ...] = ()
+    mfa_enabled: bool = False
 
     def has_role(self, *roles: UserRole | str) -> bool:
         allowed = {r.value if isinstance(r, UserRole) else r for r in roles}
@@ -209,12 +211,11 @@ def refresh_local_tokens(
     user = _decode_local_refresh_token(refresh_token)
     if not user or not user.username:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
-    jti = extract_local_token_jti(refresh_token)
     return create_local_token_pair(
         user.username,
         current_roles,
         local_source=local_source or user.local_source,
-        jti=jti,
+        jti=str(uuid.uuid4()),
         token_version=user.token_version if token_version is None else token_version,
     )
 
@@ -403,6 +404,7 @@ async def _enforce_local_access_token(token: str, user: AuthUser) -> AuthUser:
                 access_sites=access_sites,
                 access_environments=access_environments,
                 access_tags=access_tags,
+                mfa_enabled=bool(db_user.mfa_enabled),
             )
         role = db_user.role.value
         return AuthUser(
@@ -415,10 +417,57 @@ async def _enforce_local_access_token(token: str, user: AuthUser) -> AuthUser:
             access_sites=access_sites,
             access_environments=access_environments,
             access_tags=access_tags,
+            mfa_enabled=bool(db_user.mfa_enabled),
         )
 
 
+_MFA_ENROLLMENT_PATHS = frozenset(
+    {
+        "/api/v1/auth/mfa/status",
+        "/api/v1/auth/mfa/setup",
+        "/api/v1/auth/mfa/confirm",
+        "/api/v1/auth/logout",
+        "/api/v1/auth/refresh",
+    }
+)
+
+
+def mfa_required_for_roles(roles: list[str]) -> bool:
+    held = {role.lower() for role in roles}
+    # Lab and platform admins keep password-only sign-in; the policy applies to other listed roles.
+    if UserRole.ADMIN.value in held:
+        return False
+    required = {
+        item.strip().lower()
+        for item in (settings.local_auth_mfa_required_roles or "").split(",")
+        if item.strip()
+    }
+    return bool(required & held)
+
+
+def _enforce_mfa_enrollment(request: Request | None, user: AuthUser) -> None:
+    if settings.demo_mode or user.auth_mode != "local":
+        return
+    if user.local_source not in (None, "database"):
+        return
+    if not mfa_required_for_roles(user.roles) or user.mfa_enabled:
+        return
+    if request is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="MFA enrollment required",
+        )
+    path = request.url.path.rstrip("/") or "/"
+    if path in _MFA_ENROLLMENT_PATHS:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="MFA enrollment required",
+    )
+
+
 async def get_current_user(
+    request: Request = None,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> AuthUser:
     if not settings.auth_enabled:
@@ -431,9 +480,18 @@ async def get_current_user(
     if raw.startswith("sa_"):
         from app.core.database import async_session
         from app.services.api_keys import resolve_api_key_user
+        from app.services.rate_limit import enforce_rate_limit
 
         async with async_session() as db:
-            user, _row = await resolve_api_key_user(db, raw)
+            user, row = await resolve_api_key_user(db, raw)
+        if request is not None:
+            await enforce_rate_limit(
+                request,
+                scope="api_key",
+                max_attempts=settings.api_key_rate_limit_max_attempts,
+                window_seconds=settings.api_key_rate_limit_window_seconds,
+                username=f"key:{row.id}",
+            )
         return user
 
     user = await _decode_token(raw)
@@ -450,6 +508,7 @@ async def get_current_user(
         jti = extract_local_token_jti(raw)
         if jti and auth_idle_enabled():
             await touch_auth_session(jti)
+        _enforce_mfa_enrollment(request, user)
     return user
 
 

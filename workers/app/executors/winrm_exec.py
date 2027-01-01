@@ -148,10 +148,13 @@ def _is_connectivity_error(exc: BaseException) -> bool:
     return isinstance(exc, (WinRMTransportError, ConnectionError, OSError))
 
 
-def _checked_output(result, *, success_codes: tuple[int, ...] = (0,)) -> str:
+_UTF8_PREAMBLE = "$OutputEncoding=[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+
+
+def _checked_output(result, *, success_codes: tuple[int, ...] = (0,), encoding: str = "utf-8") -> str:
     """Accept only documented PowerShell success codes and retain diagnostics."""
-    stdout = result.std_out.decode("utf-8", errors="replace") if result.std_out else ""
-    stderr = result.std_err.decode("utf-8", errors="replace") if result.std_err else ""
+    stdout = result.std_out.decode(encoding, errors="replace") if result.std_out else ""
+    stderr = result.std_err.decode(encoding, errors="replace") if result.std_err else ""
     if result.status_code not in success_codes:
         stderr_detail = stderr.strip()
         if stderr_detail.startswith("#< CLIXML") and "Preparing modules for first use" in stderr_detail:
@@ -345,6 +348,7 @@ def _execute_ps_script(
     cancel_event: threading.Event | None,
     deadline: float | None = None,
 ):
+    ps_command = _UTF8_PREAMBLE + ps_command
     if _should_stage_ps_script(ps_command):
         return _run_ps_script_staged(session, ps_command, script_stem, cancel_event, deadline)
     return _invoke_run_ps(session, ps_command, cancel_event, deadline)
@@ -391,6 +395,43 @@ def _run_winrm_once(
         return _checked_output(result)
 
 
+def _run_ps_pypsrp(
+    *,
+    hostname: str,
+    port: int,
+    use_ssl: bool,
+    username: str,
+    password: str,
+    ps_command: str,
+    timeout: int,
+    server_cert_validation: str,
+    auth: str,
+) -> str:
+    from pypsrp.client import Client
+
+    client = Client(
+        hostname,
+        username=username,
+        password=password,
+        port=port,
+        ssl=use_ssl,
+        auth=auth,
+        cert_validation=server_cert_validation != "ignore",
+        connection_timeout=min(30, max(5, int(timeout))),
+        read_timeout=max(30, int(timeout)),
+        operation_timeout=max(30, int(timeout)),
+    )
+    output, streams, had_errors = client.execute_ps(ps_command)
+    text = output or ""
+    if had_errors:
+        errors = []
+        for item in getattr(streams, "error", []) or []:
+            errors.append(str(item))
+        detail = "\n".join(errors).strip() or "PowerShell reported an error"
+        raise RuntimeError(detail)
+    return text
+
+
 def run_script_over_winrm(
     hostname: str,
     port: int,
@@ -402,6 +443,7 @@ def run_script_over_winrm(
     server_cert_validation: str | None = None,
     cancel_event: threading.Event | None = None,
     extra_env: dict[str, str] | None = None,
+    winrm_auth: str | None = None,
 ) -> str:
     if not script_path.exists():
         raise FileNotFoundError(f"Script not found: {script_path}")
@@ -425,28 +467,49 @@ def run_script_over_winrm(
     else:
         targets = iter_winrm_targets(port)
 
+    from secaudit_core.transports import normalize_winrm_auth
+
+    auth = normalize_winrm_auth(winrm_auth)
+    # Selected Kerberos/CredSSP first; NTLM stays available as the fallback.
+    auth_order = [auth] if auth == "ntlm" else [auth, "ntlm"]
+
     errors: list[str] = []
     for target_port, target_ssl in targets:
         scheme = "https" if target_ssl else "http"
-        try:
-            return _run_winrm_once(
-                hostname=hostname,
-                port=target_port,
-                use_ssl=target_ssl,
-                username=username,
-                password=password,
-                ps_command=ps_command,
-                script_stem=script_path.stem,
-                timeout=timeout,
-                server_cert_validation=validation,
-                cancel_event=cancel_event,
-            )
-        except InterruptedError:
-            raise
-        except Exception as exc:
-            if not _is_connectivity_error(exc) or len(targets) == 1:
+        for method in auth_order:
+            try:
+                if method == "ntlm":
+                    return _run_winrm_once(
+                        hostname=hostname,
+                        port=target_port,
+                        use_ssl=target_ssl,
+                        username=username,
+                        password=password,
+                        ps_command=ps_command,
+                        script_stem=script_path.stem,
+                        timeout=timeout,
+                        server_cert_validation=validation,
+                        cancel_event=cancel_event,
+                    )
+                raise_if_cancelled()
+                return _run_ps_pypsrp(
+                    hostname=bracket_ipv6_host(hostname).strip("[]"),
+                    port=target_port,
+                    use_ssl=target_ssl,
+                    username=username,
+                    password=password,
+                    ps_command=ps_command,
+                    timeout=timeout,
+                    server_cert_validation=validation,
+                    auth=method,
+                )
+            except InterruptedError:
                 raise
-            errors.append(f"{scheme}://{bracket_ipv6_host(hostname)}:{target_port}/wsman: {exc}")
+            except Exception as exc:
+                errors.append(
+                    f"{method} {scheme}://{bracket_ipv6_host(hostname)}:{target_port}/wsman: {exc}"
+                )
+                continue
 
     details = "\n".join(errors) if errors else "no WinRM endpoints attempted"
     endpoint_labels = ", ".join(f"{p}/{'https' if ssl else 'http'}" for p, ssl in targets)

@@ -22,7 +22,7 @@ export function SortableTh<K extends string>({
   const indicator = isActive ? (direction === "asc" ? " ▲" : " ▼") : "";
 
   return (
-    <th className={className}>
+    <th className={className} aria-sort={isActive ? (direction === "asc" ? "ascending" : "descending") : "none"}>
       <button
         type="button"
         className={`pf-table__sort${isActive ? " pf-table__sort--active" : ""}`}

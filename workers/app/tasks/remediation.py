@@ -497,6 +497,14 @@ def _run_remediation_job(
 
     package_dir = Path(profile.package_path) if profile.package_path else Path(settings.profiles_path)
     remediation_run_id = remediation_run.id
+
+    # Re-check maintenance windows before every host (R&D 3.3.7): a long run
+    # can drift past its window while it executes.
+    windows = list(
+        db.execute(
+            select(MaintenanceWindow).where(MaintenanceWindow.enabled.is_(True))
+        ).scalars().all()
+    )
     execution_type = job.execution_type
     raw_limit = _raw_output_limit()
     rule_tech_names = [
@@ -721,10 +729,20 @@ def _run_network_remediation_job(
     remediation_run_id = remediation_run.id
     results_count = 0
     errors: list[str] = []
-
+    windows = list(
+        db.execute(
+            select(MaintenanceWindow).where(MaintenanceWindow.enabled.is_(True))
+        ).scalars().all()
+    )
     for host in hosts:
         if _is_run_cancelled(db, remediation_run_id):
             break
+        blocked_now = remediation_blocked_by_windows(windows, [host])
+        if blocked_now:
+            msg = f"{host.name}: {blocked_now}"
+            publish_remediation_log(remediation_run_id, msg, level="warning")
+            results_count += 1
+            continue
         ok, detail = host_tcp_ready(host)
         if not ok:
             skipped, _ = _skip_remediation_host_unreachable(
@@ -991,11 +1009,11 @@ def run_remediation_job(self, remediation_run_id: int, **_kwargs) -> dict:
                 # side snapshot via SECAUDIT_BACKUP_B64.
                 if restore_script:
                     remediation_run.backup_status = "ok"
-                else:
+                elif bool(getattr(job, "check_mode", False)) or settings.remediation_allow_missing_restore:
                     remediation_run.backup_status = "skipped"
                     publish_remediation_log(
                         remediation_run_id,
-                        "WARNING: no remediation_restore script for this "
+                        "WARNING: continuing without restore flow (R&D 3.3.7 gate relaxed): no remediation_restore script for this "
                         "profile/execution type; continuing without restore flow",
                         level="warning",
                     )

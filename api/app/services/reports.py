@@ -69,7 +69,15 @@ async def fetch_run_summary(db: AsyncSession, run_id: int) -> ReportSummary:
     waived_map = await resolve_run_waived_map(
         db, checks=checks, profile_id=profile_id, job_id=job_id
     )
-    return build_report_summary(run_id, checks, waived_check_ids=set(waived_map.keys()))
+    summary = build_report_summary(run_id, checks, waived_check_ids=set(waived_map.keys()))
+    if run is not None:
+        summary.ingress = run.ingress
+        snapshot = run.profile_snapshot if isinstance(run.profile_snapshot, dict) else {}
+        hashes = snapshot.get("script_hashes")
+        summary.script_hashes = (
+            {str(k): str(v) for k, v in hashes.items()} if isinstance(hashes, dict) else {}
+        )
+    return summary
 
 
 async def count_run_checks(db: AsyncSession, run_id: int) -> int:

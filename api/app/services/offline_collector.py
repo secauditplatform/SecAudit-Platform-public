@@ -15,12 +15,14 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import hmac
 import io
 import json
+import secrets
 import tarfile
 import zipfile
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -28,15 +30,19 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cryptography.hazmat.primitives import serialization
 from secaudit_core.evidence_signing import (
     load_or_create_private_key,
     signature_b64,
 )
 from secaudit_core.enums import CheckStatus, ExecutionType, JobStatus, ScriptKind
+from secaudit_core.evidence_profile import profile_snapshot_from_profile
 from secaudit_core.interpreter import apply_interpreter_rules
 from secaudit_core.models import (
     CheckResult,
     CheckScript,
+    CollectorEnrollment,
+    CollectorImport,
     Host,
     InterpreterRule,
     Job,
@@ -257,6 +263,21 @@ while IFS='|' read -r IDX SF; do
   cat "$WORK/out/$IDX.out" >> "$RAW"
 done < "$WORK/out/manifest"
 RESULTS_SHA=$(file_sha "$RAW")
+ENROLLMENT_ID=$(sed -n 's/^SECAUDIT_ENROLLMENT_ID=//p' "$0")
+KEYFILE="$ROOT/.secaudit-collector.ed25519"
+if [ ! -f "$KEYFILE" ]; then
+  openssl genpkey -algorithm ed25519 -out "$KEYFILE" >/dev/null 2>&1 || {
+    echo "openssl >= 1.1.1 with ed25519 is required to sign results" >&2
+    exit 1
+  }
+  chmod 600 "$KEYFILE" 2>/dev/null || true
+fi
+PUB_B64=$(openssl pkey -in "$KEYFILE" -pubout -outform DER 2>/dev/null | base64 | tr -d '
+')
+printf '%s' "$RESULTS_SHA" > "$WORK/results.sha"
+SIG_B64=$(openssl pkeyutl -sign -inkey "$KEYFILE" -rawin -in "$WORK/results.sha" 2>/dev/null | base64 | tr -d '
+')
+[ -n "$SIG_B64" ] || { echo "Result signing failed (openssl ed25519)" >&2; exit 1; }
 HOSTNAME_J=$(hostname | json_escape)
 OSDETAILS_J=$(uname -sr | json_escape)
 COLLECTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -275,6 +296,10 @@ SIGNATURE=$(sed -n 's/^SECAUDIT_SIGNATURE=//p' "$0")
   printf '"results_sha256":"%s",' "$RESULTS_SHA"
   printf '"collector_payload_sha256":"%s",' "$PAYLOAD_SHA"
   printf '"collector_signature":"%s",' "$SIGNATURE"
+  printf '"enrollment_id":"%s",' "$ENROLLMENT_ID"
+  printf '"signature_kind":"ed25519",'
+  printf '"collector_public_key":"%s",' "$PUB_B64"
+  printf '"results_signature":"%s",' "$SIG_B64"
   printf '"script_outputs":['
   FIRST=1
   while IFS='|' read -r IDX SF; do
@@ -371,6 +396,11 @@ try {
   $osDetails = ''
 }
 $collected = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+$enrollmentId = (Select-String -Path $PSCommandPath -Pattern 'SECAUDIT_ENROLLMENT_ID=(.+)').Matches[0].Groups[1].Value.Trim()
+$token = (Select-String -Path $PSCommandPath -Pattern "SECAUDIT_COLLECTOR_TOKEN='(.+)'").Matches[0].Groups[1].Value.Trim()
+$hmac = New-Object System.Security.Cryptography.HMACSHA256 (,[Text.Encoding]::UTF8.GetBytes($token))
+$resultsSignature = [Convert]::ToBase64String($hmac.ComputeHash([Text.Encoding]::UTF8.GetBytes($resultsSha)))
+$hmac.Dispose()
 $parts = New-Object System.Collections.Generic.List[string]
 foreach ($item in @($out)) {
   $sf = Json-Escape $item.script_file
@@ -380,7 +410,7 @@ foreach ($item in @($out)) {
 $outputsJson = '[' + ($parts -join ',') + ']'
 $hostnameJson = Json-Escape $env:COMPUTERNAME
 $osJson = Json-Escape $osDetails
-$json = '{"schema":"secaudit-bundle/1","profile_id":__PROFILE_ID__,"version_id":__VERSION_ID__,"profile_version":"__VERSION_LABEL__","os":"windows","hostname":"' + $hostnameJson + '","os_details":"' + $osJson + '","collected_at":"' + $collected + '","results_sha256":"' + $resultsSha + '","collector_payload_sha256":"' + $payloadSha + '","collector_signature":"' + $signature + '","script_outputs":' + $outputsJson + '}'
+$json = '{"schema":"secaudit-bundle/1","profile_id":__PROFILE_ID__,"version_id":__VERSION_ID__,"profile_version":"__VERSION_LABEL__","os":"windows","hostname":"' + $hostnameJson + '","os_details":"' + $osJson + '","collected_at":"' + $collected + '","results_sha256":"' + $resultsSha + '","collector_payload_sha256":"' + $payloadSha + '","collector_signature":"' + $signature + '","enrollment_id":"' + $enrollmentId + '","signature_kind":"hmac-token","results_signature":"' + $resultsSignature + '","script_outputs":' + $outputsJson + '}'
 $work = Join-Path $env:TEMP ("secaudit-results-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $jsonPath = Join-Path $work 'bundle.json'
@@ -409,13 +439,30 @@ async def build_collector(
     version_id: int | None = None,
     actor: AuthUser | None = None,
 ) -> tuple[str, bytes, dict]:
-    """Load inputs, pack the signed launcher and the profile scripts."""
+    """Load inputs, register the download, pack the signed launcher and the profile scripts."""
     inputs = await gather_collector_inputs(db, profile_id, os_kind, version_id=version_id)
-    filename, content, meta = build_collector_content(inputs)
+    enrollment = CollectorEnrollment(
+        token=secrets.token_urlsafe(32),
+        created_by=actor.username if actor is not None else None,
+        expires_at=datetime.now(UTC) + timedelta(days=settings.collector_enrollment_ttl_days),
+    )
+    db.add(enrollment)
+    await db.flush()
+    filename, content, meta = build_collector_content(
+        inputs,
+        enrollment_id=enrollment.id,
+        enrollment_token=enrollment.token,
+    )
+    meta["enrollment_id"] = enrollment.id
     return filename, content, meta
 
 
-def build_collector_content(inputs: CollectorInputs) -> tuple[str, bytes, dict]:
+def build_collector_content(
+    inputs: CollectorInputs,
+    *,
+    enrollment_id: int | None = None,
+    enrollment_token: str | None = None,
+) -> tuple[str, bytes, dict]:
     """Sign the launcher body and pack it with the profile scripts."""
     body = compose_payload(inputs)
     payload_sha = _sha256_hex(body.encode("utf-8"))
@@ -444,6 +491,10 @@ def build_collector_content(inputs: CollectorInputs) -> tuple[str, bytes, dict]:
             f"# SECAUDIT_PAYLOAD_SHA256={payload_sha}\n"
             f"# SECAUDIT_SIGNATURE={signature}\n"
         )
+        if enrollment_id is not None:
+            header += f"# SECAUDIT_ENROLLMENT_ID={enrollment_id}\n"
+            if enrollment_token:
+                header += f"# SECAUDIT_COLLECTOR_TOKEN='{enrollment_token}'\n"
     else:
         filename = f"secaudit-collector-{inputs.profile.id}-linux.tar.gz"
         launcher_name = "run.sh"
@@ -457,6 +508,8 @@ def build_collector_content(inputs: CollectorInputs) -> tuple[str, bytes, dict]:
             f"SECAUDIT_PAYLOAD_SHA256={payload_sha}\n"
             f"SECAUDIT_SIGNATURE={signature}\n"
         )
+        if enrollment_id is not None:
+            header += f"SECAUDIT_ENROLLMENT_ID={enrollment_id}\n"
     blob = _pack_collector(inputs.os_kind, launcher_name, header + body, _compliance_files(inputs))
     return filename, blob, meta
 
@@ -507,7 +560,12 @@ def version_label_or(version: ProfileVersion | None) -> str:
 
 
 async def import_bundle(
-    db: AsyncSession, profile_id: int, data: bytes, user: AuthUser
+    db: AsyncSession,
+    profile_id: int,
+    data: bytes,
+    user: AuthUser,
+    *,
+    confirm_new_host: bool = False,
 ) -> dict:
     if len(data) > MAX_BUNDLE_BYTES:
         raise HTTPException(status_code=413, detail="Bundle is too large")
@@ -571,12 +629,95 @@ async def import_bundle(
         )
 
     collected_at = _parse_collected_at(bundle.get("collected_at"))
+    window = settings.collector_freshness_hours
+    if window and window > 0 and datetime.now(UTC) - collected_at > timedelta(hours=window):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Bundle is stale: collected_at {collected_at.isoformat()} is older than {window}h"
+        )
+
+    results_sha = str(bundle["results_sha256"])
+    enrollment_id_raw = bundle.get("enrollment_id")
+    signature_kind = str(bundle.get("signature_kind") or "")
+    results_signature = str(bundle.get("results_signature") or "")
+    ingress = "collector_unverified"
+    enrollment = None
+    if enrollment_id_raw is not None:
+        try:
+            enrollment = await db.get(CollectorEnrollment, int(enrollment_id_raw))
+        except (TypeError, ValueError):
+            enrollment = None
+        if enrollment is None:
+            raise HTTPException(
+                status_code=400, detail="Unknown collector enrollment - download the collector again"
+            )
+        if enrollment.expires_at is not None and enrollment.expires_at < datetime.now(UTC):
+            raise HTTPException(
+                status_code=400, detail="Collector enrollment has expired - download the collector again"
+            )
+        if signature_kind == "ed25519":
+            pubkey_b64 = str(bundle.get("collector_public_key") or "")
+            if not pubkey_b64 or not results_signature:
+                raise HTTPException(status_code=400, detail="Bundle has no collector key signature")
+            if enrollment.public_key is None:
+                # First import pins the key the collector generated on the isolated host.
+                enrollment.public_key = pubkey_b64
+            elif pubkey_b64 != enrollment.public_key:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Collector key does not match this enrollment - results were not signed by this collector"
+                )
+            try:
+                public_key = serialization.load_der_public_key(base64.b64decode(pubkey_b64, validate=True))
+                public_key.verify(base64.b64decode(results_signature, validate=True), results_sha.encode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Collector signature is invalid: results were not signed by this collector"
+                ) from exc
+            ingress = "collector_signed"
+        elif signature_kind == "hmac-token":
+            expected = hmac.new(
+                enrollment.token.encode("utf-8"), results_sha.encode("utf-8"), hashlib.sha256
+            ).digest()
+            try:
+                got = base64.b64decode(results_signature, validate=True)
+            except Exception:
+                got = b""
+            if not hmac.compare_digest(got, expected):
+                raise HTTPException(
+                    status_code=400, detail="Collector token signature is invalid"
+                )
+            ingress = "collector_token"
+        else:
+            raise HTTPException(status_code=400, detail="Bundle signature kind is not supported")
+        enrollment.last_used_at = datetime.now(UTC)
+
+    bundle_key = f"{enrollment_id_raw or 'legacy'}:{results_sha}"
+    replay = await db.execute(
+        select(CollectorImport.id).where(CollectorImport.bundle_key == bundle_key).limit(1)
+    )
+    if replay.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=409, detail="This bundle was already imported: identical results were accepted earlier"
+        )
+
     hostname = str(bundle["hostname"]).strip()
     if not hostname:
         raise HTTPException(status_code=400, detail="Bundle has no hostname")
 
-    host, host_created = await _match_or_create_host(db, hostname, os_kind, user)
+    host, host_created = await _match_or_create_host(
+        db, hostname, os_kind, user, confirm_new_host=confirm_new_host
+    )
     job = await _find_or_create_import_job(db, inputs.profile, OS_EXECUTION[os_kind], user)
+    package_dir = Path(inputs.profile.package_path) if inputs.profile.package_path else Path(settings.profiles_path)
+    snapshot = profile_snapshot_from_profile(inputs.profile, inputs.version)
+    snapshot["script_hashes"] = {
+        name: _sha256_hex(path.read_bytes())
+        for name in inputs.script_files
+        for path in [package_dir / name]
+        if path.is_file()
+    }
     run = JobRun(
         job_id=job.id,
         status=JobStatus.RUNNING,
@@ -584,9 +725,20 @@ async def import_bundle(
         is_partial=False,
         subset_kind="collector",
         started_at=collected_at,
+        profile_snapshot=snapshot,
+        ingress=ingress,
     )
     db.add(run)
     await db.flush()
+    db.add(
+        CollectorImport(
+            bundle_key=bundle_key,
+            enrollment_id=enrollment.id if enrollment is not None else None,
+            results_sha256=results_sha,
+            job_run_id=run.id,
+            imported_by=user.username,
+        )
+    )
 
     scripts = await _load_scripts(db, profile_id, OS_EXECUTION[os_kind])
     interpreter_rules: dict[str, list[dict]] = {}
@@ -688,6 +840,7 @@ async def import_bundle(
         "host_created": host_created,
         "results_count": len(results),
         "status": final_status.value,
+        "ingress": ingress,
     }
 
 
@@ -702,7 +855,12 @@ def _parse_collected_at(value: object) -> datetime:
 
 
 async def _match_or_create_host(
-    db: AsyncSession, hostname: str, os_kind: str, user: AuthUser
+    db: AsyncSession,
+    hostname: str,
+    os_kind: str,
+    user: AuthUser,
+    *,
+    confirm_new_host: bool = False,
 ) -> tuple[Host, bool]:
     host = (
         await db.execute(
@@ -711,6 +869,14 @@ async def _match_or_create_host(
     ).scalar_one_or_none()
     if host is not None:
         return host, False
+    if not confirm_new_host:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Host '{hostname}' is not in the inventory."
+                " Confirm host creation to import this bundle."
+            ),
+        )
     host = Host(
         name=hostname,
         hostname=hostname,

@@ -363,7 +363,7 @@ def test_delete_profile_route_rbac_auditor_forbidden(client: TestClient) -> None
   from app.models import UserRole
 
   auditor_headers = {
-    "Authorization": f"Bearer {create_local_token('auditor', [UserRole.AUDITOR.value])}"
+    "Authorization": f"Bearer {create_local_token('auditor', [UserRole.AUDITOR.value], local_source='fixture')}"
   }
   response = client.delete("/api/v1/profiles/1", headers=auditor_headers)
   assert response.status_code == 403

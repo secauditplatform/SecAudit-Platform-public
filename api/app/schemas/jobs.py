@@ -1,42 +1,23 @@
-import ipaddress
-import json
 from datetime import datetime
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.models import (
-    CategoryType,
     CheckStatus,
     CredentialType,
-    DeadLetterStatus,
     ExecutionType,
     JobScope,
     JobStatus,
     NetworkCheckMode,
-    NetworkVendor,
     NotificationChannelType,
     NotificationEventType,
-    ScriptKind,
     ScheduledReportDelivery,
     ScheduledReportFormat,
-    UserRole,
-    WaiverStatus,
 )
 
-from secaudit_core.aag_client import AAG_MAX_TIMEOUT_SECONDS
 from secaudit_core.cron import validate_cron_expression
-from secaudit_core.directory_discovery import (
-    DIRECTORY_IMPORT_LIMIT_MAX,
-    normalize_ou_field_map,
-    validate_computer_filter,
-)
-from secaudit_core.maintenance_windows import validate_hhmm, validate_tz
 from secaudit_core.sensitive_data import reject_secret_config
-
-T = TypeVar("T")
-
-
 
 from app.schemas.hosts import DynamicHostFilter
 
@@ -48,6 +29,7 @@ class CredentialBase(BaseModel):
     become_method: str | None = None
     become_username: str | None = None
     snmp_priv_protocol: str | None = None
+    winrm_auth: str | None = None
     description: str | None = None
 
 
@@ -79,6 +61,7 @@ class CredentialUpdate(BaseModel):
     become_username: str | None = None
     become_password: str | None = None
     snmp_priv_protocol: str | None = None
+    winrm_auth: str | None = None
     description: str | None = None
 
 
@@ -503,6 +486,7 @@ class JobRunRead(BaseModel):
     hosts_total: int | None = None
     hosts_done: int | None = None
     hosts_failed: int | None = None
+    run_ids: list[int] = []
 
 
 class JobRunHostRead(BaseModel):

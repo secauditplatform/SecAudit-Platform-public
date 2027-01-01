@@ -64,7 +64,11 @@ def test_network_script_emits_pass_fail(package_dir: Path) -> None:
         **dict(**__import__("os").environ),
         "SECAUDIT_CONFIG_FILE": str(fixture),
         "SECAUDIT_PREFER_CONFIG_FILE": "1",
+        "SECAUDIT_OFFLINE_MODE": "1",
     }
+    # Ensure offline purity: no device reachability env.
+    for key in ("resource_ip", "resource_user", "resource_pass", "SECAUDIT_HOST"):
+        env.pop(key, None)
     proc = subprocess.run(
         [sys.executable, str(script)],
         cwd=str(package_dir),
@@ -75,6 +79,12 @@ def test_network_script_emits_pass_fail(package_dir: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert PASS_FAIL_RE.search(proc.stdout), proc.stdout[:500]
+    if package_dir.name == "Cisco_IOS_15":
+        assert "LIVE_ONLY" in proc.stdout or "SKIP" in proc.stdout, proc.stdout[:800]
+        # Must not crash the whole pack when live shows are unavailable offline.
+        assert "EXEC_ERROR" not in proc.stdout
+        rule_hits = re.findall(r"\bRULE\d+\b", proc.stdout)
+        assert len(rule_hits) >= 10, proc.stdout[:800]
 
 
 def test_verify_network_platform_profiles_script() -> None:

@@ -26,6 +26,33 @@ EXPLAIN_MIN_TOKENS = 4000
 GENERATE_MIN_TOKENS = 8192
 DRAFT_TYPES = ("waiver", "remediation_plan", "audit_flow", "network", "playbook", "mapping")
 MAX_FINDINGS = 25
+# Task attributes that are not an Ansible module. Anything else in a draft task is one.
+_TASK_LEVEL_KEYS = frozenset(
+    {
+        "name",
+        "when",
+        "become",
+        "become_user",
+        "become_method",
+        "vars",
+        "register",
+        "notify",
+        "ignore_errors",
+        "failed_when",
+        "changed_when",
+        "retries",
+        "delay",
+        "until",
+        "tags",
+        "environment",
+        "delegate_to",
+        "loop",
+        "loop_control",
+        "run_once",
+        "no_log",
+        "check_mode",
+    }
+)
 _OFFICIAL_MARKERS = ("cis", "stig", "fstek", "fstec", "фстэк")
 
 _SYSTEM_PROMPTS = {
@@ -63,6 +90,22 @@ _SYSTEM_PROMPTS = {
         "If the request does not describe checks for one custom profile, reply with "
         '{"error": "The request did not describe any checks"} and an empty rules list.'
     ),
+    "remediation": (
+        "Reply with one JSON object and no other text. Keys: diff, task, comment. "
+        "Propose one fix covering every cited FAIL. "
+        "diff: a unified diff against the remediation script given in the input, "
+        "with --- and +++ header lines and @@ hunks that apply to that exact script. "
+        "task: one ansible task as a JSON object with one module key and optional "
+        "name/when/become keys, only when script_kind=yml. "
+        "Fix only the cited rules. Do not delete or break the other checks in the script. "
+        "Use only values that appear in the input: rule parameters, the script, or its "
+        "env defaults. Never invent IP addresses, hostnames, paths, or numbers. "
+        "If a required value is missing from the input, reply with "
+        '{"error": "The required value is not in the input"} instead of a fix. '
+        "comment: one short sentence on what the fix changes. "
+        "If the findings do not describe a fixable misconfiguration, reply with "
+        '{"error": "The findings do not describe a fixable misconfiguration"}.'
+    ),
 }
 
 
@@ -87,7 +130,7 @@ def token_limit(kind: str, configured: int) -> int:
     """Generate needs room for the description, every rule, and a real check script."""
     if kind == "explain":
         return max(configured, EXPLAIN_MIN_TOKENS)
-    if kind == "generate":
+    if kind in ("generate", "remediation"):
         return max(configured, GENERATE_MIN_TOKENS)
     return configured
 
@@ -449,6 +492,236 @@ def build_explain_fragment(findings: list[Mapping[str, Any]], *, run_id: int) ->
         if rule_text:
             lines.append(f"rule_text={rule_text}")
     return redact_fragment("\n".join(lines))[:24000]
+
+
+def build_remediation_fragment(
+    findings: list[Mapping[str, Any]],
+    *,
+    run_id: int,
+    script_name: str,
+    script: str,
+) -> str:
+    """Explain facts for the cited FAILs plus the remediation script the model must patch."""
+    kind = "yml" if script_name.lower().endswith((".yml", ".yaml")) else script_name.rsplit(".", 1)[-1]
+    lines = [
+        build_explain_fragment(list(findings), run_id=run_id),
+        "",
+        f"remediation_script={script_name}",
+        f"script_kind={kind}",
+        "--- script ---",
+        script,
+        "--- end script ---",
+    ]
+    return redact_fragment("\n".join(lines))[:24000]
+
+
+_HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def apply_unified_diff(original: str, diff: str) -> tuple[str, str | None]:
+    """Apply a strict unified diff to ``original``. Returns (patched, error).
+
+    No fuzzy matching: every context and removed line must equal the script exactly.
+    A hunk that does not fit leaves the script untouched and returns one error.
+    """
+    raw_lines = [line.rstrip("\r") for line in (diff or "").split("\n")]
+    while raw_lines and not raw_lines[-1]:
+        raw_lines.pop()
+    start = next((i for i, line in enumerate(raw_lines) if line.startswith(("---", "@@"))), -1)
+    if start < 0:
+        return original, "Draft diff has no hunks"
+    source = original.split("\n")
+    trailing = original.endswith("\n")
+    if trailing:
+        source = source[:-1]
+    out: list[str] = []
+    pos = 0
+    index = start
+    matched_hunks = 0
+    while index < len(raw_lines):
+        header = _HUNK_HEADER.match(raw_lines[index])
+        if header is None:
+            if raw_lines[index].startswith(("---", "+++")):
+                index += 1
+                continue
+            return original, f"Draft diff line is not a hunk: {raw_lines[index][:80]}"
+        old_start = int(header.group(1))
+        old_count = int(header.group(2)) if header.group(2) is not None else 1
+        index += 1
+        body: list[str] = []
+        while index < len(raw_lines) and not raw_lines[index].startswith("@@"):
+            body.append(raw_lines[index])
+            index += 1
+
+        def body_lines():
+            for line in body:
+                # Models emit a bare empty line for an empty context line.
+                if line.startswith("\\"):
+                    continue
+                yield (" ", "") if not line else (line[0], line[1:])
+
+        expected = [text for tag, text in body_lines() if tag in ("-", " ")]
+        if not expected:
+            # Insert-only hunk: pure addition before line old_start.
+            insert_at = min(max(old_start if old_count == 0 else old_start - 1, pos), len(source))
+            out.extend(source[pos:insert_at])
+            out.extend(text for tag, text in body_lines() if tag == "+")
+            pos = insert_at
+            matched_hunks += 1
+            continue
+        # Model headers often miscount lines: locate the hunk by content instead of
+        # trusting old_start (search forward like patch -F0, still exact line match).
+        match_at = -1
+        for start_pos in range(pos, len(source) - len(expected) + 1):
+            if all(_line_eq(source[start_pos + k], expected[k]) for k in range(len(expected))):
+                match_at = start_pos
+                break
+        if match_at < 0:
+            return original, "Draft diff does not match the current script"
+        out.extend(source[pos:match_at])
+        consumed = match_at
+        for tag, text in body_lines():
+            if tag == "+":
+                out.append(text)
+            else:
+                if consumed >= len(source) or not _line_eq(source[consumed], text):
+                    return original, "Draft diff does not match the current script"
+                if tag == " ":
+                    out.append(source[consumed])
+                consumed += 1
+        pos = consumed
+        matched_hunks += 1
+    if matched_hunks == 0:
+        return original, "Draft diff has no hunks"
+    out.extend(source[pos:])
+    patched = "\n".join(out)
+    if out and trailing:
+        patched += "\n"
+    return patched, None
+
+
+def _line_eq(source_line: str, diff_line: str) -> bool:
+    """Exact modulo trailing whitespace: models misjudge trailing spaces."""
+    return source_line.rstrip() == diff_line.rstrip()
+
+
+def _draft_play_text(task: dict[str, Any]) -> str:
+    """Serialize one task as a play appended to a YAML remediation playbook."""
+    import yaml
+
+    body = yaml.safe_dump(dict(task), default_flow_style=False, sort_keys=False).rstrip("\n")
+    lines = body.split("\n")
+    indented = ["    - " + lines[0]] + ["      " + line for line in lines[1:]]
+    return "- name: AAG fix draft\n  hosts: all\n  tasks:\n" + "\n".join(indented) + "\n"
+
+
+def _playbook_errors(text: str) -> list[str]:
+    """YAML parse plus the same controller policy a playbook import runs."""
+    import yaml
+
+    from secaudit_core.playbook_security import PlaybookSecurityError, assert_playbook_local_execution_policy
+
+    try:
+        loaded = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return [f"Invalid playbook YAML: {exc}"]
+    if not isinstance(loaded, list):
+        return ["Playbook YAML must be a list of plays"]
+    try:
+        assert_playbook_local_execution_policy(text)
+    except PlaybookSecurityError as exc:
+        return [str(exc)]
+    return []
+
+
+_IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+
+
+def _invented_address_errors(patched: str, original: str, context_text: str) -> list[str]:
+    """Reject patch lines that introduce addresses absent from the script and the rules."""
+    allowed = f"{original}\n{context_text}"
+    invented = sorted({ip for ip in _IP_RE.findall(patched) if ip not in allowed})
+    return [f"Draft invents the address {ip}, which is not in the script or rules" for ip in invented[:3]]
+
+
+def remediation_draft_payload(
+    raw: str,
+    *,
+    script_name: str,
+    original: str,
+    context_text: str = "",
+) -> tuple[dict[str, Any], list[str]]:
+    """Turn a model reply into a stored draft. Empty errors mean the draft is usable.
+
+    The script is linted with the same checker a generated package uses; an ansible
+    task goes through the same controller policy a playbook import runs. Patch lines
+    may not introduce addresses the script and the cited rules never mention.
+    """
+    from secaudit_core.aag_script_lint import lint_generated_script
+
+    payload = _json_object(raw)
+    diff = str(payload.get("diff") or "").strip()
+    task = payload.get("task")
+    comment = str(payload.get("comment") or "").strip()[:300]
+    is_yaml = script_name.lower().endswith((".yml", ".yaml"))
+    if not diff and not (isinstance(task, dict) and task):
+        return {}, [str(payload.get("error") or "The draft did not contain a fix")[:300]]
+    if diff and isinstance(task, dict) and task:
+        return {}, ["Draft must contain either a diff or one ansible task"]
+    if diff:
+        patched, diff_error = apply_unified_diff(original, diff)
+        if diff_error:
+            return {}, [diff_error]
+        errors = _playbook_errors(patched) if is_yaml else lint_generated_script(script_name, patched)
+        errors = errors + _invented_address_errors(patched, original, context_text)
+        return (
+            {
+                "mode": "diff",
+                "script_name": script_name,
+                "diff": diff,
+                "result_script": patched,
+                "comment": comment,
+            },
+            errors,
+        )
+    if not is_yaml:
+        return {}, ["An ansible task needs a YAML remediation script"]
+    module_keys = [key for key in task if key not in _TASK_LEVEL_KEYS]
+    if len(module_keys) != 1:
+        return {}, ["Ansible task must contain exactly one module"]
+    base = original if not original or original.endswith("\n") else original + "\n"
+    patched = base + _draft_play_text(task)
+    return (
+        {
+            "mode": "ansible",
+            "script_name": script_name,
+            "task": _draft_play_text(task),
+            "result_script": patched,
+            "comment": comment,
+        },
+        _playbook_errors(patched) + _invented_address_errors(patched, original, context_text),
+    )
+
+
+def finalize_remediation_script(draft: Mapping[str, Any], original: str) -> tuple[str, list[str]]:
+    """Re-apply a stored draft to the current script. Empty errors mean the write is safe.
+
+    Accept runs this again so a script that changed after the draft was queued is
+    never silently overwritten with a stale patch.
+    """
+    from secaudit_core.aag_script_lint import lint_generated_script
+
+    script_name = str(draft.get("script_name") or "check.sh")
+    if draft.get("mode") == "ansible":
+        base = original if not original or original.endswith("\n") else original + "\n"
+        patched = base + str(draft.get("task") or "")
+        return patched, _playbook_errors(patched)
+    patched, diff_error = apply_unified_diff(original, str(draft.get("diff") or ""))
+    if diff_error:
+        return original, [diff_error]
+    is_yaml = script_name.lower().endswith((".yml", ".yaml"))
+    errors = _playbook_errors(patched) if is_yaml else lint_generated_script(script_name, patched)
+    return patched, errors
 
 
 def parse_explain_sections(raw: str) -> list[dict[str, Any]]:

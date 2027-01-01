@@ -6,6 +6,7 @@ import { FileInputField } from "./ui/FileInputField";
 import { Panel } from "./ui/Panel";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 const VENDORS: NetworkVendor[] = [
   "cisco_ios",
@@ -48,7 +49,7 @@ export function NetworkConfigUploadPanel({
   const [hostId, setHostId] = useState<number | "">("");
 
   const configs = useQuery({
-    queryKey: ["network-configs", jobId],
+    queryKey: qk.of("network-configs", jobId),
     queryFn: () => api.listNetworkConfigs(jobId!),
     enabled: jobId != null,
   });
@@ -62,7 +63,7 @@ export function NetworkConfigUploadPanel({
       });
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["network-configs", jobId] });
+      queryClient.invalidateQueries({ queryKey: qk.of("network-configs", jobId) });
       setFile(null);
       toast.success(t("network.configUploaded"));
     },

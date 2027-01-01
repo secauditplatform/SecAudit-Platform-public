@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveWsBaseUrl } from "./wsUrl";
+import { jobRunWebSocketUrl, resolveWsBaseUrl } from "./wsUrl";
 
 describe("resolveWsBaseUrl", () => {
   it("upgrades ws:// override to wss:// on https pages", () => {
@@ -50,6 +50,12 @@ describe("resolveWsBaseUrl", () => {
   it("preserves non-default ports on the current origin", () => {
     expect(resolveWsBaseUrl(null, { protocol: "https:", host: "app.example:8443" })).toBe(
       "wss://app.example:8443"
+    );
+  });
+
+  it("builds the job-run socket on the page origin", () => {
+    expect(jobRunWebSocketUrl(614, null, { protocol: "https:", host: "secaudit.example" })).toBe(
+      "wss://secaudit.example/api/v1/ws/job-runs/614"
     );
   });
 });

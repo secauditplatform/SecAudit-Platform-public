@@ -1,4 +1,5 @@
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import "./host-picker.css";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { AuditorRouteGuard } from "../auth/AuditorRouteGuard";
 import { useAuth } from "../auth/AuthProvider";
@@ -6,7 +7,7 @@ import { Breadcrumbs } from "./Breadcrumbs";
 import { GlobalSearch } from "./GlobalSearch";
 import { ScrollToTop, scrollAppToTop } from "./ScrollToTop";
 import { InboxBell } from "./InboxBell";
-import { SettingsPanel } from "./SettingsPanel";
+const SettingsPanel = lazy(() => import("./SettingsPanel").then((mod) => ({ default: mod.SettingsPanel })));
 import { Spinner } from "./ui/Spinner";
 import { APP_REPO_URL, APP_VERSION } from "../constants/version";
 import { useTranslation } from "../i18n/I18nProvider";
@@ -61,6 +62,7 @@ const NAV_ICONS: Record<NavRouteId, typeof IconDashboard> = {
   aagConnection: IconAagConnection,
   aagExplain: IconAagExplain,
   aagGenerate: IconAagGenerate,
+  aagRemediation: IconRemediation,
 };
 
 function readSidebarCollapsed(): boolean {
@@ -136,7 +138,9 @@ export function Layout() {
         {!isAuditorPortal ? <GlobalSearch /> : null}
         <div className="pf-masthead__user">
           <InboxBell />
-          <SettingsPanel />
+          <Suspense fallback={null}>
+            <SettingsPanel />
+          </Suspense>
           <span className="pf-masthead__meta">
             <span className="pf-masthead__username">{username}</span>
             {import.meta.env.VITE_AUTH_ENABLED !== "false" && (

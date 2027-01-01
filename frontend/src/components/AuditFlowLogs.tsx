@@ -5,6 +5,7 @@ import { useAuth } from "../auth/AuthProvider";
 import { useTranslation } from "../i18n/I18nProvider";
 import { authenticateWebSocket } from "../utils/wsAuth";
 import { resolveWsBaseUrl } from "../utils/wsUrl";
+import { qk } from "../api/queryKeys";
 
 type AuditFlowLogsProps = {
   runId: number;
@@ -57,8 +58,8 @@ export function AuditFlowLogs({ runId, runStatus }: AuditFlowLogsProps) {
   }, [runId]);
 
   const logsQuery = useQuery({
-    queryKey: ["audit-flow-logs", runId],
-    queryFn: () => api.getAuditFlowLogs(runId),
+    queryKey: qk.of("audit-flow-logs", runId),
+    queryFn: ({ signal }) => api.getAuditFlowLogs(runId, signal),
     enabled: canLoad,
     refetchInterval: !isActiveStatus(runStatus) || wsConnected ? false : 1500,
     staleTime: 0,

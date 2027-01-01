@@ -28,8 +28,9 @@ def apply_celery_redis_config(conf, settings: SecAuditSettings) -> None:
     conf.broker_url = settings.celery_broker_url_effective
     conf.result_backend = settings.celery_result_backend_effective
     transport = settings.celery_transport_options()
-    if not transport:
-        return
+    # A long-running unacked task must not be redelivered mid-run (R&D 3.3.1).
+    transport = dict(transport)
+    transport["visibility_timeout"] = int(settings.celery_visibility_timeout)
     conf.broker_transport_options = transport
     conf.result_backend_transport_options = dict(transport)
 

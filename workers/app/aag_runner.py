@@ -22,6 +22,7 @@ from secaudit_core.aag_client import (
     complete_chat,
     generated_package_files,
     package_request_errors,
+    remediation_draft_payload,
     token_limit,
     write_generated_package,
 )
@@ -293,6 +294,35 @@ def run_aag_artifact(artifact_id: int, *, database_url: str, settings: SecAuditS
                 db.commit()
                 return
             meta["files"] = files
+            meta["validation_errors"] = []
+        elif artifact.kind == "remediation":
+            rem = meta.get("remediation") if isinstance(meta.get("remediation"), dict) else {}
+            draft, errors = remediation_draft_payload(
+                text,
+                script_name=str(rem.get("script_name") or ""),
+                original=str(rem.get("script") or ""),
+                # Rule parameters cited in the prompt are allowed address sources.
+                context_text=artifact.prompt_redacted,
+            )
+            if errors:
+                artifact.status = "failed"
+                artifact.response_text = None
+                artifact.error_message = "; ".join(errors)[:500]
+                artifact.finished_at = datetime.now(UTC)
+                meta["validation_errors"] = errors
+                artifact.meta_json = meta
+                _journal(
+                    db,
+                    artifact,
+                    row,
+                    outcome="failed",
+                    error_code="invalid_draft",
+                    duration_ms=elapsed,
+                    token_count=result.token_count,
+                )
+                db.commit()
+                return
+            meta["draft"] = draft
             meta["validation_errors"] = []
         artifact.meta_json = meta
         _journal(

@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from sqlalchemy import and_, exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -134,10 +134,22 @@ class PlaybookService:
             .order_by(JobRun.created_at.desc())
             .limit(limit)
         )
+        if scope is not None or platform is not None:
+            query = query.join(Playbook, Job.playbook_id == Playbook.id)
         if scope is not None:
-            query = query.join(Playbook, Job.playbook_id == Playbook.id).where(Playbook.scope == scope)
+            query = query.where(Playbook.scope == scope)
         if platform is not None:
-            query = query.where(self._job_matches_platform(platform))
+            # Playbook.platform is the catalog tab. Host OS is only a fallback for
+            # legacy rows, and runs whose job has no hosts still belong to that tab.
+            query = query.where(
+                or_(
+                    Playbook.platform == platform,
+                    and_(
+                        or_(Playbook.platform.is_(None), Playbook.platform == ""),
+                        self._job_matches_platform(platform),
+                    ),
+                )
+            )
         if playbook_id is not None:
             query = query.where(Job.playbook_id == playbook_id)
         query = apply_job_scope(query, user)

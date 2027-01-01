@@ -24,7 +24,7 @@ class Settings(SecAuditSettings):
     auth_idle_timeout_seconds: int = 14400
     # When true, username/password login authenticates against DB users
     # managed via the Users API/UI — there is no env-backed fallback account.
-    local_auth_enabled: bool = False
+    local_auth_enabled: bool = True
     # Short-lived access tokens; refresh rotates roles/active checks.
     local_auth_token_ttl_seconds: int = 900
     local_auth_refresh_token_ttl_seconds: int = 86400
@@ -42,6 +42,14 @@ class Settings(SecAuditSettings):
     # Lifetime of a pending (unconfirmed) TOTP enrollment secret held in Redis.
     local_auth_mfa_setup_ttl_seconds: int = 600
     local_auth_mfa_recovery_code_count: int = 8
+    # Comma-separated roles that must enroll TOTP before using the API.
+    # Admin is never required, even if listed here.
+    local_auth_mfa_required_roles: str = ""
+    # Temporary lock after this many failed local logins for one username.
+    local_auth_lockout_failures: int = 10
+    local_auth_lockout_seconds: int = 300
+    api_key_rate_limit_max_attempts: int = 120
+    api_key_rate_limit_window_seconds: int = 60
 
     # Opt-in first local admin (created only when the users table is empty).
     bootstrap_admin_username: str | None = None

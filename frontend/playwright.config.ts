@@ -41,6 +41,9 @@ export default defineConfig({
             NOTIFICATIONS_ENABLED: "false",
             OBJECT_RBAC_ENABLED: "false",
             SECRET_KEY: process.env.SECRET_KEY ?? "ci-test-secret-key-32chars-minimum",
+            CORS_ORIGINS:
+              process.env.CORS_ORIGINS ??
+              "http://127.0.0.1:4173,http://localhost:4173,http://127.0.0.1:5173,http://localhost:5173",
             POSTGRES_HOST: process.env.POSTGRES_HOST ?? "127.0.0.1",
             POSTGRES_PORT: process.env.POSTGRES_PORT ?? "5432",
             POSTGRES_DB: process.env.POSTGRES_DB ?? "secaudit",

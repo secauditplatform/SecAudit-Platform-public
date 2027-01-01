@@ -8,6 +8,7 @@ import { useConfirm } from "./ui/ConfirmDialog";
 import { Panel } from "./ui/Panel";
 import { PasswordInput } from "./ui/PasswordInput";
 import { useToast } from "./ui/Toast";
+import { qk } from "../api/queryKeys";
 
 type DirectoryForm = Omit<DirectorySourceInput, "import_limit" | "computer_filter" | "ou_field_map"> & {
   bind_password: string;
@@ -75,12 +76,12 @@ export function DirectoryDiscoveryPanel({ canExecute }: { canExecute: boolean })
   const syncStatus = useRef(new Map<number, string>());
 
   const sources = useQuery({
-    queryKey: ["directory-sources"],
+    queryKey: qk.of("directory-sources"),
     queryFn: api.directorySources,
   });
   const syncs = useQuery({
-    queryKey: ["directory-syncs"],
-    queryFn: api.directorySyncs,
+    queryKey: qk.of("directory-syncs"),
+    queryFn: ({ signal }) => api.directorySyncs(signal),
     refetchInterval: (query) => {
       const live = query.state.data?.some((item) => item.status === "pending" || item.status === "running");
       return live ? 3000 : false;
@@ -107,7 +108,7 @@ export function DirectoryDiscoveryPanel({ canExecute }: { canExecute: boolean })
       syncStatus.current.set(sync.id, sync.status);
     }
     if (refreshHosts) {
-      void queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      void queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
     }
   }, [syncs.data, queryClient]);
 
@@ -136,9 +137,9 @@ export function DirectoryDiscoveryPanel({ canExecute }: { canExecute: boolean })
   };
 
   const invalidate = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["directory-sources"] });
-    await queryClient.invalidateQueries({ queryKey: ["directory-syncs"] });
-    await queryClient.invalidateQueries({ queryKey: ["hosts"] });
+    await queryClient.invalidateQueries({ queryKey: qk.of("directory-sources") });
+    await queryClient.invalidateQueries({ queryKey: qk.of("directory-syncs") });
+    await queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
   };
 
   const saveMutation = useMutation({
@@ -193,7 +194,7 @@ export function DirectoryDiscoveryPanel({ canExecute }: { canExecute: boolean })
     mutationFn: (sourceId: number) => api.startDirectorySync(sourceId),
     onSuccess: async () => {
       toast.success(t("hosts.directorySyncStarted"));
-      await queryClient.invalidateQueries({ queryKey: ["directory-syncs"] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("directory-syncs") });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });

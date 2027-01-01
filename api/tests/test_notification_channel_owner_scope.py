@@ -73,6 +73,9 @@ def test_deliver_notifications_skips_foreign_engineer_channel(monkeypatch):
         def scalars(self):
             return MagicMock(all=lambda: [alice_channel, bob_channel])
 
+        def scalar_one_or_none(self):
+            return None
+
     db = MagicMock()
     db.execute.return_value = _Result()
     delivered: list[str] = []
@@ -107,7 +110,9 @@ async def test_list_notification_channels_scoped_for_engineer(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_notification_channel_denies_foreign_engineer():
+async def test_get_notification_channel_allows_cross_owner_when_scope_disabled():
+    from datetime import UTC, datetime
+
     channel = NotificationChannel(
         id=5,
         name="foreign",
@@ -115,20 +120,21 @@ async def test_get_notification_channel_denies_foreign_engineer():
         is_active=True,
         events=[NotificationEventType.RUN_FAILED.value],
         owner_sub="local:bob",
+        created_at=datetime.now(UTC),
+        updated_at=datetime.now(UTC),
     )
     fake_db = AsyncMock()
     fake_db.get = AsyncMock(return_value=channel)
 
-    with pytest.raises(HTTPException) as exc:
-        await notifications_router.get_notification_channel(
-            channel_id=5,
-            db=fake_db,
-            user=AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value]),
-        )
-    assert exc.value.status_code == 404
+    result = await notifications_router.get_notification_channel(
+        channel_id=5,
+        db=fake_db,
+        user=AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value]),
+    )
+    assert result.id == 5
 
 
-def test_assign_notification_channel_owner_engineer_only():
+def test_assign_notification_channel_owner_platform_wide_without_engineer_scope():
     channel = NotificationChannel(
         name="mine",
         channel_type=NotificationChannelType.WEBHOOK,
@@ -139,7 +145,7 @@ def test_assign_notification_channel_owner_engineer_only():
         channel,
         AuthUser(sub="local:eng1", username="eng1", roles=[UserRole.OPERATOR.value]),
     )
-    assert channel.owner_sub == "local:eng1"
+    assert channel.owner_sub is None
 
     platform = NotificationChannel(
         name="platform",

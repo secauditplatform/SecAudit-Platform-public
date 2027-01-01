@@ -1,4 +1,4 @@
-﻿"""Tests for profile catalog quality API (filters, versioning, sync, bulk)."""
+"""Tests for profile catalog quality API (filters, versioning, sync, bulk)."""
 
 from __future__ import annotations
 
@@ -248,7 +248,9 @@ def test_profile_sync_endpoint(client: TestClient, engineer_headers: dict[str, s
 
 
 def test_bulk_enable_requires_operator(client: TestClient) -> None:
-    auditor_token = create_local_token("auditor", [UserRole.AUDITOR.value])
+    auditor_token = create_local_token(
+        "auditor", [UserRole.AUDITOR.value], local_source="fixture"
+    )
     response = client.post(
         "/api/v1/profiles/bulk/enable",
         headers={"Authorization": f"Bearer {auditor_token}"},

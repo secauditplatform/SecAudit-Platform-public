@@ -35,6 +35,8 @@ class RelayHostPayload(BaseModel):
     become_method: str | None = None
     become_username: str | None = None
     become_password: str | None = None
+    ssh_host_key_fingerprint: str | None = None
+    ssh_known_hosts_entry: str | None = None
 
 
 class RelayPlaybookPayload(BaseModel):

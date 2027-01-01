@@ -61,6 +61,7 @@ def transition_approve(
 ) -> None:
     if waiver.status != WaiverStatus.PENDING or not waiver.is_active:
         raise HTTPException(status_code=400, detail="Only pending waivers can be approved")
+    # Strict four-eyes ships enabled: even an admin cannot approve their own request.
     if waiver.requested_by == actor_name(user) and (
         settings.waiver_strict_four_eyes or not user.has_role(UserRole.ADMIN)
     ):
@@ -168,6 +169,37 @@ async def list_waivers(
         stmt = stmt.where(ComplianceWaiver.is_active.is_(False))
     result = await db.execute(stmt)
     return list(result.scalars().all())
+
+
+async def list_waivers_page(
+    db: AsyncSession,
+    user: AuthUser,
+    *,
+    offset: int,
+    limit: int,
+    profile_id: int | None = None,
+    host_id: int | None = None,
+    job_id: int | None = None,
+    status: WaiverStatus | None = None,
+    active_only: bool | None = None,
+) -> tuple[list[ComplianceWaiver], int]:
+    from app.pagination import paginate_scalars
+
+    stmt = select(ComplianceWaiver).order_by(ComplianceWaiver.id.desc())
+    stmt = apply_waiver_scope(apply_owner_scope(stmt, ComplianceWaiver.owner_sub, user), user)
+    if profile_id is not None:
+        stmt = stmt.where(ComplianceWaiver.profile_id == profile_id)
+    if host_id is not None:
+        stmt = stmt.where(ComplianceWaiver.host_id == host_id)
+    if job_id is not None:
+        stmt = stmt.where(ComplianceWaiver.job_id == job_id)
+    if status is not None:
+        stmt = stmt.where(ComplianceWaiver.status == status)
+    if active_only is True:
+        stmt = stmt.where(ComplianceWaiver.is_active.is_(True))
+    elif active_only is False:
+        stmt = stmt.where(ComplianceWaiver.is_active.is_(False))
+    return await paginate_scalars(db, stmt, offset=offset, limit=limit)
 
 
 def waiver_rule_label(waiver: ComplianceWaiver) -> str:

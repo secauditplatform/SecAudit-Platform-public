@@ -94,6 +94,8 @@ class Profile(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     # Declarations from the package variables.json. Empty until the package is synced.
     variable_schema: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    # Cached at import/resync/rule edit so GET /profiles does not read package files.
+    rules_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     category: Mapped["Category | None"] = relationship(back_populates="profiles")
@@ -128,6 +130,8 @@ class ProfileVersion(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_by: Mapped[str | None] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Script file -> sha256 at the moment this version was captured.
+    script_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class CheckScript(Base):
@@ -164,6 +168,85 @@ class CheckScript(Base):
 
     profile: Mapped["Profile"] = relationship(back_populates="check_scripts")
     interpreter_rules: Mapped[list["InterpreterRule"]] = relationship(back_populates="check_script")
+
+
+class CheckScriptVersion(Base):
+    """Immutable snapshot of a check script write: content, hash, author, origin.
+
+    Every path that writes a script file records a row here, so the executed
+    content can always be traced back to who changed it and when.
+    """
+
+    __tablename__ = "check_script_versions"
+    __table_args__ = (Index("ix_check_script_versions_script", "check_script_id", "id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    check_script_id: Mapped[int] = mapped_column(
+        ForeignKey("check_scripts.id", ondelete="CASCADE"), nullable=False
+    )
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class CheckOutput(Base):
+    """One raw-output blob per (run, host): replaces per-rule duplication (R&D 3.3.4)."""
+
+    __tablename__ = "check_outputs"
+    __table_args__ = (
+        UniqueConstraint("job_run_id", "host_id", name="uq_check_output_run_host"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    job_run_id: Mapped[int] = mapped_column(
+        ForeignKey("job_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    host_id: Mapped[int] = mapped_column(
+        ForeignKey("hosts.id"), nullable=False, index=True
+    )
+    output: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CollectorEnrollment(Base):
+    """One offline collector download: binds its results to a per-collector trust root."""
+
+    __tablename__ = "collector_enrollments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Random per-download secret; Windows launchers sign results with it (HMAC).
+    token: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    # Ed25519 public key generated on the isolated host, pinned at the first import.
+    public_key: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class CollectorImport(Base):
+    """One accepted offline bundle; the unique key rejects replays of the same results."""
+
+    __tablename__ = "collector_imports"
+    __table_args__ = (
+        UniqueConstraint("bundle_key", name="uq_collector_import_bundle"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bundle_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    enrollment_id: Mapped[int | None] = mapped_column(
+        ForeignKey("collector_enrollments.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    results_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    job_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey("job_runs.id", ondelete="SET NULL"), nullable=True
+    )
+    imported_by: Mapped[str | None] = mapped_column(String(128))
+    imported_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class Rule(Base):
@@ -244,6 +327,22 @@ class ApiKey(Base):
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+
+
+class RelayAgent(Base):
+    """Per-zone relay worker credentials (R&D §3.2.2)."""
+
+    __tablename__ = "relay_agents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    zone: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    token_hash: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    encrypted_signing_key: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", server_default="active")
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class AuditLog(Base):
@@ -349,6 +448,8 @@ class Credential(Base):
     encrypted_become_secret: Mapped[str | None] = mapped_column(Text)
     skip_become: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     snmp_priv_protocol: Mapped[str | None] = mapped_column(String(32))
+    # WinRM only: ntlm (default), kerberos, credssp. NTLM stays the stored default.
+    winrm_auth: Mapped[str] = mapped_column(String(16), nullable=False, default="ntlm", server_default="ntlm")
     description: Mapped[str | None] = mapped_column(Text)
     owner_sub: Mapped[str | None] = mapped_column(String(256), index=True)
     is_ephemeral: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -371,6 +472,8 @@ class Host(Base):
     zone: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     credential_id: Mapped[int | None] = mapped_column(ForeignKey("credentials.id", ondelete="SET NULL"))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Hypervisor power: "powered_off" drops the host from scheduled runs.
+    power_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     is_ephemeral: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     owner_sub: Mapped[str | None] = mapped_column(String(256), index=True)
     ssh_host_key_fingerprint: Mapped[str | None] = mapped_column(String(128))
@@ -378,6 +481,8 @@ class Host(Base):
     network_vendor: Mapped[NetworkVendor | None] = mapped_column(
         _pg_str_enum(NetworkVendor, "networkvendor"), nullable=True
     )
+    # cli/netmiko when empty. Also netconf, restconf, rest.
+    network_transport: Mapped[str | None] = mapped_column(String(16), nullable=True)
     os_family: Mapped[str | None] = mapped_column(String(32), nullable=True)
     os_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -516,6 +621,53 @@ class DirectorySync(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     source: Mapped["DirectorySource"] = relationship(back_populates="syncs")
+
+
+class InventorySource(Base):
+    """Read-only inventory connector: FreeIPA, ALD Pro, NetBox, Proxmox, vSphere."""
+
+    __tablename__ = "inventory_sources"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    username: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    encrypted_secret: Mapped[str] = mapped_column(Text, nullable=False)
+    verify_tls: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    cron_expression: Mapped[str | None] = mapped_column(String(128))
+    is_scheduled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    last_scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    owner_sub: Mapped[str | None] = mapped_column(String(256), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    syncs: Mapped[list["InventorySourceSync"]] = relationship(
+        back_populates="source", cascade="all, delete-orphan"
+    )
+
+
+class InventorySourceSync(Base):
+    __tablename__ = "inventory_source_syncs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    source_id: Mapped[int] = mapped_column(
+        ForeignKey("inventory_sources.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[JobStatus] = mapped_column(
+        Enum(JobStatus, name="jobstatus", **_PG_ENUM_KW), default=JobStatus.PENDING
+    )
+    hosts_found: Mapped[int] = mapped_column(Integer, default=0)
+    hosts_created: Mapped[int] = mapped_column(Integer, default=0)
+    hosts_updated: Mapped[int] = mapped_column(Integer, default=0)
+    hosts_matched: Mapped[int] = mapped_column(Integer, default=0)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    owner_sub: Mapped[str | None] = mapped_column(String(256), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    source: Mapped["InventorySource"] = relationship(back_populates="syncs")
 
 
 class TaskOutbox(Base):
@@ -751,6 +903,9 @@ class JobRun(Base):
     # Execution zone (R&D §3.3.1): set = this run is claimed by the zone relay
     # through the /relay API, never dispatched to the central worker.
     zone: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # How the results entered the platform: collector_signed / collector_token /
+    # collector_unverified for offline imports; null for regular runs.
+    ingress: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_run_id: Mapped[int | None] = mapped_column(
         ForeignKey("job_runs.id", ondelete="SET NULL"), nullable=True, index=True
     )
@@ -765,6 +920,7 @@ class JobRun(Base):
     hosts_failed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Set when this run checks a profile other than jobs.profile_id.
     profile_id: Mapped[int | None] = mapped_column(ForeignKey("profiles.id", ondelete="SET NULL"), nullable=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     job: Mapped["Job"] = relationship(back_populates="runs", foreign_keys=[job_id])
@@ -822,6 +978,11 @@ class CheckResult(Base):
     job_run_id: Mapped[int] = mapped_column(ForeignKey("job_runs.id"), nullable=False, index=True)
     host_id: Mapped[int] = mapped_column(ForeignKey("hosts.id"), nullable=False, index=True)
     rule_tech_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    # Raw script output lives in check_outputs (R&D 3.3.4); legacy runs keep the
+    # inline raw_output column filled.
+    output_id: Mapped[int | None] = mapped_column(
+        ForeignKey("check_outputs.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     status: Mapped[CheckStatus] = mapped_column(
         Enum(CheckStatus, name="checkstatus", **_PG_ENUM_KW), nullable=False
     )
@@ -933,7 +1094,8 @@ class RemediationJob(Base):
     # Optional rule-scoped remediation (rule_tech_name list). Empty/null = all scripts.
     rule_tech_names: Mapped[list | None] = mapped_column(JSON)
     check_mode: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    auto_recheck_failed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Re-audit after remediation ships enabled (R&D 3.3.7).
+    auto_recheck_failed: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     canary_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     canary_environment: Mapped[str | None] = mapped_column(String(64), nullable=True)
     canary_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=10)

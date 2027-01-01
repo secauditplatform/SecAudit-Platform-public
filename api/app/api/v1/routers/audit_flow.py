@@ -317,6 +317,7 @@ async def patch_audit_flow_hosts(
 @router.post("/runs/{run_id}/credentials", response_model=AuditFlowRunRead)
 async def add_audit_flow_credential(
     run_id: int,
+    request: Request,
     data: AuditFlowCredentialAdd,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(_OPERATE),
@@ -377,6 +378,20 @@ async def add_audit_flow_credential(
             metrics_redis_url=settings.redis_url,
         )
     run = await load_run(db, run_id)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="audit_flow.credential_add",
+        resource_type="audit_flow_run",
+        resource_id=run_id,
+        metadata={
+            "label": item["label"],
+            "credential_type": item["credential_type"],
+            "username": item.get("username"),
+            "host_id": data.host_id,
+        },
+    )
     return AuditFlowRunRead.model_validate(await present_run(db, run))
 
 

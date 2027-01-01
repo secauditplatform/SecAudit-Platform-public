@@ -1,0 +1,349 @@
+/* ---- Console page ---- */
+
+.pf-console {
+  --pf-console-viewport-offset: calc(var(--masthead-height) + 2.75rem);
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  height: calc(100dvh - var(--pf-console-viewport-offset));
+  max-height: calc(100dvh - var(--pf-console-viewport-offset));
+  min-height: 0;
+  margin-bottom: -1.25rem;
+  overflow: hidden;
+}
+
+.pf-console > .pf-page-header {
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
+.pf-console__workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(15rem, 17.5rem);
+  gap: 1rem;
+  flex: 1;
+  min-height: 0;
+  align-items: stretch;
+}
+
+.pf-console__main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  min-height: 0;
+  min-width: 0;
+}
+
+.pf-console__sidebar {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pf-console-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem 1rem;
+  flex-wrap: wrap;
+  padding: 0.625rem 0.875rem;
+  background: var(--panel-bg);
+  border: 1px solid var(--pf-black-200);
+  border-radius: var(--surface-radius);
+  box-shadow: var(--shadow-card);
+}
+
+.pf-console-toolbar__status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.pf-console-toolbar__dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--pf-black-400);
+}
+
+.pf-console-toolbar__dot--connected {
+  background: var(--pf-green-500);
+  box-shadow: 0 0 0 3px rgba(62, 134, 53, 0.28);
+  animation: pf-console-status-pulse 2.4s ease-in-out infinite;
+}
+
+.pf-console-toolbar__dot--connecting {
+  background: var(--pf-cyan-400);
+  box-shadow: 0 0 0 3px rgba(43, 154, 243, 0.22);
+  animation: pf-console-status-pulse 1.2s ease-in-out infinite;
+}
+
+.pf-console-toolbar__dot--error {
+  background: var(--pf-red-500);
+  box-shadow: 0 0 0 3px rgba(238, 0, 0, 0.2);
+}
+
+.pf-console-toolbar__dot--disconnected {
+  background: var(--pf-gold-400);
+  box-shadow: 0 0 0 3px rgba(240, 171, 0, 0.2);
+}
+
+.pf-console-toolbar__label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-secondary);
+}
+
+.pf-console-toolbar__value {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-console-toolbar__hint {
+  flex: 1;
+  min-width: 8rem;
+  margin: 0;
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+.pf-console-toolbar__actions {
+  margin-inline-start: auto;
+  display: flex;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.pf-console-frame {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: calc(var(--surface-radius) + 2px);
+  padding: 1px;
+  background: linear-gradient(
+    135deg,
+    rgba(43, 154, 243, 0.42) 0%,
+    rgba(238, 0, 0, 0.28) 48%,
+    rgba(43, 154, 243, 0.36) 100%
+  );
+  box-shadow:
+    0 0 0 1px rgba(43, 154, 243, 0.18),
+    0 0 18px rgba(43, 154, 243, 0.1),
+    0 12px 32px rgba(0, 0, 0, 0.18);
+  animation: pf-console-edge-pulse 3.6s ease-in-out infinite;
+}
+
+.pf-console-frame__inner {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  height: 100%;
+  border-radius: calc(var(--surface-radius) + 1px);
+  overflow: hidden;
+  background: #15171c;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.pf-console-terminal {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+
+.pf-console-terminal__titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 0.5rem 0.875rem;
+  background: linear-gradient(180deg, #23262d 0%, #1b1d22 100%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.pf-console-terminal__title {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.75rem;
+  color: var(--pf-black-400);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pf-console-terminal__screen {
+  flex: 1;
+  min-height: 0;
+  padding: 0.5rem 0.625rem 0.75rem;
+  background: #15171c;
+}
+
+.pf-console-terminal__screen .xterm {
+  height: 100%;
+}
+
+.pf-console-terminal__screen .xterm-viewport {
+  border-radius: 0 0 4px 4px;
+}
+
+.pf-console-help-panel {
+  height: 100%;
+  margin-bottom: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  flex: 1;
+}
+
+.pf-console-help-panel .pf-panel__body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--pf-black-400) 70%, transparent) transparent;
+}
+
+.pf-console-help-panel .pf-panel__body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.pf-console-help-panel .pf-panel__body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.pf-console-help-panel .pf-panel__body::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--pf-black-400) 55%, transparent);
+  border-radius: 999px;
+}
+
+.pf-console-help-panel .pf-panel__body::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--pf-black-500) 75%, transparent);
+}
+
+.pf-console-help__text {
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+  margin: 0;
+  line-height: 1.5;
+}
+
+.pf-console-examples {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.pf-console-examples__item {
+  display: grid;
+  gap: 0.25rem;
+  padding: 0.625rem 0.75rem;
+  background: var(--pf-black-100);
+  border: 1px solid var(--pf-black-200);
+  border-radius: var(--radius-md);
+}
+
+.pf-console-examples__cmd {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+.pf-console-examples__desc {
+  font-size: 0.8125rem;
+  color: var(--text-secondary);
+}
+
+@keyframes pf-console-edge-pulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px rgba(43, 154, 243, 0.2),
+      0 0 14px rgba(43, 154, 243, 0.08),
+      0 0 28px rgba(238, 0, 0, 0.04),
+      0 12px 32px rgba(0, 0, 0, 0.18);
+  }
+
+  50% {
+    box-shadow:
+      0 0 0 1px rgba(43, 154, 243, 0.42),
+      0 0 22px rgba(43, 154, 243, 0.2),
+      0 0 40px rgba(238, 0, 0, 0.1),
+      0 14px 36px rgba(0, 0, 0, 0.22);
+  }
+}
+
+@keyframes pf-console-status-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  50% {
+    opacity: 0.72;
+    transform: scale(0.92);
+  }
+}
+
+@media (max-width: 960px) {
+  .pf-console {
+    --pf-console-viewport-offset: calc(var(--masthead-height) + 2.75rem);
+    height: auto;
+    max-height: calc(100dvh - var(--pf-console-viewport-offset));
+    margin-bottom: -0.75rem;
+    overflow: auto;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--pf-black-400) 70%, transparent) transparent;
+  }
+
+  .pf-console::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  .pf-console::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .pf-console::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--pf-black-400) 55%, transparent);
+    border-radius: 999px;
+  }
+
+  .pf-console__workspace {
+    grid-template-columns: 1fr;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .pf-console-frame {
+    flex: 1 1 auto;
+    min-height: min(28rem, calc(100dvh - var(--pf-console-viewport-offset) - 14rem));
+  }
+
+  .pf-console-toolbar__hint {
+    flex-basis: 100%;
+    order: 3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-console-frame,
+  .pf-console-toolbar__dot--connected,
+  .pf-console-toolbar__dot--connecting {
+    animation: none;
+  }
+}
+

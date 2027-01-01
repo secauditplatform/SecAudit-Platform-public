@@ -72,6 +72,7 @@ function applyDocumentLocale(locale: Locale) {
   const meta = getLocaleMeta(locale);
   document.documentElement.lang = meta?.dateLocale ?? locale;
   document.documentElement.dir = meta?.dir ?? "ltr";
+  void import("../api/requestLocale").then((mod) => mod.setRequestLocale(locale));
 }
 
 export function I18nProvider({ children }: { children: ReactNode }) {

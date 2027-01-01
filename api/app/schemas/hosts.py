@@ -1,44 +1,24 @@
-import ipaddress
 import json
 from datetime import datetime
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
 from app.models import (
-    CategoryType,
-    CheckStatus,
     CredentialType,
-    DeadLetterStatus,
-    ExecutionType,
-    JobScope,
     JobStatus,
-    NetworkCheckMode,
     NetworkVendor,
-    NotificationChannelType,
-    NotificationEventType,
-    ScriptKind,
-    ScheduledReportDelivery,
-    ScheduledReportFormat,
-    UserRole,
-    WaiverStatus,
 )
 
-from secaudit_core.aag_client import AAG_MAX_TIMEOUT_SECONDS
 from secaudit_core.cron import validate_cron_expression
 from secaudit_core.directory_discovery import (
     DIRECTORY_IMPORT_LIMIT_MAX,
     normalize_ou_field_map,
     validate_computer_filter,
 )
-from secaudit_core.maintenance_windows import validate_hhmm, validate_tz
-from secaudit_core.sensitive_data import reject_secret_config
 
 from app.schemas.core import StrippedStr
 from app.schemas.profiles import HostCriticality
-
-T = TypeVar("T")
-
 
 
 def _normalize_host_label(value: str | None, *, max_len: int) -> str | None:
@@ -72,9 +52,20 @@ class HostBase(BaseModel):
     environment: str | None = None
     criticality: HostCriticality | None = None
     network_vendor: NetworkVendor | None = None
+    network_transport: str | None = Field(default=None, max_length=16)
     os_family: str | None = Field(default=None, max_length=32)
     credential_id: int | None = None
     # Execution zone: set = a relay worker in that segment runs this host's checks.
+
+    @field_validator("network_transport")
+    @classmethod
+    def _check_network_transport(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from secaudit_core.transports import normalize_network_transport
+
+        return normalize_network_transport(value)
+
     zone: str | None = Field(default=None, max_length=64)
     is_active: bool = True
 
@@ -124,9 +115,20 @@ class HostUpdate(BaseModel):
     environment: str | None = None
     criticality: HostCriticality | None = None
     network_vendor: NetworkVendor | None = None
+    network_transport: str | None = Field(default=None, max_length=16)
     os_family: str | None = Field(default=None, max_length=32)
     credential_id: int | None = None
     credential_ids: list[int] | None = None
+
+    @field_validator("network_transport")
+    @classmethod
+    def _check_network_transport(cls, value: str | None) -> str | None:
+        if value is None or not str(value).strip():
+            return None
+        from secaudit_core.transports import normalize_network_transport
+
+        return normalize_network_transport(value)
+
     zone: str | None = Field(default=None, max_length=64)
     is_active: bool | None = None
     ssh_host_key_fingerprint: str | None = None
@@ -172,6 +174,7 @@ class HostRead(HostBase):
     ssh_host_key_fingerprint: str | None = None
     credential_ids: list[int] = Field(default_factory=list)
     linked_credentials: list[HostLinkedCredentialRead] = Field(default_factory=list)
+    power_state: str | None = None
 
 
 class HostHistoryProfile(BaseModel):
@@ -625,6 +628,142 @@ class DirectoryProbeRead(BaseModel):
 
 
 class DirectorySyncRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_id: int
+    status: JobStatus
+    hosts_found: int
+    hosts_created: int
+    hosts_updated: int
+    hosts_matched: int
+    error_message: str | None
+    started_at: datetime | None
+    finished_at: datetime | None
+    created_at: datetime
+
+
+class InventorySourceCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    kind: str = Field(..., min_length=1, max_length=16)
+    base_url: str = Field(..., min_length=1, max_length=512)
+    username: str | None = Field(default=None, max_length=256)
+    secret: str = Field(..., min_length=1, max_length=512)
+    verify_tls: bool = True
+    is_active: bool = True
+    cron_expression: str | None = None
+    is_scheduled: bool = False
+
+    @field_validator("kind")
+    @classmethod
+    def validate_kind(cls, value: str) -> str:
+        from secaudit_core.inventory_connectors import normalize_connector_kind
+
+        return normalize_connector_kind(value)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        from secaudit_core.inventory_connectors import normalize_connector_url
+
+        return normalize_connector_url(value)
+
+    @field_validator("cron_expression")
+    @classmethod
+    def validate_cron(cls, value: str | None) -> str | None:
+        return validate_cron_expression(value)
+
+    @model_validator(mode="after")
+    def require_cron_when_scheduled(self) -> "InventorySourceCreate":
+        if self.is_scheduled and not self.cron_expression:
+            raise ValueError("cron_expression is required when is_scheduled is true")
+        if not self.is_scheduled:
+            self.cron_expression = None
+        return self
+
+
+class InventorySourceUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    kind: str | None = Field(default=None, min_length=1, max_length=16)
+    base_url: str | None = Field(default=None, min_length=1, max_length=512)
+    username: str | None = Field(default=None, max_length=256)
+    secret: str | None = Field(default=None, max_length=512)
+    verify_tls: bool | None = None
+    is_active: bool | None = None
+    cron_expression: str | None = None
+    is_scheduled: bool | None = None
+
+    @field_validator("kind")
+    @classmethod
+    def validate_kind(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from secaudit_core.inventory_connectors import normalize_connector_kind
+
+        return normalize_connector_kind(value)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from secaudit_core.inventory_connectors import normalize_connector_url
+
+        return normalize_connector_url(value)
+
+    @field_validator("cron_expression")
+    @classmethod
+    def validate_cron(cls, value: str | None) -> str | None:
+        return validate_cron_expression(value)
+
+
+class InventorySourceRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    kind: str
+    base_url: str
+    username: str | None = None
+    verify_tls: bool
+    is_active: bool
+    cron_expression: str | None = None
+    is_scheduled: bool = False
+    last_scheduled_at: datetime | None = None
+    has_secret: bool = True
+    created_at: datetime
+
+
+class InventorySourceTest(BaseModel):
+    kind: str = Field(..., min_length=1, max_length=16)
+    base_url: str = Field(..., min_length=1, max_length=512)
+    username: str | None = Field(default=None, max_length=256)
+    secret: str | None = Field(default=None, max_length=512)
+    verify_tls: bool = True
+    source_id: int | None = None
+
+    @field_validator("kind")
+    @classmethod
+    def validate_kind(cls, value: str) -> str:
+        from secaudit_core.inventory_connectors import normalize_connector_kind
+
+        return normalize_connector_kind(value)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        from secaudit_core.inventory_connectors import normalize_connector_url
+
+        return normalize_connector_url(value)
+
+
+class InventorySourceProbeRead(BaseModel):
+    assets: int
+    sample: list[str] = []
+    truncated: bool = False
+
+
+class InventorySourceSyncRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int

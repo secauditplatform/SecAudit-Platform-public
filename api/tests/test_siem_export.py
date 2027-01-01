@@ -15,7 +15,9 @@ from secaudit_core.siem_export import (
 class _Settings:
     secret_key = "test-key"
     app_version = "1.2.3"
+    app_env = "development"
     notifications_enabled = True
+    outbound_webhooks_allow_private = False
     frontend_base_url = "http://localhost:5173"
 
 
@@ -76,7 +78,7 @@ def test_deliver_siem_json_posts_structured_body(monkeypatch):
         def raise_for_status(self):
             return None
 
-    def _fake_post(url, json=None, content=None, headers=None, timeout=30.0, follow_redirects=False):
+    def _fake_post(url, json=None, content=None, headers=None, timeout=30.0, **_kwargs):
         captured["url"] = url
         captured["json"] = json
         captured["content"] = content
@@ -86,11 +88,11 @@ def test_deliver_siem_json_posts_structured_body(monkeypatch):
     monkeypatch.setattr("secaudit_core.siem_export.httpx.post", _fake_post)
     monkeypatch.setattr(
         "secaudit_core.siem_export.decrypt_secret",
-        lambda _token, _key: "https://siem.example.com/ingest",
+        lambda _token, _key: "https://example.com/ingest",
     )
     monkeypatch.setattr(
-        "secaudit_core.egress._resolve_host_ips",
-        lambda _host: [__import__("ipaddress").ip_address("1.2.3.4")],
+        "secaudit_core.url_safety.socket.getaddrinfo",
+        lambda *_a, **_k: [(0, 0, 0, "", ("93.184.216.34", 443))],
     )
 
     channel = NotificationChannel(
@@ -105,7 +107,7 @@ def test_deliver_siem_json_posts_structured_body(monkeypatch):
     payload = build_audit_siem_payload(audit_event=SAMPLE_AUDIT)
     deliver_siem_to_channel(channel, payload, _Settings())
 
-    assert captured["url"] == "https://siem.example.com/ingest"
+    assert captured["url"] == "https://example.com/ingest"
     assert captured["json"]["event"]["action"] == "job.create"
     assert captured["headers"]["Content-Type"] == "application/json"
     assert captured["headers"]["Idempotency-Key"] == "secaudit-audit-42"
@@ -118,7 +120,7 @@ def test_deliver_siem_cef_posts_plaintext(monkeypatch):
         def raise_for_status(self):
             return None
 
-    def _fake_post(url, json=None, content=None, headers=None, timeout=30.0, follow_redirects=False):
+    def _fake_post(url, json=None, content=None, headers=None, timeout=30.0, **_kwargs):
         captured["url"] = url
         captured["json"] = json
         captured["content"] = content
@@ -128,11 +130,11 @@ def test_deliver_siem_cef_posts_plaintext(monkeypatch):
     monkeypatch.setattr("secaudit_core.siem_export.httpx.post", _fake_post)
     monkeypatch.setattr(
         "secaudit_core.siem_export.decrypt_secret",
-        lambda _token, _key: "https://siem.example.com/cef",
+        lambda _token, _key: "https://example.com/cef",
     )
     monkeypatch.setattr(
-        "secaudit_core.egress._resolve_host_ips",
-        lambda _host: [__import__("ipaddress").ip_address("1.2.3.4")],
+        "secaudit_core.url_safety.socket.getaddrinfo",
+        lambda *_a, **_k: [(0, 0, 0, "", ("93.184.216.34", 443))],
     )
 
     channel = NotificationChannel(
@@ -147,7 +149,7 @@ def test_deliver_siem_cef_posts_plaintext(monkeypatch):
     payload = build_audit_siem_payload(audit_event=SAMPLE_AUDIT)
     deliver_siem_to_channel(channel, payload, _Settings())
 
-    assert captured["url"] == "https://siem.example.com/cef"
+    assert captured["url"] == "https://example.com/cef"
     assert captured["json"] is None
     assert isinstance(captured["content"], str)
     assert captured["content"].startswith("CEF:")
@@ -172,6 +174,18 @@ def test_deliver_notifications_routes_audit_only_to_siem(monkeypatch):
 
         def scalars(self):
             return self
+
+        def scalar_one_or_none(self):
+            return None
+
+        def add(self, _row):
+            return None
+
+        def flush(self):
+            return None
+
+        def commit(self):
+            return None
 
         def all(self):
             return [

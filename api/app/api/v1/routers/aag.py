@@ -42,6 +42,7 @@ from app.schemas import (
 from app.services.aag_tasks import (
     aag_usage,
     accept_generated_profile,
+    accept_remediation_draft,
     contour_switch,
     cancel_aag_artifact,
     delete_aag_artifact,
@@ -694,7 +695,7 @@ async def list_aag_tasks(
     user: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.AUDITOR)),
     page: tuple[int, int] = Depends(pagination_params),
 ) -> PaginatedResponse[AagArtifactRead]:
-    if kind is not None and kind not in ("explain", "generate"):
+    if kind is not None and kind not in ("explain", "generate", "remediation"):
         raise HTTPException(status_code=422, detail="Unknown AAG task")
     offset, limit = page
     rows, total = await list_aag_artifacts(db, user, kind=kind, offset=offset, limit=limit)
@@ -718,19 +719,46 @@ async def explain_candidates(
 @router.put("/tasks/{artifact_id}/draft", response_model=AagArtifactRead)
 async def save_package_draft(
     artifact_id: int,
+    request: Request,
     data: AagPackageDraft,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.OPERATOR)),
 ) -> AagArtifactRead:
     artifact = await update_package_draft(db, artifact_id, data, user)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="aag.draft_save",
+        resource_type="aag_artifact",
+        resource_id=artifact_id,
+        metadata={"kind": artifact.kind},
+    )
     return artifact_to_read(artifact)
 
 
 @router.post("/tasks/{artifact_id}/accept", response_model=AagArtifactRead)
 async def accept_package(
     artifact_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.OPERATOR)),
 ) -> AagArtifactRead:
-    artifact = await accept_generated_profile(db, artifact_id, user)
-    return artifact_to_read(artifact)
+    artifact = await db.get(AagArtifact, artifact_id)
+    if artifact is not None and artifact.kind == "remediation":
+        # Writing into a profile package is the admin-only script editor boundary.
+        if not user.has_role(UserRole.ADMIN):
+            raise HTTPException(status_code=403, detail="Administrator role is required")
+        accepted = await accept_remediation_draft(db, artifact_id, user)
+    else:
+        accepted = await accept_generated_profile(db, artifact_id, user)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="aag.draft_accept",
+        resource_type="aag_artifact",
+        resource_id=artifact_id,
+        metadata={"kind": accepted.kind},
+    )
+    return artifact_to_read(accepted)

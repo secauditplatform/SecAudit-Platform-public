@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { api, type Job, type JobRun } from "../api/client";
+import { ApiError, api, type Job, type JobRun } from "../api/client";
 import { useAuth } from "../auth/AuthProvider";
 import { runStatusLabel, runStatusVariant } from "../utils/statusVariant";
 import type { OperationsPlatform } from "./OperationsTabs";
@@ -15,6 +15,7 @@ import { Panel } from "./ui/Panel";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 export const OFFLINE_JOB_PREFIX = "Offline import — ";
 
@@ -52,7 +53,7 @@ export function OfflineJobsPanel({ platform }: { platform: OperationsPlatform })
   const os = OS_BY_PLATFORM[platform] ?? "linux";
   const collectorLabelKey = COLLECTOR_KEY_BY_PLATFORM[platform] ?? "collectorSh";
 
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
   const availableProfiles = (profiles.data ?? []).filter((profile) =>
     profileMatchesOperationsPlatform(profile.category_name, platform)
   );
@@ -63,9 +64,9 @@ export function OfflineJobsPanel({ platform }: { platform: OperationsPlatform })
     setSelectedJobId(null);
   }, [platform]);
 
-  const jobs = useQuery({ queryKey: ["jobs", "standard"], queryFn: () => api.jobs("standard") });
+  const jobs = useQuery({ queryKey: qk.of("jobs", "standard"), queryFn: () => api.jobs("standard") });
   const runs = useQuery({
-    queryKey: ["offline-runs", platform],
+    queryKey: qk.of("offline-runs", platform),
     queryFn: () => api.jobRuns({ subset_kind: "collector", offset: 0, limit: 50 }),
   });
 
@@ -103,9 +104,9 @@ export function OfflineJobsPanel({ platform }: { platform: OperationsPlatform })
   );
 
   const invalidateRuns = () => {
-    queryClient.invalidateQueries({ queryKey: ["offline-runs", platform] });
-    queryClient.invalidateQueries({ queryKey: ["jobs"] });
-    queryClient.invalidateQueries({ queryKey: ["job-runs"] });
+    queryClient.invalidateQueries({ queryKey: qk.of("offline-runs", platform) });
+    queryClient.invalidateQueries({ queryKey: qk.of("jobs") });
+    queryClient.invalidateQueries({ queryKey: qk.of("job-runs") });
   };
 
   const deleteJobMutation = useMutation({
@@ -192,11 +193,11 @@ export function OfflineJobsPanel({ platform }: { platform: OperationsPlatform })
     value ? new Date(value).toLocaleString(dateLocale) : t("common.dash");
 
   const importMutation = useMutation({
-    mutationFn: (file: File) => {
+    mutationFn: (payload: { file: File; confirmNewHost?: boolean }) => {
       if (!canOperate || !selectedProfile) {
         return Promise.reject(new Error("Forbidden"));
       }
-      return api.importCollectorBundle(selectedProfile.id, file);
+      return api.importCollectorBundle(selectedProfile.id, payload.file, payload.confirmNewHost);
     },
     onSuccess: (result) => {
       invalidateRuns();
@@ -209,8 +210,22 @@ export function OfflineJobsPanel({ platform }: { platform: OperationsPlatform })
         })
       );
     },
-    onError: (err) =>
-      toast.error(err instanceof Error ? err.message : t("toast.genericError")),
+    onError: async (err, payload) => {
+      // A bundle for an unknown host needs an explicit confirmation before its host is created.
+      if (err instanceof ApiError && err.status === 409) {
+        const ok = await confirm({
+          title: t("offlineJobs.confirmHostTitle"),
+          message: err.message,
+          variant: "warning",
+          confirmLabel: t("common.confirm"),
+        });
+        if (ok) {
+          importMutation.mutate({ file: payload.file, confirmNewHost: true });
+          return;
+        }
+      }
+      toast.error(err instanceof Error ? err.message : t("toast.genericError"));
+    },
   });
 
   if (profiles.isLoading) {
@@ -286,7 +301,7 @@ export function OfflineJobsPanel({ platform }: { platform: OperationsPlatform })
                   onChange={(event) => {
                     const file = event.target.files?.[0];
                     event.target.value = "";
-                    if (file) importMutation.mutate(file);
+                    if (file) importMutation.mutate({ file });
                   }}
                 />
               </article>

@@ -7,6 +7,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useTranslation } from "../../i18n/I18nProvider";
 
 export type ToastVariant = "success" | "error" | "info";
 
@@ -29,10 +30,10 @@ const TOAST_DURATION_MS = 4000;
 const TOAST_EXIT_MS = 180;
 
 const TOAST_META = {
-  success: { title: "Success", icon: "check" },
-  error: { title: "Error", icon: "error" },
-  info: { title: "Info", icon: "info" },
-} as const satisfies Record<ToastVariant, { title: string; icon: "check" | "error" | "info" }>;
+  success: { titleKey: "toast.titleSuccess", icon: "check" },
+  error: { titleKey: "toast.titleError", icon: "error" },
+  info: { titleKey: "toast.titleInfo", icon: "info" },
+} as const satisfies Record<ToastVariant, { titleKey: string; icon: "check" | "error" | "info" }>;
 
 function ToastIcon({ icon }: { icon: "check" | "error" | "info" }) {
   if (icon === "check") {
@@ -57,6 +58,7 @@ function ToastIcon({ icon }: { icon: "check" | "error" | "info" }) {
 }
 
 function ToastView({ item, onDismiss }: { item: ToastItem; onDismiss: (id: number) => void }) {
+  const { t } = useTranslation();
   const meta = TOAST_META[item.variant];
 
   useEffect(() => {
@@ -75,7 +77,7 @@ function ToastView({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
         <ToastIcon icon={meta.icon} />
       </span>
       <div className="pf-toast__content">
-        <p className="pf-toast__title">{meta.title}</p>
+        <p className="pf-toast__title">{t(meta.titleKey)}</p>
         <p className="pf-toast__message">{item.message}</p>
       </div>
     </div>

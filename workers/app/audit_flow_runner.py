@@ -10,7 +10,6 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from concurrent.futures import TimeoutError as FuturesTimeout
 from datetime import UTC, datetime
-from io import StringIO
 from pathlib import Path
 
 from sqlalchemy import create_engine, func, select, update

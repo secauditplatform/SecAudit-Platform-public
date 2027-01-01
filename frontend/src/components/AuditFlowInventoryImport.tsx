@@ -5,6 +5,7 @@ import { HostPicker } from "./HostPicker";
 import { Button } from "./ui/Button";
 import { useTranslation } from "../i18n/I18nProvider";
 import { mergeInventoryHostsIntoTargets } from "../utils/auditFlowInventoryImport";
+import { qk } from "../api/queryKeys";
 
 type AuditFlowInventoryImportProps = {
   currentTargets: string[];
@@ -22,7 +23,7 @@ export function AuditFlowInventoryImport({ currentTargets, onImport }: AuditFlow
     for (const host of loaded) knownHosts.current.set(host.id, host);
   }, []);
   const tagsQuery = useQuery({
-    queryKey: ["host-tags"],
+    queryKey: qk.of("host-tags"),
     queryFn: api.hostTags,
     enabled: open,
     retry: 1,

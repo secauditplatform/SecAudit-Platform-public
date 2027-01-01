@@ -103,7 +103,7 @@ config:
   authEnabled: "true"
   # Required only when authEnabled=false outside production (synthetic admin).
   allowAuthDisabled: "false"
-  localAuthEnabled: "false"
+  localAuthEnabled: "true"
   # Local auth idle timeout in seconds (4h). Demo stand uses DEMO_SESSION_IDLE_SECONDS instead.
   authIdleTimeoutSeconds: "14400"
   consoleEnabled: "false"

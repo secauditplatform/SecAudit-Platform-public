@@ -30,12 +30,13 @@ import { Spinner } from "../../components/ui/Spinner";
 import { useToast } from "../../components/ui/Toast";
 import { useTranslation } from "../../i18n/I18nProvider";
 import { checkStatusVariant, runStatusLabel, runStatusVariant } from "../../utils/statusVariant";
+import { qk } from "../../api/queryKeys";
 
 const demoMode = import.meta.env.VITE_DEMO_MODE === "true";
 
 function useAagStatus() {
   return useQuery({
-    queryKey: ["aagStatus"],
+    queryKey: qk.of("aagStatus"),
     queryFn: api.aagStatus,
     retry: false,
   });
@@ -96,6 +97,11 @@ function aagErrorText(message: string, t: (key: string, vars?: Record<string, st
   if (/profile name is required/i.test(message)) return t("aag.profileNameRequired");
   if (/os or software name/i.test(message)) return t("aag.targetNameRequired");
   if (/did not describe any checks/i.test(message)) return t("aag.generateInvalid");
+  if (/no remediation script/i.test(message)) return t("aag.fixDraftNoScript");
+  if (/failed check/i.test(message)) return t("aag.fixDraftPickOne");
+  const invented = message.match(/invents the address ([\d.]+)/i);
+  if (invented) return t("aag.fixDraftInvented", { value: invented[1] });
+  if (/^draft diff|patch does not apply/i.test(message)) return t("aag.fixDraftDiffMismatch");
   const contract = message.match(/^(\S+) does not print PASS or FAIL$/i);
   if (contract) return t("aag.scriptContract", { rule: contract[1] });
   return message;
@@ -103,6 +109,7 @@ function aagErrorText(message: string, t: (key: string, vars?: Record<string, st
 
 function leadKey(kind: AagTaskKind): string {
   if (kind === "explain") return "aag.explainLead";
+  if (kind === "remediation") return "aag.remediationLead";
   return "aag.generateLead";
 }
 
@@ -113,16 +120,7 @@ function callKindLabel(kind: string | null | undefined, t: (key: string) => stri
   if (kind === "search") return t("nav.aagSearch");
   if (kind === "draft") return t("nav.aagDrafts");
   if (kind === "generate") return t("nav.aagGenerate");
-  return t("common.dash");
-}
-
-function callDraftLabel(draft: string | null | undefined, t: (key: string) => string): string {
-  if (draft === "waiver") return t("aag.draftWaiver");
-  if (draft === "remediation_plan") return t("aag.draftPlan");
-  if (draft === "audit_flow") return t("aag.draftAuditFlow");
-  if (draft === "network") return t("aag.draftNetwork");
-  if (draft === "playbook") return t("aag.draftPlaybook");
-  if (draft === "mapping") return t("aag.draftMapping");
+  if (kind === "remediation") return t("nav.aagRemediation");
   return t("common.dash");
 }
 
@@ -385,7 +383,7 @@ function explainTone(status: string): string {
 
 function safeExplainHref(url: string): string | null {
   const trimmed = url.trim();
-  if (!/^(https?:|mailto:)/i.test(trimmed) || /[\u0000-\u001F\s]/.test(trimmed)) return null;
+  if (!/^(https?:|mailto:)/i.test(trimmed) || [...trimmed].some((ch) => ch.charCodeAt(0) <= 0x1f || /\s/.test(ch))) return null;
   try {
     const protocol = new URL(trimmed).protocol.toLowerCase();
     if (protocol === "http:" || protocol === "https:" || protocol === "mailto:") return trimmed;
@@ -834,6 +832,8 @@ function ExplainRequest({
   errorMessage,
   ready,
   runId,
+  emptyKey = "aag.noFindings",
+  titleKey = "aag.selectFindings",
 }: {
   runInput: string;
   onRunInput: (value: string) => void;
@@ -844,6 +844,8 @@ function ExplainRequest({
   errorMessage: string | null;
   ready: boolean;
   runId: number | null;
+  emptyKey?: string;
+  titleKey?: string;
 }) {
   const { t, dateLocale } = useTranslation();
   const [jobSearch, setJobSearch] = useState("");
@@ -865,19 +867,19 @@ function ExplainRequest({
     setFindingsPage(1);
   }, [checkQuery, checkStatus, hostFilter]);
   const jobsQuery = useQuery({
-    queryKey: ["jobs", "aag-explain"],
+    queryKey: qk.of("jobs", "aag-explain"),
     queryFn: () => api.jobs(),
     enabled: ready,
     retry: false,
   });
   const profilesQuery = useQuery({
-    queryKey: ["profiles", "aag-explain"],
+    queryKey: qk.of("profiles", "aag-explain"),
     queryFn: () => api.profiles(),
     enabled: ready,
     retry: false,
   });
   const runsQuery = useQuery({
-    queryKey: ["jobRuns", "aag-explain"],
+    queryKey: qk.of("jobRuns", "aag-explain"),
     queryFn: () => api.jobRuns({ limit: 200 }),
     enabled: ready,
     retry: false,
@@ -1071,7 +1073,7 @@ function ExplainRequest({
       </div>
       <div className="pf-form__group">
         <div className="pf-aag-findings__toolbar">
-          <span className="pf-aag-findings__heading">{t("aag.selectFindings")}</span>
+          <span className="pf-aag-findings__heading">{t(titleKey)}</span>
           <span className="pf-aag-findings__count">
             {selectedGroupCount > 0 ? (
               <span className="pf-form__hint">
@@ -1153,7 +1155,7 @@ function ExplainRequest({
             <Spinner />
           </div>
         ) : visible.length > 0 ? (
-          <div className="pf-aag-findings" role="group" aria-label={t("aag.selectFindings")}>
+          <div className="pf-aag-findings" role="group" aria-label={t(titleKey)}>
             <div className="pf-aag-findings__head">
               <input
                 type="checkbox"
@@ -1241,7 +1243,7 @@ function ExplainRequest({
         />
         {errorMessage ? <p className="pf-table__muted">{errorMessage}</p> : null}
         {!fetching && !errorMessage && runId != null && candidates.length === 0 ? (
-          <p className="pf-table__muted">{t("aag.noFindings")}</p>
+          <p className="pf-table__muted">{t(emptyKey)}</p>
         ) : null}
         {!fetching && !errorMessage && candidates.length > 0 && visible.length === 0 ? (
           <p className="pf-table__muted">{t("aag.noChecksMatch")}</p>
@@ -1284,26 +1286,35 @@ function AagTaskPage({
   const pageSize = AAG_PAGE_SIZE;
   const statusData = statusQuery.data;
   const tasksQuery = useQuery({
-    queryKey: ["aagTasks", kind, page],
-    queryFn: () => api.aagTasks({ kind, offset: (page - 1) * pageSize, limit: pageSize }),
+    queryKey: qk.of("aagTasks", kind, page),
+    queryFn: ({ signal }) => api.aagTasks({ kind, offset: (page - 1) * pageSize, limit: pageSize, signal }),
     enabled: Boolean(statusData?.enabled),
     retry: false,
     refetchInterval: (query) =>
       query.state.data?.items.some((item) => taskIsActive(item.status)) ? 2000 : false,
   });
   const candidatesQuery = useQuery({
-    queryKey: ["aagCandidates", runId],
+    queryKey: qk.of("aagCandidates", runId),
     queryFn: () => api.aagExplainCandidates(runId!),
-    enabled: kind === "explain" && Boolean(statusData?.enabled) && runId != null,
+    enabled: kind !== "generate" && Boolean(statusData?.enabled) && runId != null,
     retry: false,
   });
+  const draftCandidates = useMemo(
+    () =>
+      kind === "remediation"
+        ? // Name-based has_remediation misses generic scripts; the API still
+          // drafts against the package's single remediation script.
+          (candidatesQuery.data ?? []).filter((row) => row.status.toLowerCase() === "fail")
+        : [],
+    [kind, candidatesQuery.data],
+  );
   const submit = useMutation({
     mutationFn: () =>
       api.createAagTask({
         kind,
-        prompt: kind === "explain" ? null : prompt,
+        prompt: kind === "generate" ? prompt : null,
         run_id: runId,
-        check_ids: kind === "explain" ? selectedChecks : undefined,
+        check_ids: kind !== "generate" ? selectedChecks : undefined,
         profile_name: kind === "generate" ? profileName.trim() : null,
         profile_version: kind === "generate" ? profileVersion.trim() || null : null,
         target_kind: kind === "generate" && targetKind ? targetKind : undefined,
@@ -1312,7 +1323,7 @@ function AagTaskPage({
     onSuccess: async () => {
       setPrompt("");
       toast.success(t("aag.taskQueued"));
-      await queryClient.invalidateQueries({ queryKey: ["aagTasks", kind] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", kind) });
     },
     onError: (error: unknown) => {
       const message = error instanceof Error ? error.message : "";
@@ -1326,7 +1337,7 @@ function AagTaskPage({
       if ((tasksQuery.data?.items.length ?? 0) <= 1 && page > 1) {
         setPage(page - 1);
       }
-      await queryClient.invalidateQueries({ queryKey: ["aagTasks", kind] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", kind) });
     },
     onError: (error: unknown) => {
       toast.error(error instanceof Error ? error.message : t("aag.taskFailed"));
@@ -1336,7 +1347,7 @@ function AagTaskPage({
     mutationFn: api.retryAagTask,
     onSuccess: async () => {
       toast.success(t("aag.taskRetried"));
-      await queryClient.invalidateQueries({ queryKey: ["aagTasks", kind] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", kind) });
     },
     onError: (error: unknown) => {
       toast.error(error instanceof Error ? error.message : t("aag.taskFailed"));
@@ -1346,7 +1357,7 @@ function AagTaskPage({
     mutationFn: api.cancelAagTask,
     onSuccess: async () => {
       toast.success(t("aag.taskCancelled"));
-      await queryClient.invalidateQueries({ queryKey: ["aagTasks", kind] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", kind) });
     },
     onError: (error: unknown) => {
       toast.error(error instanceof Error ? error.message : t("aag.taskFailed"));
@@ -1381,13 +1392,15 @@ function AagTaskPage({
               {canOperate ? (
                 <Panel title={t(labelKey)}>
                   <div className="pf-form pf-form--wide">
-                    {kind === "explain" ? (
+                    {kind !== "generate" ? (
                       <ExplainRequest
                         runInput={runInput}
                         onRunInput={setRunInput}
                         selectedChecks={selectedChecks}
                         onSelectedChecks={setSelectedChecks}
-                        candidates={candidatesQuery.data ?? []}
+                        candidates={
+                          kind === "remediation" ? draftCandidates : (candidatesQuery.data ?? [])
+                        }
                         fetching={candidatesQuery.isFetching}
                         errorMessage={
                           candidatesQuery.isError
@@ -1399,6 +1412,8 @@ function AagTaskPage({
                         }
                         ready={Boolean(statusData.enabled)}
                         runId={runId}
+                        emptyKey={kind === "remediation" ? "aag.fixDraftNoCandidates" : "aag.noFindings"}
+                        titleKey={kind === "remediation" ? "aag.fixDraftPickTitle" : "aag.selectFindings"}
                       />
                     ) : null}
                     {kind === "generate" ? (
@@ -1478,12 +1493,12 @@ function AagTaskPage({
                         loading={submit.isPending}
                         disabled={
                           statusData.reachable === false ||
-                          (kind === "explain" && selectedChecks.length === 0) ||
+                          (kind !== "generate" && selectedChecks.length === 0) ||
                           (kind === "generate" && (!profileName.trim() || !prompt.trim()))
                         }
                         onClick={() => submit.mutate()}
                       >
-                        {t("aag.submitTask")}
+                        {kind === "remediation" ? t("aag.fixDraftSubmit") : t("aag.submitTask")}
                       </Button>
                     </div>
                   </div>
@@ -1491,6 +1506,42 @@ function AagTaskPage({
               ) : null}
               {kind === "generate" ? (
                 <AagPackageLibrary
+                  items={tasksQuery.data?.items ?? []}
+                  pending={tasksQuery.isPending}
+                  errorMessage={
+                    tasksQuery.isError
+                      ? tasksQuery.error instanceof Error
+                        ? tasksQuery.error.message
+                        : t("aag.taskFailed")
+                      : null
+                  }
+                  onReload={() => void tasksQuery.refetch()}
+                  page={page}
+                  pageSize={pageSize}
+                  total={tasksQuery.data?.total ?? 0}
+                  onPageChange={setPage}
+                  deletingId={deleteResult.isPending ? deleteResult.variables : undefined}
+                  retryingId={retryResult.isPending ? retryResult.variables : undefined}
+                  cancellingId={cancelResult.isPending ? cancelResult.variables : undefined}
+                  onRetry={canOperate ? (item) => retryResult.mutate(item.id) : undefined}
+                  onCancel={canOperate ? (item) => cancelResult.mutate(item.id) : undefined}
+                  onDelete={
+                    canOperate
+                      ? (item) => {
+                          void confirm({
+                            title: t("aag.deleteResultTitle"),
+                            message: t("aag.deleteResultMessage"),
+                            variant: "danger",
+                            confirmLabel: t("common.delete"),
+                          }).then((accepted) => {
+                            if (accepted) deleteResult.mutate(item.id);
+                          });
+                        }
+                      : undefined
+                  }
+                />
+              ) : kind === "remediation" ? (
+                <AagRemediationLibrary
                   items={tasksQuery.data?.items ?? []}
                   pending={tasksQuery.isPending}
                   errorMessage={
@@ -1581,6 +1632,10 @@ function AagTaskPage({
 
 export function AagExplainPage() {
   return <AagTaskPage kind="explain" labelKey="nav.aagExplain" withRunHint />;
+}
+
+export function AagRemediationPage() {
+  return <AagTaskPage kind="remediation" labelKey="nav.aagRemediation" withRunHint />;
 }
 
 function profileNameFromDescription(raw: string): string {
@@ -1702,6 +1757,233 @@ function AagPackageLibrary({
                 />
               ),
             )}
+          </div>
+          <Pagination page={page} pageSize={pageSize} total={total} onPageChange={onPageChange} />
+        </>
+      )}
+    </Panel>
+  );
+}
+
+/** Unified diff with green added, red removed, and dimmed headers. */
+function diffLineClass(line: string): string {
+  if (line.startsWith("@@")) return "is-hunk";
+  if (line.startsWith("---") || line.startsWith("+++")) return "is-file";
+  if (line.startsWith("+")) return "is-add";
+  if (line.startsWith("-")) return "is-del";
+  if (line.startsWith("\\")) return "is-file";
+  return "";
+}
+
+function DiffCode({ text }: { text: string }) {
+  const lines = text.split("\n");
+  return (
+    <pre className="pf-aag-diff">
+      {lines.map((line, index) => (
+        <span key={index} className={diffLineClass(line)}>
+          {line || " "}
+        </span>
+      ))}
+    </pre>
+  );
+}
+
+function AagRemediationCard({
+  item,
+  startCollapsed,
+  onDelete,
+  onRetry,
+  onCancel,
+  deletingId,
+  retryingId,
+  cancellingId,
+}: {
+  item: AagArtifact;
+  startCollapsed: boolean;
+  onDelete?: (item: AagArtifact) => void;
+  onRetry?: (item: AagArtifact) => void;
+  onCancel?: (item: AagArtifact) => void;
+  deletingId?: number;
+  retryingId?: number;
+  cancellingId?: number;
+}) {
+  const { t } = useTranslation();
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const { isAdmin } = useAuth();
+  const draft = item.meta_json?.draft ?? null;
+  const checks = item.meta_json?.checks ?? [];
+  const check = checks[0];
+  const title = checks.map((row) => row.rule).filter(Boolean).join(", ");
+  const accepted = Boolean(item.meta_json?.accepted_by);
+  const errors = item.meta_json?.validation_errors ?? [];
+  const accept = useMutation({
+    mutationFn: () => api.acceptAagPackage(item.id),
+    onSuccess: async () => {
+      toast.success(t("aag.fixDraftSaved"));
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", "remediation") });
+    },
+    onError: (error: unknown) => {
+      const message = error instanceof Error ? error.message : t("aag.taskFailed");
+      toast.error(aagErrorText(message, t));
+    },
+  });
+  const body = draft?.mode === "ansible" ? (draft.task ?? "") : draft?.mode === "diff" ? (draft.diff ?? "") : "";
+  const modeLabel = draft?.mode === "ansible" ? t("aag.fixDraftTask") : t("aag.fixDraftDiff");
+  const hasBody = Boolean(draft) || Boolean(item.error_message) || errors.length > 0;
+  const canCollapse = item.status === "completed" && hasBody;
+  const [collapsed, setCollapsed] = useState(startCollapsed && canCollapse);
+  const hidden = canCollapse && collapsed;
+  return (
+    <article
+      className={`pf-aag-result${item.status === "failed" ? " pf-aag-result--failed" : ""}${
+        hidden ? " pf-aag-result--collapsed" : ""
+      }`}
+    >
+      <header className="pf-aag-result__head">
+        {canCollapse ? (
+          <button
+            type="button"
+            className="pf-aag-result__toggle"
+            aria-expanded={!hidden}
+            aria-label={hidden ? t("common.expandPanel") : t("common.collapsePanel")}
+            onClick={() => setCollapsed((current) => !current)}
+          >
+            <span className="pf-aag-result__chevron" aria-hidden />
+          </button>
+        ) : null}
+        <div className="pf-aag-result__meta">
+          <p className="pf-aag-result__title" title={checks.map((row) => row.rule).join(", ")}>{title || t("common.dash")}</p>
+          <p className="pf-aag-result__aside">
+            {[
+              check?.host,
+              check?.status,
+              item.meta_json?.accepted_script_file ||
+              draft?.script_name ||
+              item.meta_json?.remediation?.script_name,
+              item.in_perimeter ? t("aag.perimeter") : t("aag.outsidePerimeter"),
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        </div>
+        <div className="pf-aag-result__tools">
+          {accepted ? <Badge variant="info" literal>{t("aag.fixDraftAccepted")}</Badge> : null}
+          {isAdmin && item.status === "completed" && draft && !accepted ? (
+            <Button
+              variant="primary"
+              className="pf-btn--sm"
+              loading={accept.isPending}
+              onClick={() => accept.mutate()}
+            >
+              {t("aag.fixDraftAccept")}
+            </Button>
+          ) : null}
+          <AagGenerateActions
+            item={item}
+            onDelete={onDelete}
+            onRetry={onRetry}
+            onCancel={onCancel}
+            deletingId={deletingId}
+            retryingId={retryingId}
+            cancellingId={cancellingId}
+          />
+        </div>
+      </header>
+      {!hidden && (draft || item.error_message || errors.length > 0) ? (
+        <div className="pf-aag-result__body">
+          {draft?.comment ? <p className="pf-table__muted">{draft.comment}</p> : null}
+          {draft ? (
+            <>
+              <p className="pf-aag-result__aside">
+                {modeLabel} · {t("aag.fixDraftScript")}: {draft.script_name}
+              </p>
+              {draft.mode === "diff" ? (
+                <DiffCode text={body} />
+              ) : (
+                <pre className="pf-aag-package__code">{body}</pre>
+              )}
+            </>
+          ) : null}
+          {errors.length > 0 && !item.error_message ? (
+            errors.map((error) => (
+              <p key={error} className="pf-aag-result__error">
+                {aagErrorText(error, t)}
+              </p>
+            ))
+          ) : null}
+          {item.error_message ? (
+            <p className="pf-aag-result__error">{aagErrorText(item.error_message, t)}</p>
+          ) : null}
+        </div>
+      ) : null}
+    </article>
+  );
+}
+
+function AagRemediationLibrary({
+  items,
+  pending,
+  errorMessage,
+  onReload,
+  page,
+  pageSize,
+  total,
+  onPageChange,
+  onDelete,
+  onRetry,
+  onCancel,
+  deletingId,
+  retryingId,
+  cancellingId,
+}: {
+  items: AagArtifact[];
+  pending: boolean;
+  errorMessage: string | null;
+  onReload: () => void;
+  page: number;
+  pageSize: number;
+  total: number;
+  onPageChange: (page: number) => void;
+  onDelete?: (item: AagArtifact) => void;
+  onRetry?: (item: AagArtifact) => void;
+  onCancel?: (item: AagArtifact) => void;
+  deletingId?: number;
+  retryingId?: number;
+  cancellingId?: number;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Panel title={t("aag.artifactsTitle")}>
+      {pending ? (
+        <Spinner />
+      ) : errorMessage ? (
+        <QueryErrorState title={t("aag.taskFailed")} message={errorMessage} onRetry={onReload} />
+      ) : items.length === 0 ? (
+        <EmptyState title={t("aag.artifactsEmpty")} description={t("aag.artifactsEmpty")} />
+      ) : (
+        <>
+          <div className="pf-aag-results">
+            {(() => {
+              let seenCompleted = false;
+              return items.map((item) => {
+                const startCollapsed = item.status === "completed" && seenCompleted;
+                if (item.status === "completed") seenCompleted = true;
+                return (
+                  <AagRemediationCard
+                    key={item.id}
+                    item={item}
+                    startCollapsed={startCollapsed}
+                    onDelete={onDelete}
+                    onRetry={onRetry}
+                    onCancel={onCancel}
+                    deletingId={deletingId}
+                    retryingId={retryingId}
+                    cancellingId={cancellingId}
+                  />
+                );
+              });
+            })()}
           </div>
           <Pagination page={page} pageSize={pageSize} total={total} onPageChange={onPageChange} />
         </>
@@ -1890,7 +2172,7 @@ function AagPackageEditor({
       } else {
         toast.success(t("aag.packageSaved"));
       }
-      await queryClient.invalidateQueries({ queryKey: ["aagTasks", "generate"] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", "generate") });
     },
     onError: (error: unknown) => {
       const message = error instanceof Error ? error.message : "";
@@ -1901,7 +2183,7 @@ function AagPackageEditor({
     mutationFn: () => api.acceptAagPackage(item.id),
     onSuccess: async () => {
       toast.success(t("aag.savedProfile"));
-      await queryClient.invalidateQueries({ queryKey: ["aagTasks", "generate"] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagTasks", "generate") });
     },
     onError: (error: unknown) => {
       const message = error instanceof Error ? error.message : t("aag.taskFailed");
@@ -2356,7 +2638,7 @@ function AagUsageStrip({ usage }: { usage: AagUsage }) {
 }
 
 export function AagConnectionPage() {
-  const { t } = useTranslation();
+  const { t, dateLocale } = useTranslation();
   const { isAdmin } = useAuth();
   const toast = useToast();
   const { confirm } = useConfirm();
@@ -2364,19 +2646,19 @@ export function AagConnectionPage() {
   const providerFormRef = useRef<HTMLElement>(null);
   const statusQuery = useAagStatus();
   const connectionQuery = useQuery({
-    queryKey: ["aagConnection"],
+    queryKey: qk.of("aagConnection"),
     queryFn: api.aagConnection,
     enabled: isAdmin,
     retry: false,
   });
   const providersQuery = useQuery({
-    queryKey: ["aagProviders"],
+    queryKey: qk.of("aagProviders"),
     queryFn: api.aagProviders,
     enabled: isAdmin,
     retry: false,
   });
   const usageQuery = useQuery({
-    queryKey: ["aagUsage"],
+    queryKey: qk.of("aagUsage"),
     queryFn: api.aagUsage,
     enabled: isAdmin,
     retry: false,
@@ -2384,7 +2666,7 @@ export function AagConnectionPage() {
   const [callsPage, setCallsPage] = useState(1);
   const callsPageSize = AAG_PAGE_SIZE;
   const callsQuery = useQuery({
-    queryKey: ["aagCalls", callsPage],
+    queryKey: qk.of("aagCalls", callsPage),
     queryFn: () => api.aagCalls({ offset: (callsPage - 1) * callsPageSize, limit: callsPageSize }),
     enabled: isAdmin,
     retry: false,
@@ -2401,10 +2683,10 @@ export function AagConnectionPage() {
   }, [formMode, editingId]);
 
   const refreshProviders = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["aagStatus"] });
-    await queryClient.invalidateQueries({ queryKey: ["aagConnection"] });
-    await queryClient.invalidateQueries({ queryKey: ["aagProviders"] });
-    await queryClient.invalidateQueries({ queryKey: ["aagUsage"] });
+    await queryClient.invalidateQueries({ queryKey: qk.of("aagStatus") });
+    await queryClient.invalidateQueries({ queryKey: qk.of("aagConnection") });
+    await queryClient.invalidateQueries({ queryKey: qk.of("aagProviders") });
+    await queryClient.invalidateQueries({ queryKey: qk.of("aagUsage") });
   };
 
   const saveMutation = useMutation({
@@ -2479,8 +2761,8 @@ export function AagConnectionPage() {
       if ((callsQuery.data?.items.length ?? 0) <= 1 && callsPage > 1) {
         setCallsPage(callsPage - 1);
       }
-      await queryClient.invalidateQueries({ queryKey: ["aagCalls"] });
-      await queryClient.invalidateQueries({ queryKey: ["aagUsage"] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagCalls") });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagUsage") });
     },
     onError: (error: unknown) => {
       toast.error(error instanceof Error ? error.message : t("aag.callsError"));
@@ -2495,9 +2777,9 @@ export function AagConnectionPage() {
           ? `${t("aag.testOk")} · ${result.host ?? ""} · ${result.model_name ?? ""}`.trim()
           : `${t("aag.testFail")}: ${result.message}`
       );
-      await queryClient.invalidateQueries({ queryKey: ["aagCalls"] });
-      await queryClient.invalidateQueries({ queryKey: ["aagStatus"] });
-      await queryClient.invalidateQueries({ queryKey: ["aagUsage"] });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagCalls") });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagStatus") });
+      await queryClient.invalidateQueries({ queryKey: qk.of("aagUsage") });
     },
     onError: (error: unknown) => {
       setTestResult(`${t("aag.testFail")}: ${error instanceof Error ? error.message : ""}`);
@@ -2868,12 +3150,10 @@ export function AagConnectionPage() {
                 <tr>
                   <th>{t("aag.callTime")}</th>
                   <th>{t("aag.callKind")}</th>
-                  <th>{t("aag.callDraft")}</th>
                   <th>{t("aag.callOutcome")}</th>
                   <th>{t("aag.callError")}</th>
                   <th>{t("aag.callDuration")}</th>
                   <th>{t("aag.callRun")}</th>
-                  <th>{t("aag.callPerimeter")}</th>
                   <th>{t("aag.callProvider")}</th>
                   <th>{t("aag.callHost")}</th>
                   <th>{t("aag.callModel")}</th>
@@ -2886,9 +3166,15 @@ export function AagConnectionPage() {
               <tbody>
                 {callsQuery.data?.items.map((entry) => (
                   <tr key={entry.id}>
-                    <td className="pf-table__muted">{entry.created_at}</td>
+                    <td className="pf-table__muted" style={{ whiteSpace: "nowrap" }}>
+                      {new Date(entry.created_at).toLocaleString(dateLocale, {
+                        day: "2-digit",
+                        month: "short",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}
+                    </td>
                     <td>{callKindLabel(entry.kind, t)}</td>
-                    <td>{callDraftLabel(entry.draft_type, t)}</td>
                     <td>
                       <Badge variant={entry.outcome === "failed" ? "danger" : "success"} literal>
                         {entry.outcome === "failed" ? t("aag.callOutcomeFailed") : t("aag.callOutcomeOk")}
@@ -2897,7 +3183,6 @@ export function AagConnectionPage() {
                     <td>{callErrorLabel(entry.error_code, t)}</td>
                     <td className="pf-table__muted">{callDurationLabel(entry.duration_ms, t)}</td>
                     <td>{entry.run_id ?? t("common.dash")}</td>
-                    <td>{entry.in_perimeter ? t("aag.perimeter") : t("aag.outsidePerimeter")}</td>
                     <td>{entry.provider}</td>
                     <td>{entry.target_host ?? t("common.dash")}</td>
                     <td>{entry.model_name ?? t("common.dash")}</td>

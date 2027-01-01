@@ -18,6 +18,8 @@ import { useConfirm } from "./ui/ConfirmDialog";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { RemediationImpactSummary } from "./RemediationImpactSummary";
+import { qk } from "../api/queryKeys";
+
 import {
   getProfileRuleSeverityBucket,
   type ProfileSeverityBucket,
@@ -146,8 +148,8 @@ export function RemediationWorkflowPanel({
   // DB is the source of truth; 404 means no workflow for this run (or it is a re-audit run → sessionStorage fallback).
   // Poll while remediation may still enqueue auto-recheck so workflow_reaudit_run_id appears.
   const dbWorkflow = useQuery({
-    queryKey: ["remediation-workflow", runId],
-    queryFn: () => api.getRemediationWorkflow(runId),
+    queryKey: qk.of("remediation-workflow", runId),
+    queryFn: ({ signal }) => api.getRemediationWorkflow(runId, signal),
     enabled: canOperate && runStatus === "completed",
     retry: false,
     refetchInterval: (query) => {
@@ -181,8 +183,8 @@ export function RemediationWorkflowPanel({
   const reauditRunId = workflow?.reauditRunId ?? null;
 
   const reauditRun = useQuery({
-    queryKey: ["workflow-reaudit-run", reauditRunId],
-    queryFn: () => api.getJobRun(reauditRunId!),
+    queryKey: qk.of("workflow-reaudit-run", reauditRunId),
+    queryFn: ({ signal }) => api.getJobRun(reauditRunId!, { signal }),
     enabled: reauditRunId != null,
     refetchInterval: (query) => {
       const status = query.state.data?.status;
@@ -198,7 +200,7 @@ export function RemediationWorkflowPanel({
     reauditStatusNow !== "cancelled";
 
   const closedFailQuery = useQuery({
-    queryKey: ["workflow-closed-fail", storageRunId, reauditRunId],
+    queryKey: qk.of("workflow-closed-fail", storageRunId, reauditRunId),
     queryFn: () => api.getRunsDiff(storageRunId, reauditRunId!),
     enabled: Boolean(reauditCompleted && reauditRunId != null),
   });
@@ -212,7 +214,7 @@ export function RemediationWorkflowPanel({
     writeWorkflowState(storageRunId, next);
     setWorkflowCtx({ storageRunId, state: next });
     onReauditComplete?.(reauditRunId);
-    void queryClient.invalidateQueries({ queryKey: ["job-runs"] });
+    void queryClient.invalidateQueries({ queryKey: qk.of("job-runs") });
   }, [
     workflow,
     reauditCompleted,
@@ -224,7 +226,7 @@ export function RemediationWorkflowPanel({
   ]);
 
   const suggestions = useQuery({
-    queryKey: ["remediation-suggestions", storageRunId],
+    queryKey: qk.of("remediation-suggestions", storageRunId),
     queryFn: () => api.getRemediationSuggestions(storageRunId),
     enabled: canOperate && runStatus === "completed" && isSourceRun,
   });
@@ -248,7 +250,7 @@ export function RemediationWorkflowPanel({
   }, [suggestions.data, selectedScriptId]);
 
   const fallbackProfileRules = useQuery({
-    queryKey: ["profile-rules", suggestions.data?.profile_id],
+    queryKey: qk.of("profile-rules", suggestions.data?.profile_id),
     queryFn: () => api.getProfileRules(suggestions.data!.profile_id),
     enabled: !profileRules && suggestions.data?.profile_id != null,
   });
@@ -277,10 +279,10 @@ export function RemediationWorkflowPanel({
       };
       writeWorkflowState(storageRunId, next);
       setWorkflowCtx({ storageRunId, state: next });
-      void queryClient.invalidateQueries({ queryKey: ["remediation-workflow", storageRunId] });
-      void queryClient.invalidateQueries({ queryKey: ["remediations"] });
-      void queryClient.invalidateQueries({ queryKey: ["remediation-runs"] });
-      void queryClient.invalidateQueries({ queryKey: ["job-baseline", jobId] });
+      void queryClient.invalidateQueries({ queryKey: qk.of("remediation-workflow", storageRunId) });
+      void queryClient.invalidateQueries({ queryKey: qk.of("remediations") });
+      void queryClient.invalidateQueries({ queryKey: qk.of("remediation-runs") });
+      void queryClient.invalidateQueries({ queryKey: qk.of("job-baseline", jobId) });
       toast.success(
         result.approval_pending
           ? t("toast.remediationApprovalRequested")
@@ -308,11 +310,11 @@ export function RemediationWorkflowPanel({
       const sourceId = workflowCtx?.storageRunId ?? runId;
       api
         .setRemediationWorkflowReaudit(sourceId, newRun.id)
-        .then(() => queryClient.invalidateQueries({ queryKey: ["remediation-workflow", sourceId] }))
+        .then(() => queryClient.invalidateQueries({ queryKey: qk.of("remediation-workflow", sourceId) }))
         .catch((err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")));
       toast.success(t("workflow.reauditStarted", { id: newRun.id }));
-      void queryClient.invalidateQueries({ queryKey: ["job-runs"] });
-      void queryClient.invalidateQueries({ queryKey: ["workflow-reaudit-run", newRun.id] });
+      void queryClient.invalidateQueries({ queryKey: qk.of("job-runs") });
+      void queryClient.invalidateQueries({ queryKey: qk.of("workflow-reaudit-run", newRun.id) });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });

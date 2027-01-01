@@ -9,6 +9,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secaudit_core.canary import split_canary_waves
+from secaudit_core.hosts import host_is_runnable
 from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.script_subset import script_file_isolates_rules
 from secaudit_core.waivers import find_matching_waiver, load_active_waivers
@@ -42,7 +43,7 @@ from app.services.remediation_gates import assert_remediation_allowed
 async def hosts_in_scope(
     db: AsyncSession, *, site: str | None, environment: str | None, tags: list[str] | None
 ) -> list[Host]:
-    stmt = select(Host).where(Host.is_active.is_(True))
+    stmt = select(Host).where(host_is_runnable())
     if (site or "").strip():
         stmt = stmt.where(Host.site == site.strip())
     if (environment or "").strip():
@@ -70,7 +71,10 @@ async def campaign_progress(
     )
     host_ids = [host.id for host in hosts]
     if not host_ids:
-        return CampaignProgressRead(hosts_total=0, fail=0, pass_count=0, waived=0)
+        empty = CampaignProgressRead(hosts_total=0, fail=0, pass_count=0, waived=0)
+        if with_fail_hosts:
+            return {"progress": empty, "fail_host_ids": []}
+        return empty
 
     # A run audits the profile either directly (multi-profile jobs) or through its job.
     profile_run = or_(

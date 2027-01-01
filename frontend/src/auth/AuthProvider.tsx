@@ -7,7 +7,6 @@ import { MfaRequiredError } from "./mfaErrors";
 
 // Fail-closed: auth is on unless explicitly disabled with VITE_AUTH_ENABLED=false.
 const authEnabled = import.meta.env.VITE_AUTH_ENABLED !== "false";
-const localAuthEnabled = import.meta.env.VITE_LOCAL_AUTH_ENABLED === "true";
 const demoMode = import.meta.env.VITE_DEMO_MODE === "true";
 const ssoEnabled = import.meta.env.VITE_SSO_ENABLED !== "false";
 const showSsoButton = import.meta.env.VITE_SHOW_SSO_BUTTON !== "false";
@@ -501,7 +500,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       <LoginPage
         showKeycloak={showSsoButton && (Boolean(keycloak) || !ssoEnabled)}
         keycloakDisabled={!ssoEnabled || !keycloak}
-        showLocal={localAuthEnabled}
+        showLocal
         localDisabled={demoMode}
         demoStand={demoMode}
         onKeycloakLogin={loginKeycloak}

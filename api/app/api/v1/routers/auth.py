@@ -1,3 +1,5 @@
+import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
@@ -13,7 +15,7 @@ from app.core.auth import (
     decode_mfa_challenge_token,
     extract_local_token_jti,
     get_current_user,
-    refresh_local_tokens,
+    mfa_required_for_roles,
 )
 from app.core.config import settings
 from app.core.database import get_db
@@ -22,14 +24,26 @@ from app.core.passwords import verify_password
 from app.models import User
 from app.services import mfa as mfa_service
 from app.services.audit_log import log_audit_event
+from app.services.auth_lockout import (
+    assert_account_not_locked,
+    clear_login_failures,
+    record_login_failure,
+)
 from app.services.auth_sessions import (
     acquire_auth_session,
     auth_idle_enabled,
+    is_auth_token_revoked,
+    rebind_auth_session,
     release_auth_session,
     revoke_auth_token,
     touch_auth_session,
 )
-from app.services.demo_sessions import acquire_demo_session, release_demo_session, touch_demo_session
+from app.services.demo_sessions import (
+    acquire_demo_session,
+    rebind_demo_session,
+    release_demo_session,
+    touch_demo_session,
+)
 from app.services.rate_limit import enforce_rate_limit
 from secaudit_core.enums import UserRole
 
@@ -90,6 +104,7 @@ class LocalLoginResponse(BaseModel):
     expires_in: int | None = None
     mfa_required: bool = False
     mfa_token: str | None = None
+    mfa_enrollment_required: bool = False
 
 
 class RefreshTokenRequest(BaseModel):
@@ -111,6 +126,7 @@ class MfaVerifyRequest(BaseModel):
 class MfaStatusResponse(BaseModel):
     enabled: bool
     recovery_codes_remaining: int = 0
+    required_by_policy: bool = False
 
 
 class MfaSetupResponse(BaseModel):
@@ -142,7 +158,7 @@ async def _issue_local_login(
 ) -> LocalLoginResponse:
     username = db_user.username
     role = db_user.role.value
-    session_id = await acquire_auth_session() if auth_idle_enabled() else None
+    session_id = await acquire_auth_session() if auth_idle_enabled() else str(uuid.uuid4())
     tokens = create_local_token_pair(
         username,
         [role],
@@ -169,11 +185,13 @@ async def _issue_local_login(
         resource_name=username,
         metadata=metadata,
     )
+    enrollment_required = mfa_required_for_roles([role]) and not bool(db_user.mfa_enabled)
     return LocalLoginResponse(
         access_token=tokens.access_token,
         refresh_token=tokens.refresh_token,
         username=username,
         expires_in=settings.local_auth_token_ttl_seconds,
+        mfa_enrollment_required=enrollment_required,
     )
 
 
@@ -215,10 +233,12 @@ async def local_login(
             window_seconds=settings.local_auth_rate_limit_window_seconds,
             username=data.username,
         )
+    await assert_account_not_locked(data.username)
 
     db_user = await _authenticate_db_user(db, data.username, data.password)
 
     if not db_user:
+        await record_login_failure(data.username)
         await log_audit_event(
             db,
             request,
@@ -231,6 +251,8 @@ async def local_login(
             durable=True,
         )
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+    await clear_login_failures(data.username)
 
     if db_user.mfa_enabled:
         username = db_user.username
@@ -327,11 +349,13 @@ async def mfa_status(
     return MfaStatusResponse(
         enabled=bool(db_user.mfa_enabled),
         recovery_codes_remaining=len(db_user.mfa_recovery_codes_json or []),
+        required_by_policy=mfa_required_for_roles([db_user.role.value]),
     )
 
 
 @router.post("/mfa/setup", response_model=MfaSetupResponse)
 async def start_mfa_setup(
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(get_current_user),
 ) -> MfaSetupResponse:
@@ -344,6 +368,14 @@ async def start_mfa_setup(
         )
     secret = mfa_service.generate_totp_secret()
     await mfa_service.store_pending_secret(db_user.username, secret)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="auth.mfa_setup_started",
+        resource_type="user",
+        resource_name=db_user.username,
+    )
     return MfaSetupResponse(
         secret=secret,
         otpauth_uri=mfa_service.build_otpauth_uri(db_user.username, secret),
@@ -405,6 +437,11 @@ async def disable_mfa(
     db_user = await _require_mfa_capable_user(db, user)
     if not db_user.mfa_enabled:
         return None
+    if mfa_required_for_roles([db_user.role.value]):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="MFA is required for this role",
+        )
 
     if settings.local_auth_rate_limit_enabled:
         await enforce_rate_limit(
@@ -595,14 +632,22 @@ async def refresh_local_access_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
     user, local_source = await _resolve_refresh_user(db, token_user)
     jti = extract_local_token_jti(data.refresh_token)
+    if jti and await is_auth_token_revoked(jti):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token reused")
+    if jti:
+        await revoke_auth_token(jti, ttl_seconds=settings.local_auth_refresh_token_ttl_seconds)
+    new_jti = str(uuid.uuid4())
     if settings.demo_mode and jti:
         await touch_demo_session(jti, ttl_seconds=settings.demo_session_idle_seconds)
+        await rebind_demo_session(jti, new_jti, ttl_seconds=settings.demo_session_idle_seconds)
     elif jti and auth_idle_enabled():
         await touch_auth_session(jti)
-    tokens = refresh_local_tokens(
-        data.refresh_token,
+        await rebind_auth_session(jti, new_jti)
+    tokens = create_local_token_pair(
+        user.username,
         user.roles if not settings.demo_mode else [UserRole.ADMIN.value],
         local_source=local_source,
+        jti=new_jti,
         token_version=user.token_version,
     )
 

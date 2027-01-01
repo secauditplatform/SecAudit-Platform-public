@@ -8,12 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import AuthUser, require_roles
 from app.core.config import settings
 from app.core.database import get_db
+from app.pagination import pagination_params
 from app.models import AuditLog, ComplianceWaiver, Host, UserRole, WaiverStatus
 from app.schemas import (
     ComplianceWaiverApprove,
     ComplianceWaiverCreate,
     ComplianceWaiverHistoryEntry,
     ComplianceWaiverRead,
+    PaginatedResponse,
     ComplianceWaiverReject,
     ComplianceWaiverRenew,
     ComplianceWaiverUpdate,
@@ -99,7 +101,7 @@ async def _assert_waiver_visible(db, user: AuthUser, waiver: ComplianceWaiver) -
         raise HTTPException(status_code=404, detail="Waiver not found")
 
 
-@router.get("", response_model=list[ComplianceWaiverRead])
+@router.get("", response_model=PaginatedResponse[ComplianceWaiverRead])
 async def list_compliance_waivers(
     profile_id: int | None = None,
     host_id: int | None = None,
@@ -108,17 +110,23 @@ async def list_compliance_waivers(
     active_only: bool | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(*_READ_ROLES)),
-) -> list[ComplianceWaiverRead]:
-    rows = await list_waivers(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+) -> PaginatedResponse[ComplianceWaiverRead]:
+    from app.services.waivers import list_waivers_page
+
+    rows, total = await list_waivers_page(
         db,
         user,
+        offset=offset,
+        limit=limit,
         profile_id=profile_id,
         host_id=host_id,
         job_id=job_id,
         status=status,
         active_only=active_only,
     )
-    return [_to_read(row) for row in rows]
+    return PaginatedResponse(items=[_to_read(row) for row in rows], total=total, offset=offset, limit=limit)
 
 
 @router.get("/export.csv")
@@ -206,8 +214,10 @@ async def create_compliance_waiver(
             raise HTTPException(status_code=404, detail="Host not found")
         await assert_host_visible(db, user, host)
 
+    # Four-eyes ships enabled: an admin auto-approves own waivers only in the
+    # explicit single-administrator mode, and every such approval is journalled.
     auto_approve = bool(
-        data.auto_approve and user.has_role(UserRole.ADMIN) and not settings.waiver_strict_four_eyes
+        data.auto_approve and user.has_role(UserRole.ADMIN) and settings.waiver_single_admin_mode
     )
     now = datetime.now(UTC)
     change_ticket = _normalize_ticket(data.change_ticket)
@@ -251,6 +261,7 @@ async def create_compliance_waiver(
             "rules": names,
             "status": waiver.status.value,
             "auto_approve": auto_approve,
+            "single_admin_mode": settings.waiver_single_admin_mode,
             "change_ticket": waiver.change_ticket,
             "expires_at": waiver.expires_at.isoformat() if waiver.expires_at else None,
         },

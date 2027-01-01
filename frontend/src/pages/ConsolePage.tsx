@@ -1,4 +1,5 @@
 import { useState } from "react";
+import "./console.css";
 import { Navigate } from "react-router-dom";
 import { ConsoleTerminal } from "../components/ConsoleTerminal";
 import { useAuth } from "../auth/AuthProvider";

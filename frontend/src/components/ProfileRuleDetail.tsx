@@ -145,7 +145,7 @@ export function ProfileRuleMetadata({
           <ProfileRuleMetaRow kind="location" label={labels.location} value={rule?.scope} />
           <ProfileRuleMetaRow
             kind="location"
-            label={labels.backupPaths}
+            label={labels.backupPaths ?? ""}
             value={rule?.backup_paths?.filter(Boolean).join(", ")}
           />
         </div>

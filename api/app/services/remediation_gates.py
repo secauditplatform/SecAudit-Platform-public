@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models import Host, HostTag, HostTagLink, MaintenanceWindow, RemediationJob, RemediationJobHost
+from secaudit_core.hosts import host_is_runnable
 from secaudit_core.maintenance_windows import remediation_blocked_by_windows
 from secaudit_core.remediation_approval import remediation_needs_approval
 from secaudit_core.remediation_backup import ticket_envs
@@ -24,7 +25,7 @@ async def load_job_hosts(db: AsyncSession, job: RemediationJob) -> list[Host]:
         ).scalars().all()
     )
     if explicit:
-        rows = await db.execute(select(Host).where(Host.id.in_(explicit), Host.is_active.is_(True)))
+        rows = await db.execute(select(Host).where(Host.id.in_(explicit), host_is_runnable()))
         return list(rows.scalars().all())
 
     dynamic_filter = job.dynamic_filter or {}
@@ -36,7 +37,7 @@ async def load_job_hosts(db: AsyncSession, job: RemediationJob) -> list[Host]:
             return []
         stmt = stmt.where(Host.owner_sub == job.owner_sub)
     if dynamic_filter.get("active_only", True):
-        stmt = stmt.where(Host.is_active.is_(True))
+        stmt = stmt.where(host_is_runnable())
     site = (dynamic_filter.get("site") or "").strip()
     if site:
         stmt = stmt.where(Host.site == site)

@@ -6,6 +6,7 @@ import {
   AagConnectionPage,
   AagExplainPage,
   AagGeneratePage,
+  AagRemediationPage,
   AuditFlowPage,
   AuditLogsPage,
   AuditMapDesignsPage,
@@ -101,6 +102,7 @@ createRoot(document.getElementById("root")!).render(
                       <Route path="aag/search" element={<Navigate to="/aag/explain" replace />} />
                       <Route path="aag/drafts" element={<Navigate to="/aag/explain" replace />} />
                       <Route path="aag/generate" element={<AagGeneratePage />} />
+                      <Route path="aag/remediation" element={<AagRemediationPage />} />
                       <Route path="*" element={<NotFoundPage />} />
                     </Route>
                   </Routes>

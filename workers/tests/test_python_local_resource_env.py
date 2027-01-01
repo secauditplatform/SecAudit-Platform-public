@@ -93,3 +93,66 @@ def test_run_script_locally_does_not_write_bytecode(tmp_path: Path):
     )
     assert "1" in output
     assert not (tmp_path / "__pycache__").exists()
+
+
+def test_run_script_locally_does_not_inherit_worker_secrets(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("SECRET_KEY", "worker-secret-should-not-leak")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://worker:pw@db/secaudit")
+    monkeypatch.setenv("VAULT_TOKEN", "vault-token")
+    script = tmp_path / "check.py"
+    script.write_text(
+        "import os\n"
+        "print('secret=' + os.environ.get('SECRET_KEY', ''))\n"
+        "print('db=' + os.environ.get('DATABASE_URL', ''))\n"
+        "print('vault=' + os.environ.get('VAULT_TOKEN', ''))\n"
+        "print('ip=' + os.environ.get('resource_ip', ''))\n",
+        encoding="utf-8",
+    )
+    output = run_script_locally_with_resource_env(
+        hostname="10.0.0.1",
+        port=22,
+        username="u",
+        password="p",
+        private_key=None,
+        script_path=script,
+        timeout=30,
+    )
+    assert "secret=" in output
+    assert "worker-secret-should-not-leak" not in output
+    assert "postgresql://worker" not in output
+    assert "vault-token" not in output
+    assert "ip=10.0.0.1" in output
+
+
+def test_run_script_locally_offline_omits_resource_credentials(tmp_path: Path):
+    script = tmp_path / "check.py"
+    script.write_text(
+        "import os\n"
+        "print('ip=' + os.environ.get('resource_ip', ''))\n"
+        "print('user=' + os.environ.get('resource_user', ''))\n"
+        "print('pass=' + os.environ.get('resource_pass', ''))\n"
+        "print('offline=' + os.environ.get('SECAUDIT_OFFLINE_MODE', ''))\n"
+        "print('cfg=' + os.environ.get('SECAUDIT_CONFIG_FILE', ''))\n",
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "device.cfg"
+    cfg.write_text("hostname lab\n", encoding="utf-8")
+    output = run_script_locally_with_resource_env(
+        hostname="10.9.9.9",
+        port=22,
+        username="netadmin",
+        password="should-not-leak",
+        private_key=None,
+        script_path=script,
+        timeout=30,
+        extra_env={
+            "SECAUDIT_OFFLINE_MODE": "1",
+            "SECAUDIT_CONFIG_FILE": str(cfg),
+            "SECAUDIT_PREFER_CONFIG_FILE": "1",
+        },
+    )
+    assert "offline=1" in output
+    assert f"cfg={cfg}" in output
+    assert "ip=" in output and "ip=10.9.9.9" not in output
+    assert "user=netadmin" not in output
+    assert "should-not-leak" not in output

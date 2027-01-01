@@ -197,13 +197,14 @@ PLAYBOOK_TEMPLATES: list[dict[str, str]] = [
         "content": """---
 - name: Windows host inventory
   hosts: all
-  gather_facts: true
+  gather_facts: false
   tasks:
     - name: WinRM connectivity check
-      ansible.windows.win_ping:
+      ansible.builtin.raw: Write-Output pong
+      changed_when: false
 
     - name: System information
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-ComputerInfo |
           Select-Object WindowsProductName, WindowsVersion, OsArchitecture, CsName, CsTotalPhysicalMemory |
           Format-List
@@ -211,7 +212,7 @@ PLAYBOOK_TEMPLATES: list[dict[str, str]] = [
       changed_when: false
 
     - name: Running services
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-Service | Where-Object { $_.Status -eq 'Running' } |
           Select-Object -First 40 Name, DisplayName, Status |
           Format-Table -AutoSize
@@ -219,35 +220,35 @@ PLAYBOOK_TEMPLATES: list[dict[str, str]] = [
       changed_when: false
 
     - name: Local users
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-LocalUser | Select-Object Name, Enabled, LastLogon | Format-Table -AutoSize
       register: local_users
       changed_when: false
       failed_when: false
 
     - name: Local administrators group members
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-LocalGroupMember -Group "Administrators" | Select-Object Name, ObjectClass | Format-Table -AutoSize
       register: local_admins
       changed_when: false
       failed_when: false
 
     - name: Disk layout
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-Volume | Select-Object DriveLetter, FileSystemLabel, Size, SizeRemaining |
           Format-Table -AutoSize
       register: disk_layout
       changed_when: false
 
     - name: Last installed updates
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-HotFix | Sort-Object InstalledOn -Descending | Select-Object -First 20 HotFixID, InstalledOn, Description | Format-Table -AutoSize
       register: hotfixes
       changed_when: false
       failed_when: false
 
     - name: Security event logs sample
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-WinEvent -LogName Security -MaxEvents 25 | Select-Object TimeCreated, Id, LevelDisplayName, ProviderName, Message | Format-List
       register: security_events
       changed_when: false
@@ -256,7 +257,7 @@ PLAYBOOK_TEMPLATES: list[dict[str, str]] = [
     - name: Inventory summary
       ansible.builtin.debug:
         msg:
-          hostname: "{{ ansible_hostname }}"
+          hostname: "{{ inventory_hostname }}"
           os: "{{ ansible_os_name | default('Windows') }}"
           computer_info: "{{ computer_info.stdout_lines }}"
           running_services: "{{ running_services.stdout_lines }}"
@@ -269,40 +270,41 @@ PLAYBOOK_TEMPLATES: list[dict[str, str]] = [
         "content_fast": """---
 - name: Windows host inventory (fast)
   hosts: all
-  gather_facts: true
+  gather_facts: false
   tasks:
     - name: WinRM connectivity check
-      ansible.windows.win_ping:
+      ansible.builtin.raw: Write-Output pong
+      changed_when: false
 
     - name: System information
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsArchitecture, CsName | Format-List
       register: computer_info
       changed_when: false
 
     - name: Local users sample
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-LocalUser | Select-Object -First 25 Name, Enabled, LastLogon | Format-Table -AutoSize
       register: local_users
       changed_when: false
       failed_when: false
 
     - name: Running services sample
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-Service | Where-Object { $_.Status -eq 'Running' } | Select-Object -First 25 Name, Status | Format-Table -AutoSize
       register: running_services
       changed_when: false
       failed_when: false
 
     - name: Disk layout
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-Volume | Select-Object DriveLetter, FileSystemLabel, Size, SizeRemaining | Format-Table -AutoSize
       register: disk_layout
       changed_when: false
       failed_when: false
 
     - name: Security event logs sample
-      ansible.windows.win_shell: |
+      ansible.builtin.raw: |
         Get-WinEvent -LogName Security -MaxEvents 12 | Select-Object TimeCreated, Id, LevelDisplayName, Message | Format-List
       register: security_events
       changed_when: false
@@ -311,7 +313,7 @@ PLAYBOOK_TEMPLATES: list[dict[str, str]] = [
     - name: Inventory summary
       ansible.builtin.debug:
         msg:
-          hostname: "{{ ansible_hostname }}"
+          hostname: "{{ inventory_hostname }}"
           os: "{{ ansible_os_name | default('Windows') }}"
           computer_info: "{{ computer_info.stdout_lines | default([]) }}"
           local_users: "{{ local_users.stdout_lines | default([]) }}"

@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "../components/table-filters.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api, type DiffRow, type DriftChange, type CheckResult, type JobRun } from "../api/client";
@@ -8,7 +9,8 @@ import { ScheduledReportsPanel } from "../components/ScheduledReportsPanel";
 import { ReportsRunsPanel } from "../components/ReportsRunsPanel";
 import { RemediationWorkflowPanel } from "../components/RemediationWorkflowPanel";
 import { CheckDistributionInsight, ComplianceSummaryInsight } from "../components/InsightSummary";
-import { ReportCheckDetails, type CheckResultFilterState } from "../components/ReportCheckDetails";
+import { ReportCheckDetails, type CheckResultFilterState, type CheckSortKey } from "../components/ReportCheckDetails";
+import { DEFAULT_PAGE_SIZE } from "../components/ui/Pagination";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import { EmptyState } from "../components/ui/EmptyState";
@@ -23,6 +25,8 @@ import { useConfirm } from "../components/ui/ConfirmDialog";
 
 import { checkStatusVariant, driftChangeVariant } from "../utils/statusVariant";
 import { findCheckResultHostId, parseRunId } from "../utils/reportDeepLink";
+import { qk } from "../api/queryKeys";
+
 
 function defaultBaselineRunId(
   jobRuns: JobRun[],
@@ -73,6 +77,11 @@ export function ReportsPage() {
   const [checkStatusFilter, setCheckStatusFilter] = useState("all");
   const [checkSeverityFilter, setCheckSeverityFilter] = useState("all");
   const [checkMessageFilter, setCheckMessageFilter] = useState("");
+  const [checksPage, setChecksPage] = useState(1);
+  const [checksSort, setChecksSort] = useState<{ key: CheckSortKey; direction: "asc" | "desc" }>({
+    key: "host",
+    direction: "asc",
+  });
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState<"html" | "pdf" | "csv" | "sarif" | "xlsx" | "pack" | null>(null);
   const [compareBaselineRunId, setCompareBaselineRunId] = useState<number | null>(null);
@@ -91,11 +100,11 @@ export function ReportsPage() {
   const [selectedRunId, setSelectedRunId] = useState<number | null>(urlRunId);
 
   const runs = useQuery({
-    queryKey: ["job-runs", "reports-detail", 200],
-    queryFn: () => api.jobRuns({ offset: 0, limit: 200 }),
+    queryKey: qk.of("job-runs", "reports-detail", 200),
+    queryFn: ({ signal }) => api.jobRuns({ offset: 0, limit: 200, signal }),
     refetchInterval: 15000,
   });
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs() });
+  const jobs = useQuery({ queryKey: qk.of("jobs"), queryFn: () => api.jobs() });
   const jobNameById = useMemo(() => {
     const map = new Map<number, string>();
     jobs.data?.forEach((j) => map.set(j.id, j.name));
@@ -121,23 +130,29 @@ export function ReportsPage() {
   };
 
   const summary = useQuery({
-    queryKey: ["summary", activeRunId],
+    queryKey: qk.of("summary", activeRunId),
     queryFn: () => api.runSummary(activeRunId!),
     enabled: activeRunId !== null,
   });
 
   const detail = useQuery({
-    queryKey: ["run-detail", activeRunId],
-    queryFn: () => api.getJobRun(activeRunId!),
+    queryKey: qk.of("run-detail", activeRunId),
+    queryFn: () => api.getJobRun(activeRunId!, { include_results: false }),
+    enabled: activeRunId !== null,
+  });
+
+  const runHosts = useQuery({
+    queryKey: qk.of("run-hosts", activeRunId),
+    queryFn: () => api.runHosts(activeRunId!),
     enabled: activeRunId !== null,
   });
 
   const resultHostIds = useMemo(
-    () => [...new Set(detail.data?.check_results?.map((row) => row.host_id) ?? [])].sort((a, b) => a - b),
-    [detail.data],
+    () => [...new Set((runHosts.data ?? []).map((row) => row.host_id))].sort((a, b) => a - b),
+    [runHosts.data],
   );
   const hosts = useQuery({
-    queryKey: ["hosts", "reports-labels", resultHostIds],
+    queryKey: qk.of("hosts", "reports-labels", resultHostIds),
     queryFn: () => api.hosts({ ids: resultHostIds }),
     enabled: resultHostIds.length > 0,
   });
@@ -148,19 +163,19 @@ export function ReportsPage() {
       const label = (host.name || host.hostname || "").trim();
       if (label) map.set(host.id, label);
     });
-    detail.data?.check_results?.forEach((row) => {
+    runHosts.data?.forEach((row) => {
       const label = row.host_name?.trim();
       if (label) map.set(row.host_id, label);
     });
     return map;
-  }, [hosts.data, detail.data]);
+  }, [hosts.data, runHosts.data]);
 
   const hostLabel = (hostId: number) => hostLabelById.get(hostId) ?? `#${hostId}`;
 
   const deleteRunMutation = useMutation({
     mutationFn: api.deleteJobRun,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job-runs"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("job-runs") });
       setSelectedRunId(null);
       setSearchParams({}, { replace: true });
       toast.success(t("toast.jobRunDeleted"));
@@ -226,7 +241,7 @@ export function ReportsPage() {
   );
 
   const jobBaseline = useQuery({
-    queryKey: ["job-baseline", selectedRun?.job_id],
+    queryKey: qk.of("job-baseline", selectedRun?.job_id),
     queryFn: () => api.getJobBaseline(selectedRun!.job_id),
     enabled: selectedRun != null,
   });
@@ -245,7 +260,7 @@ export function ReportsPage() {
   }, [activeRunId, sameJobRuns, jobBaseline.data?.baseline_run_id]);
 
   const drift = useQuery({
-    queryKey: ["run-diff", compareBaselineRunId, activeRunId],
+    queryKey: qk.of("run-diff", compareBaselineRunId, activeRunId),
     queryFn: () => api.getRunsDiff(compareBaselineRunId!, activeRunId!),
     enabled: activeRunId != null && compareBaselineRunId != null && activeRunId !== compareBaselineRunId,
   });
@@ -253,7 +268,7 @@ export function ReportsPage() {
   const setBaselineMutation = useMutation({
     mutationFn: (runId: number) => api.setJobBaseline(selectedRun!.job_id, runId),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job-baseline", selectedRun?.job_id] });
+      queryClient.invalidateQueries({ queryKey: qk.of("job-baseline", selectedRun?.job_id) });
       toast.success(t("reports.baselineSet"));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -267,7 +282,7 @@ export function ReportsPage() {
   const profileId = selectedJob?.profile_id ?? null;
 
   const profileRules = useQuery({
-    queryKey: ["profile-rules", profileId],
+    queryKey: qk.of("profile-rules", profileId),
     queryFn: () => api.getProfileRules(profileId!),
     enabled: profileId != null && activeRunId != null,
   });
@@ -280,6 +295,8 @@ export function ReportsPage() {
     setCheckStatusFilter("all");
     setCheckSeverityFilter("all");
     setCheckMessageFilter("");
+    setChecksPage(1);
+    setChecksSort({ key: "host", direction: "asc" });
     setMultiCompareIds(activeRunId != null ? [activeRunId] : []);
     setMultiCompareActive(false);
     setMultiCompareSeverityFilter("all");
@@ -288,20 +305,20 @@ export function ReportsPage() {
 
   useEffect(() => {
     if (!urlHost && !urlHostId) return;
-    if (!detail.data?.check_results?.length) return;
-    const matchedHostId = findCheckResultHostId(detail.data.check_results, hostLabelById, {
+    if (!runHosts.data?.length) return;
+    const matchedHostId = findCheckResultHostId(runHosts.data, hostLabelById, {
       hostId: urlHostId,
       host: urlHost,
     });
     if (matchedHostId != null) {
       setCheckHostFilter(String(matchedHostId));
     }
-  }, [urlHost, urlHostId, detail.data, hostLabelById]);
+  }, [urlHost, urlHostId, runHosts.data, hostLabelById]);
 
   useEffect(() => {
     if (urlRunId == null || activeRunId !== urlRunId) return;
     if (urlFocusChecks) {
-      if (!detail.data?.check_results?.length) return;
+      if (!detail.data) return;
       const target = checkDetailsRef.current;
       if (!target) return;
       requestAnimationFrame(() => {
@@ -315,6 +332,33 @@ export function ReportsPage() {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   }, [urlRunId, activeRunId, urlFocusChecks, detail.data, checkHostFilter]);
+
+  const results = useQuery({
+    queryKey: qk.of(
+      "run-results",
+      activeRunId,
+      checksPage,
+      checkHostFilter,
+      checkRuleFilter,
+      checkStatusFilter,
+      checkSeverityFilter,
+      checkMessageFilter,
+      checksSort,
+    ),
+    queryFn: () =>
+      api.getJobRunResults(activeRunId!, {
+        offset: (checksPage - 1) * DEFAULT_PAGE_SIZE,
+        limit: DEFAULT_PAGE_SIZE,
+        host_id: checkHostFilter !== "all" ? Number(checkHostFilter) : undefined,
+        rule: checkRuleFilter.trim() || undefined,
+        status: checkStatusFilter !== "all" ? checkStatusFilter : undefined,
+        severity: checkSeverityFilter !== "all" ? checkSeverityFilter : undefined,
+        message: checkMessageFilter.trim() || undefined,
+        sort: checksSort.key,
+        order: checksSort.direction,
+      }),
+    enabled: activeRunId !== null,
+  });
 
   const checkFilters: CheckResultFilterState = {
     host: checkHostFilter,
@@ -330,6 +374,7 @@ export function ReportsPage() {
     if (patch.status !== undefined) setCheckStatusFilter(patch.status);
     if (patch.severity !== undefined) setCheckSeverityFilter(patch.severity);
     if (patch.message !== undefined) setCheckMessageFilter(patch.message);
+    setChecksPage(1);
   };
 
   const clearCheckFilters = () => {
@@ -338,6 +383,14 @@ export function ReportsPage() {
     setCheckStatusFilter("all");
     setCheckSeverityFilter("all");
     setCheckMessageFilter("");
+    setChecksPage(1);
+  };
+
+  const toggleChecksSort = (key: CheckSortKey) => {
+    setChecksSort((prev) =>
+      prev.key === key ? { key, direction: prev.direction === "asc" ? "desc" : "asc" } : { key, direction: "asc" }
+    );
+    setChecksPage(1);
   };
 
   const requestWaiver = (row: CheckResult) => {
@@ -371,9 +424,9 @@ export function ReportsPage() {
           change_ticket: changeTicket?.trim() || null,
         });
         toast.success(t("waivers.requested"));
-        queryClient.invalidateQueries({ queryKey: ["waivers"] });
-        queryClient.invalidateQueries({ queryKey: ["run-detail", activeRunId] });
-        queryClient.invalidateQueries({ queryKey: ["summary", activeRunId] });
+        queryClient.invalidateQueries({ queryKey: qk.of("waivers") });
+        queryClient.invalidateQueries({ queryKey: qk.of("run-detail", activeRunId) });
+        queryClient.invalidateQueries({ queryKey: qk.of("summary", activeRunId) });
       } catch (err) {
         toast.error(err instanceof Error ? err.message : t("toast.genericError"));
       }
@@ -389,7 +442,7 @@ export function ReportsPage() {
   );
 
   const multiCompareQuery = useQuery({
-    queryKey: ["runs-compare", [...multiCompareIds].sort((a, b) => a - b).join(",")],
+    queryKey: qk.of("runs-compare", [...multiCompareIds].sort((a, b) => a - b).join(",")),
     queryFn: () => api.getRunsCompare(multiCompareIds),
     enabled: multiCompareActive && multiCompareIds.length >= 2 && multiCompareIds.length <= 8,
     retry: false,
@@ -564,6 +617,25 @@ export function ReportsPage() {
                         <Badge variant="warning">{t("jobs.partialRunBadge")}</Badge>
                       </span>
                     )}
+                    {summary.data?.ingress ? (
+                      <Badge
+                        variant={
+                          summary.data.ingress === "collector_signed"
+                            ? "success"
+                            : summary.data.ingress === "collector_token"
+                              ? "info"
+                              : "warning"
+                        }
+                      >
+                        {t(
+                          summary.data.ingress === "collector_signed"
+                            ? "reports.ingressSigned"
+                            : summary.data.ingress === "collector_token"
+                              ? "reports.ingressToken"
+                              : "reports.ingressUnverified"
+                        )}
+                      </Badge>
+                    ) : null}
                   </div>
                   <p className="pf-report-run-meta__times">
                     {t("reports.started")}:{" "}
@@ -620,6 +692,17 @@ export function ReportsPage() {
             </div>
           )}
 
+          {summary.data && Object.keys(summary.data.script_hashes ?? {}).length > 0 ? (
+            <Panel title={t("reports.executedScripts")}>
+              <div className="pf-form__hint" style={{ display: "grid", gap: "0.35rem" }}>
+                {Object.entries(summary.data.script_hashes ?? {}).map(([file, sha]) => (
+                  <div key={file} className="pf-table__mono" style={{ fontSize: "0.78rem" }}>
+                    {file} · {sha.slice(0, 12)}
+                  </div>
+                ))}
+              </div>
+            </Panel>
+          ) : null}
           {canAccessRemediation && selectedRun && activeRunId != null ? (
             <RemediationWorkflowPanel
               runId={activeRunId}
@@ -891,10 +974,10 @@ export function ReportsPage() {
         </div>
       )}
 
-      {activeRunId && detail.data && detail.data.check_results.length > 0 && (
+      {activeRunId && detail.data && (summary.data?.total_checks ?? 0) > 0 && (
         <div ref={checkDetailsRef}>
           <ReportCheckDetails
-            rows={detail.data.check_results}
+            rows={results.data?.items ?? []}
             profileRules={profileRules.data}
             hostLabel={hostLabel}
             filters={checkFilters}
@@ -905,12 +988,22 @@ export function ReportsPage() {
             profileId={profileId}
             runId={activeRunId}
             onRequestWaiver={requestWaiver}
+            server={{
+              total: results.data?.total ?? 0,
+              unfilteredTotal: summary.data?.total_checks ?? 0,
+              hostIds: resultHostIds,
+              page: checksPage,
+              pageSize: DEFAULT_PAGE_SIZE,
+              onPageChange: setChecksPage,
+              sort: checksSort,
+              onSort: toggleChecksSort,
+            }}
           />
         </div>
       )}
 
 
-      {activeRunId && detail.data && detail.data.check_results.length === 0 && !detail.isLoading && (
+      {activeRunId && detail.data && (summary.data?.total_checks ?? 0) === 0 && !summary.isLoading && (
         <Panel title={t("reports.checkDetails")}>
           <p className="pf-table__muted">{t("reports.noCheckResults")}</p>
         </Panel>

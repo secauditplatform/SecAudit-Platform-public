@@ -17,6 +17,8 @@ import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { useAuth } from "../auth/AuthProvider";
 import { ObjectOwnerCell } from "./ObjectOwnerCell";
+import { qk } from "../api/queryKeys";
+
 import {
   buildCronExpression,
   DEFAULT_SCHEDULE,
@@ -118,9 +120,9 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
   const [editingId, setEditingId] = useState<number | null>(null);
   const [showForm, setShowForm] = useState(false);
 
-  const templates = useQuery({ queryKey: ["job-templates"], queryFn: api.jobTemplates });
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
-  const playbooks = useQuery({ queryKey: ["playbooks"], queryFn: () => api.playbooks() });
+  const templates = useQuery({ queryKey: qk.of("job-templates"), queryFn: api.jobTemplates });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
+  const playbooks = useQuery({ queryKey: qk.of("playbooks"), queryFn: () => api.playbooks() });
   const hasTemplates = Boolean(templates.data?.length);
   const isEditing = editingId !== null;
   const cronPreview = formatScheduleLabel(buildCronExpression(form.scheduleConfig), scheduleLabels);
@@ -128,7 +130,7 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
   const createMutation = useMutation({
     mutationFn: api.createJobTemplate,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job-templates"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("job-templates") });
       setForm(emptyForm());
       setShowForm(false);
       toast.success(t("toast.jobTemplateCreated"));
@@ -140,7 +142,7 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
     mutationFn: ({ id, data }: { id: number; data: ReturnType<typeof buildPayload> }) =>
       api.updateJobTemplate(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job-templates"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("job-templates") });
       setEditingId(null);
       setForm(emptyForm());
       setShowForm(false);
@@ -152,7 +154,7 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
   const deleteMutation = useMutation({
     mutationFn: api.deleteJobTemplate,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["job-templates"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("job-templates") });
       if (editingId != null) {
         setEditingId(null);
         setForm(emptyForm());
@@ -167,7 +169,7 @@ export function JobTemplatesPanel({ canManage, onUseTemplate, onJobCreated }: Jo
     mutationFn: ({ id, name }: { id: number; name?: string }) =>
       api.applyJobTemplate(id, { name, run_after_create: false }),
     onSuccess: (job) => {
-      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("jobs") });
       onJobCreated?.(job);
       toast.success(t("toast.jobTemplateApplied"));
     },

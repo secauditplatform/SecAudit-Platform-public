@@ -6,6 +6,7 @@ from secaudit_core.inventory_scan_state import request_scan_cancel
 
 from app.core.auth import AuthUser
 from app.core.config import settings
+from app.services.audit_log import log_audit_event
 from app.core.roles import require_inventory_scan, require_operate
 from app.core.database import get_db
 from app.models import CredentialType, InventoryScan, JobStatus
@@ -116,6 +117,15 @@ async def start_inventory_scan(
     if scan.status == JobStatus.FAILED:
         raise HTTPException(status_code=503, detail=scan.error_message or "Failed to dispatch inventory scan")
     scan = await db.get(InventoryScan, scan_id)
+    await log_audit_event(
+        db,
+        None,
+        user,
+        action="inventory.scan_start",
+        resource_type="inventory_scan",
+        resource_id=scan_id,
+        metadata={"target": scan.target, "method": method},
+    )
     return InventoryScanRead.model_validate(scan)
 
 
@@ -158,6 +168,15 @@ async def stop_inventory_scan(
     await db.commit()
     await db.refresh(scan)
     request_scan_cancel(settings.redis_url, scan_id)
+    await log_audit_event(
+        db,
+        None,
+        user,
+        action="inventory.scan_stop",
+        resource_type="inventory_scan",
+        resource_id=scan_id,
+        metadata={"target": scan.target},
+    )
     return InventoryScanRead.model_validate(scan)
 
 
@@ -175,4 +194,13 @@ async def delete_inventory_scan(
     if scan.status in (JobStatus.PENDING, JobStatus.RUNNING):
         request_scan_cancel(settings.redis_url, scan_id)
 
+    await log_audit_event(
+        db,
+        None,
+        user,
+        action="inventory.scan_delete",
+        resource_type="inventory_scan",
+        resource_id=scan_id,
+        metadata={"target": scan.target},
+    )
     await db.delete(scan)

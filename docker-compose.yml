@@ -102,7 +102,7 @@ services:
       MP_SMTP_AUTH_ALLOW_INSECURE: 1
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.0
+    image: quay.io/keycloak/keycloak:26.7.5
     command: start-dev --import-realm
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
@@ -167,7 +167,7 @@ services:
       APP_ENV: ${APP_ENV:-development}
       AUTH_ENABLED: ${AUTH_ENABLED:-true}
       ALLOW_AUTH_DISABLED: ${ALLOW_AUTH_DISABLED:-false}
-      LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-false}
+      LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-true}
       AUTH_IDLE_TIMEOUT_SECONDS: ${AUTH_IDLE_TIMEOUT_SECONDS:-14400}
       CONSOLE_ENABLED: ${CONSOLE_ENABLED:-true}
       CONSOLE_SANDBOX_ENABLED: ${CONSOLE_SANDBOX_ENABLED:-true}
@@ -236,7 +236,7 @@ services:
       APP_ENV: ${APP_ENV:-development}
       AUTH_ENABLED: ${AUTH_ENABLED:-true}
       ALLOW_AUTH_DISABLED: ${ALLOW_AUTH_DISABLED:-false}
-      LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-false}
+      LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-true}
       CONSOLE_ENABLED: ${CONSOLE_ENABLED:-true}
       CONSOLE_ALLOW_IN_PRODUCTION: ${CONSOLE_ALLOW_IN_PRODUCTION:-false}
       KEYCLOAK_URL: http://keycloak:8080
@@ -347,7 +347,7 @@ services:
       # Leave VITE_WS_URL unset: browser uses same-origin ws/wss (Vite proxies /api WS).
       # Setting ws://… breaks HTTPS / reverse-proxy setups (mixed content).
       VITE_AUTH_ENABLED: ${AUTH_ENABLED:-true}
-      VITE_LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-false}
+      VITE_LOCAL_AUTH_ENABLED: ${LOCAL_AUTH_ENABLED:-true}
       VITE_AUTH_IDLE_TIMEOUT_SECONDS: ${AUTH_IDLE_TIMEOUT_SECONDS:-14400}
       VITE_KEYCLOAK_URL: ${VITE_KEYCLOAK_URL:-http://localhost:8080}
       VITE_KEYCLOAK_REALM: secaudit
@@ -363,7 +363,7 @@ services:
 
   tempo:
     profiles: ["observability"]
-    image: grafana/tempo:2.6.0
+    image: grafana/tempo:2.10.11
     command: ["-config.file=/etc/tempo/tempo.yaml"]
     volumes:
       - ./infra/observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
@@ -393,7 +393,7 @@ services:
 
   grafana:
     profiles: ["observability"]
-    image: grafana/grafana:11.3.0
+    image: grafana/grafana:12.4.18
     depends_on:
       - tempo
       - prometheus

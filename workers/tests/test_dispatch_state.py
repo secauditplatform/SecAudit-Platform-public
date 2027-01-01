@@ -73,6 +73,53 @@ def test_scheduled_remediation_creates_pending_run_and_outbox(tmp_path, monkeypa
         assert outbox.callback_ref_id == run.id
 
 
+def test_scheduled_audit_flow_template_creates_pending_run_and_outbox(tmp_path, monkeypatch):
+    from app.tasks import audit_flow, compliance as compliance_mod
+    from secaudit_core.enums import AuditFlowStatus, CredentialType
+    from secaudit_core.models import AuditFlowCredential, AuditFlowRun, AuditFlowTemplate
+
+    sessions = _session_factory(tmp_path)
+    monkeypatch.setattr(compliance_mod, "SessionLocal", sessions)
+    with sessions() as db:
+        template = AuditFlowTemplate(
+            name="nightly-scan",
+            targets_json=["10.0.0.5"],
+            credentials_json=[
+                {
+                    "label": "lab",
+                    "credential_type": CredentialType.SSH_PASSWORD.value,
+                    "username": "root",
+                    "encrypted_secret": "enc:pass",
+                }
+            ],
+            save_to_inventory=False,
+            cron_expression="* * * * *",
+            is_scheduled=True,
+            is_active=True,
+            owner_sub="user-1",
+        )
+        db.add(template)
+        db.commit()
+
+    result = audit_flow._run_scheduled_audit_flow_templates_locked()
+
+    assert result["count"] == 1
+    with sessions() as db:
+        run = db.execute(select(AuditFlowRun)).scalar_one()
+        cred = db.execute(select(AuditFlowCredential)).scalar_one()
+        outbox = db.execute(select(TaskOutbox)).scalar_one()
+        assert run.status == AuditFlowStatus.PENDING
+        assert run.template_id is not None
+        assert run.targets_json == ["10.0.0.5"]
+        assert run.owner_sub == "user-1"
+        assert cred.username == "root"
+        assert cred.encrypted_secret == "enc:pass"
+        assert outbox.status == OutboxStatus.PENDING
+        assert outbox.callback_kind == "audit_flow_run"
+        assert outbox.callback_ref_id == run.id
+        assert outbox.queue == "inventory"
+
+
 def test_remediation_redelivery_does_not_reexecute_running_run(tmp_path, monkeypatch):
     sessions = _session_factory(tmp_path)
     monkeypatch.setattr(remediation, "SessionLocal", sessions)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
+import secrets
 from abc import ABC, abstractmethod
 from enum import Enum
 from pathlib import Path
@@ -40,6 +41,39 @@ class SecretsBackend(ABC):
 def _fernet_from_secret_key(secret_key: str) -> Fernet:
     digest = hashlib.sha256(secret_key.encode()).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+def resolve_secrets_key(settings: "SecAuditSettings") -> str:
+    """Primary key material for the Fernet backend (former R&D 3.2.4).
+
+    SECRETS_KEY wins. Outside production a random per-installation key is kept
+    in secrets_key_file with 0600; production must set SECRETS_KEY explicitly
+    (the startup validator refuses otherwise). Unresolvable returns an empty
+    string and the caller falls back to the legacy SECRET_KEY derivation.
+    """
+    if settings.secrets_key:
+        return settings.secrets_key
+    if settings.app_env == "production":
+        return ""
+    path = Path(settings.secrets_key_file)
+    try:
+        if path.is_file():
+            material = path.read_text(encoding="utf-8").strip()
+            if material:
+                return material
+        path.parent.mkdir(parents=True, exist_ok=True)
+        material = secrets.token_urlsafe(48)
+        path.write_text(material, encoding="utf-8")
+        try:
+            path.chmod(0o600)
+        except OSError:
+            pass
+        return material
+    except OSError:
+        logger.warning(
+            "SECRETS_KEY file %s is unavailable; falling back to SECRET_KEY derivation",
+            path,
+        )
+        return ""
 
 
 class FernetSecretsBackend(SecretsBackend):
@@ -136,7 +170,9 @@ def resolve_vault_token(settings: SecAuditSettings) -> str | None:
 def create_secrets_backend(settings: SecAuditSettings) -> SecretsBackend:
     kind = settings.secrets_backend_effective
     if kind == SecretsBackendKind.FERNET:
-        return FernetSecretsBackend(settings.secret_key)
+        # An unresolvable key falls back to the legacy SECRET_KEY derivation
+        # so pre-upgrade behaviour is preserved until the key is configured.
+        return FernetSecretsBackend(resolve_secrets_key(settings) or settings.secret_key)
     if kind == SecretsBackendKind.VAULT:
         token = resolve_vault_token(settings)
         if not settings.vault_addr or not token:
@@ -172,4 +208,19 @@ def decrypt_with_fallback(token: str, settings: SecAuditSettings) -> str:
             region=settings.aws_kms_region_effective,
         )
         return backend.decrypt(token)
-    return FernetSecretsBackend(settings.secret_key).decrypt(token)
+    candidates = [resolve_secrets_key(settings)]
+    candidates.extend(
+        material.strip()
+        for material in (settings.secrets_key_previous or "").split(",")
+        if material.strip()
+    )
+    candidates.append(settings.secret_key)
+    last_error: ValueError | None = None
+    for material in candidates:
+        if not material:
+            continue
+        try:
+            return FernetSecretsBackend(material).decrypt(token)
+        except ValueError as exc:
+            last_error = exc
+    raise last_error or ValueError("Failed to decrypt credential")

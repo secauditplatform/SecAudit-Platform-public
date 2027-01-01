@@ -18,6 +18,7 @@ from secaudit_core.models import (
     AuditFlowRun,
     DirectorySync,
     InventoryScan,
+    InventorySourceSync,
     JobRun,
     JobStatus,
     RemediationRun,
@@ -159,6 +160,39 @@ def sweep_stale_directory_syncs(
     return affected
 
 
+def sweep_stale_inventory_source_syncs(
+    db: Session,
+    running_cutoff: datetime,
+    *,
+    pending_cutoff: datetime | None = None,
+) -> list[int]:
+    pending_cutoff = pending_cutoff or running_cutoff
+    running = db.execute(
+        select(InventorySourceSync).where(
+            InventorySourceSync.status == JobStatus.RUNNING,
+            InventorySourceSync.started_at.isnot(None),
+            InventorySourceSync.started_at < running_cutoff,
+        ).with_for_update(skip_locked=True)
+    ).scalars().all()
+    pending = db.execute(
+        select(InventorySourceSync).where(
+            InventorySourceSync.status == JobStatus.PENDING,
+            InventorySourceSync.started_at.is_(None),
+            InventorySourceSync.created_at < pending_cutoff,
+        ).with_for_update(skip_locked=True)
+    ).scalars().all()
+    now = datetime.now(UTC)
+    affected: list[int] = []
+    for sync in (*running, *pending):
+        sync.status = JobStatus.FAILED
+        sync.error_message = (
+            STALE_RUN_ERROR_MESSAGE if sync.started_at is not None else PENDING_ORPHAN_ERROR_MESSAGE
+        )
+        sync.finished_at = now
+        affected.append(sync.id)
+    return affected
+
+
 def sweep_stale_audit_flow_runs(db: Session, cutoff: datetime) -> list[int]:
     runs = db.execute(
         select(AuditFlowRun).where(
@@ -282,6 +316,9 @@ def sweep_stale_runs(
         else sweep_orphan_pending_remediation_runs(db, pending_cutoff),
         "inventory_scans": sweep_stale_inventory_scans(db, running_cutoff),
         "directory_syncs": sweep_stale_directory_syncs(
+            db, running_cutoff, pending_cutoff=pending_cutoff
+        ),
+        "inventory_source_syncs": sweep_stale_inventory_source_syncs(
             db, running_cutoff, pending_cutoff=pending_cutoff
         ),
         "audit_flow_runs": sweep_stale_audit_flow_runs(db, running_cutoff),

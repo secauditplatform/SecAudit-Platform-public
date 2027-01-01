@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import "./host-picker.css";
 import { useQuery } from "@tanstack/react-query";
 import { api, type Host, type HostCriticality } from "../api/client";
 import { useTranslation } from "../i18n/I18nProvider";
@@ -8,6 +9,7 @@ import { Badge } from "./ui/Badge";
 import { Button } from "./ui/Button";
 import { Pagination } from "./ui/Pagination";
 import { Spinner } from "./ui/Spinner";
+import { qk } from "../api/queryKeys";
 
 const PICKER_PAGE_SIZE = 50;
 
@@ -186,7 +188,7 @@ function RemoteHostPicker({
 
   const tags = [...(tag ? [tag] : []), ...tagList(debouncedTags)];
   const hostsQuery = useQuery({
-    queryKey: [
+    queryKey: qk.of(
       "hosts",
       "picker",
       page,
@@ -197,7 +199,7 @@ function RemoteHostPicker({
       filters.criticality,
       platform ?? "",
       Boolean(activeOnly),
-    ],
+    ),
     queryFn: () =>
       api.hosts({
         offset: (page - 1) * PICKER_PAGE_SIZE,

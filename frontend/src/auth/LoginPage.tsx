@@ -5,6 +5,7 @@ import { LoginMethodButton } from "./LoginMethodButton";
 import { LoginLocalForm } from "./LoginLocalForm";
 import { LoginMfaForm } from "./LoginMfaForm";
 import { MfaRequiredError } from "./mfaErrors";
+import "../components/compliance-ring.css";
 
 const DEMO_STAND_REPO_URL = "https://github.com/secauditplatform/SecAudit-Platform-public";
 const LICENSE_URL = "https://fsl.software/";

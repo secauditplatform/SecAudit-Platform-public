@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 from sqlalchemy.orm.attributes import set_committed_value
@@ -21,6 +21,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.models import (
     CheckResult,
+    CheckStatus,
     Host,
     Job,
     JobHost,
@@ -182,18 +183,20 @@ def _job_to_read(job: Job) -> JobRead:
     )
 
 
-@router.get("", response_model=list[JobRead])
+@router.get("", response_model=PaginatedResponse[JobRead])
 async def list_jobs(
     scope: JobScope | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_reports),
-) -> list[JobRead]:
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+) -> PaginatedResponse[JobRead]:
     stmt = select(Job).options(selectinload(Job.job_hosts), selectinload(Job.job_profiles)).order_by(Job.created_at.desc())
     if scope is not None:
         stmt = stmt.where(Job.scope == scope)
     stmt = apply_job_scope(apply_owner_scope(stmt, Job.owner_sub, user), user)
-    result = await db.execute(stmt)
-    return [_job_to_read(j) for j in result.scalars().all()]
+    jobs, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
+    return PaginatedResponse(items=[_job_to_read(j) for j in jobs], total=total, offset=offset, limit=limit)
 
 
 @router.post("", response_model=JobRead, status_code=201)
@@ -404,6 +407,7 @@ async def list_job_runs(
 @router.post("/{job_id}/preflight", response_model=JobPreflightStatus, status_code=202)
 async def preflight_job(
     job_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_jobs_run),
 ) -> JobPreflightStatus:
@@ -415,6 +419,16 @@ async def preflight_job(
     await assert_job_access(db, user, job.id)
     await assert_demo_exec_job(db, job)
     task_id = enqueue_job_preflight(job.id)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="job.preflight",
+        resource_type="job",
+        resource_id=job.id,
+        resource_name=job.name,
+        metadata={"task_id": task_id},
+    )
     return JobPreflightStatus(task_id=task_id, status="pending")
 
 
@@ -426,31 +440,74 @@ async def preflight_job_status(
     return JobPreflightStatus(**read_job_preflight(task_id))
 
 
+def _run_read(job_run: JobRun, run_ids: list[int]) -> JobRunRead:
+    payload = JobRunRead.model_validate(job_run)
+    payload.run_ids = run_ids
+    return payload
+
+
 @router.post("/{job_id}/run", response_model=JobRunRead, status_code=201)
 async def run_job(
     job_id: int,
     request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_jobs_run),
+    allow_parallel: bool = Query(default=False),
 ) -> JobRunRead:
+    from sqlalchemy import text
+
+    from app.services.run_start import start_job_run
+
     result = await db.execute(select(Job).where(Job.id == job_id))
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     await assert_job_access(db, user, job.id)
-    from app.services.run_start import start_job_run
 
-    job_run = await start_job_run(db, request, user, job)
-    extra = (
-        await db.execute(
-            select(JobProfile.profile_id)
-            .where(JobProfile.job_id == job.id, JobProfile.profile_id != job.profile_id)
-            .order_by(JobProfile.position)
-        )
-    ).scalars().all()
-    for profile_id in extra:
-        await start_job_run(db, request, user, job, profile_id=profile_id)
-    return JobRunRead.model_validate(job_run)
+    # Session lock survives the commits inside start_job_run.
+    await db.execute(text("SELECT pg_advisory_lock(:job_id)"), {"job_id": job_id})
+    try:
+        idempotency_key = (request.headers.get("Idempotency-Key") or "").strip()[:128] or None
+        if idempotency_key:
+            existing = (
+                await db.execute(
+                    select(JobRun)
+                    .where(JobRun.job_id == job.id, JobRun.idempotency_key == idempotency_key)
+                    .order_by(JobRun.id)
+                )
+            ).scalars().all()
+            if existing:
+                return _run_read(existing[0], [row.id for row in existing])
+
+        if not allow_parallel:
+            active = (
+                await db.execute(
+                    select(JobRun.id).where(
+                        JobRun.job_id == job.id,
+                        JobRun.status.in_((JobStatus.PENDING, JobStatus.RUNNING)),
+                    )
+                )
+            ).scalars().first()
+            if active is not None:
+                raise HTTPException(status_code=409, detail="Job already has an active run")
+
+        job_run = await start_job_run(db, request, user, job, idempotency_key=idempotency_key)
+        run_ids = [job_run.id]
+        extra = (
+            await db.execute(
+                select(JobProfile.profile_id)
+                .where(JobProfile.job_id == job.id, JobProfile.profile_id != job.profile_id)
+                .order_by(JobProfile.position)
+            )
+        ).scalars().all()
+        for profile_id in extra:
+            extra_run = await start_job_run(
+                db, request, user, job, profile_id=profile_id, idempotency_key=idempotency_key
+            )
+            run_ids.append(extra_run.id)
+        return _run_read(job_run, run_ids)
+    finally:
+        await db.execute(text("SELECT pg_advisory_unlock(:job_id)"), {"job_id": job_id})
 
 
 @router.get("/runs/{run_id}/rerun-targets", response_model=JobRunRerunTargets)
@@ -597,47 +654,43 @@ async def rerun_job_run(
     return JobRunRead.model_validate(job_run)
 
 
-@router.get("/runs/{run_id}", response_model=JobRunDetail)
-async def get_job_run(
-    run_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: AuthUser = Depends(require_reports),
-    include_raw: bool = Query(
-        default=False,
-        description="Include check raw_output blobs (large). Default omits them.",
-    ),
-) -> JobRunDetail:
-    from app.models import CheckResult
+def _like_fragment(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+async def _serialize_check_results(
+    db: AsyncSession,
+    job_run: JobRun,
+    checks: list[CheckResult],
+    *,
+    include_raw: bool,
+) -> list[CheckResultRead]:
     from app.services.reports import resolve_run_waived_map
 
-    check_load = selectinload(JobRun.check_results)
     if not include_raw:
-        check_load = check_load.options(defer(CheckResult.raw_output))
-
-    result = await db.execute(
-        select(JobRun)
-        .options(check_load, selectinload(JobRun.job))
-        .where(JobRun.id == run_id)
-    )
-    job_run = result.scalar_one_or_none()
-    if not job_run:
-        raise HTTPException(status_code=404, detail="Job run not found")
-    await assert_job_run_access(db, user, run_id)
-
-    if not include_raw:
-        for check in job_run.check_results or []:
-            # Prevent deferred column lazy-load during pydantic validation.
+        for check in checks:
             set_committed_value(check, "raw_output", None)
+    else:
+        from app.models import CheckOutput
+
+        outputs = (
+            await db.execute(select(CheckOutput).where(CheckOutput.job_run_id == job_run.id))
+        ).scalars().all()
+        if outputs:
+            by_host = {row.host_id: row.output for row in outputs}
+            for check in checks:
+                blob = by_host.get(check.host_id)
+                if blob and not check.raw_output:
+                    set_committed_value(check, "raw_output", blob)
 
     profile_id = job_run.job.profile_id if job_run.job else None
     waived_map = await resolve_run_waived_map(
         db,
-        checks=list(job_run.check_results or []),
+        checks=checks,
         profile_id=profile_id,
         job_id=job_run.job_id,
     )
-
-    host_ids = {check.host_id for check in job_run.check_results}
+    host_ids = {check.host_id for check in checks}
     hosts_by_id: dict[int, Host] = {}
     if host_ids:
         hosts_result = await db.execute(select(Host).where(Host.id.in_(host_ids)))
@@ -649,8 +702,8 @@ async def get_job_run(
         profile = await db.get(Profile, job_run.job.profile_id)
         profile_name = profile.profile_name if profile is not None else None
 
-    check_results = []
-    for check in job_run.check_results:
+    payloads: list[CheckResultRead] = []
+    for check in checks:
         host = hosts_by_id.get(check.host_id)
         host_name = None
         if host is not None:
@@ -675,8 +728,106 @@ async def get_job_run(
                     ]
                 }
             )
-        check_results.append(payload)
+        payloads.append(payload)
+    return payloads
 
+
+@router.get("/runs/{run_id}/results", response_model=PaginatedResponse[CheckResultRead])
+async def list_job_run_results(
+    run_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_reports),
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+    host_id: int | None = Query(default=None),
+    rule: str | None = Query(default=None),
+    status: str | None = Query(default=None),
+    severity: str | None = Query(default=None),
+    message: str | None = Query(default=None),
+    sort: str = Query(default="host", pattern="^(host|rule|severity|status|message)$"),
+    order: str = Query(default="asc", pattern="^(asc|desc)$"),
+) -> PaginatedResponse[CheckResultRead]:
+    result = await db.execute(
+        select(JobRun).options(selectinload(JobRun.job)).where(JobRun.id == run_id)
+    )
+    job_run = result.scalar_one_or_none()
+    if not job_run:
+        raise HTTPException(status_code=404, detail="Job run not found")
+    await assert_job_run_access(db, user, run_id)
+
+    stmt = select(CheckResult).where(CheckResult.job_run_id == run_id).options(defer(CheckResult.raw_output))
+    if host_id is not None:
+        stmt = stmt.where(CheckResult.host_id == host_id)
+    if rule:
+        stmt = stmt.where(CheckResult.rule_tech_name.ilike(f"%{_like_fragment(rule)}%", escape="\\"))
+    if status:
+        try:
+            stmt = stmt.where(CheckResult.status == CheckStatus(status.lower()))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Unknown check status") from exc
+    if message:
+        stmt = stmt.where(CheckResult.message.ilike(f"%{_like_fragment(message)}%", escape="\\"))
+
+    profile_id = job_run.job.profile_id if job_run.job else None
+    needs_rule = bool(severity) or sort == "severity"
+    needs_host = sort == "host"
+    if needs_rule:
+        stmt = stmt.outerjoin(
+            Rule,
+            (Rule.profile_id == (profile_id or -1)) & (Rule.tech_name == CheckResult.rule_tech_name),
+        )
+    if severity:
+        needle = severity.strip().lower()
+        if profile_id is None:
+            stmt = stmt.where(CheckResult.id == -1)
+        else:
+            stmt = stmt.where(func.lower(func.coalesce(Rule.severity, "unknown")) == needle)
+    if needs_host:
+        stmt = stmt.outerjoin(Host, Host.id == CheckResult.host_id)
+
+    sort_column = {
+        "host": func.coalesce(Host.name, Host.hostname, ""),
+        "rule": CheckResult.rule_tech_name,
+        "severity": func.lower(func.coalesce(Rule.severity, "unknown")),
+        "status": CheckResult.status,
+        "message": func.coalesce(CheckResult.message, ""),
+    }[sort]
+    stmt = stmt.order_by(sort_column.desc() if order == "desc" else sort_column.asc(), CheckResult.id.asc())
+
+    rows, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
+    items = await _serialize_check_results(db, job_run, rows, include_raw=False)
+    return PaginatedResponse(items=items, total=total, offset=offset, limit=limit)
+
+
+@router.get("/runs/{run_id}", response_model=JobRunDetail)
+async def get_job_run(
+    run_id: int,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_reports),
+    include_raw: bool = Query(
+        default=False,
+        description="Include check raw_output blobs (large). Default omits them.",
+    ),
+    include_results: bool = Query(
+        default=True,
+        description="Include every check result. Reports load a page from /results instead.",
+    ),
+) -> JobRunDetail:
+    options = [selectinload(JobRun.job)]
+    if include_results:
+        check_load = selectinload(JobRun.check_results)
+        if not include_raw:
+            check_load = check_load.options(defer(CheckResult.raw_output))
+        options.append(check_load)
+
+    result = await db.execute(select(JobRun).options(*options).where(JobRun.id == run_id))
+    job_run = result.scalar_one_or_none()
+    if not job_run:
+        raise HTTPException(status_code=404, detail="Job run not found")
+    await assert_job_run_access(db, user, run_id)
+
+    checks = list(job_run.check_results or []) if include_results else []
+    check_results = await _serialize_check_results(db, job_run, checks, include_raw=include_raw)
     base = JobRunRead.model_validate(job_run)
     return JobRunDetail(**base.model_dump(), check_results=check_results)
 
@@ -787,30 +938,20 @@ async def delete_job(
     user: AuthUser = Depends(require_jobs_run),
 ) -> None:
     result = await db.execute(
-        select(Job)
-        .options(
-            selectinload(Job.runs).selectinload(JobRun.check_results),
-            selectinload(Job.job_hosts), selectinload(Job.job_profiles),
-        )
-        .where(Job.id == job_id)
+        select(Job).options(selectinload(Job.runs)).where(Job.id == job_id)
     )
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     await assert_job_access(db, user, job.id)
 
-    for job_run in list(job.runs):
-        if job_run.status in (JobStatus.PENDING, JobStatus.RUNNING):
-            raise HTTPException(status_code=409, detail="Stop all active runs before deleting the job")
-        for check in list(job_run.check_results):
-            await db.delete(check)
-        await db.delete(job_run)
-
-    for jh in list(job.job_hosts):
-        await db.delete(jh)
+    if any(job_run.status in (JobStatus.PENDING, JobStatus.RUNNING) for job_run in job.runs):
+        raise HTTPException(status_code=409, detail="Stop all active runs before deleting the job")
 
     job_name = job.name
-    await db.delete(job)
+    from app.services.profiles import ProfileService
+
+    await ProfileService()._cascade_delete_jobs(db, [job])
     await log_audit_event(
         db,
         request,

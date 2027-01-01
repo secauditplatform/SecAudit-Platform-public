@@ -131,6 +131,9 @@ def test_deliver_platform_payload_to_webhook_and_siem(monkeypatch):
         def scalars(self):
             return SimpleNamespace(all=lambda: [webhook, siem])
 
+        def scalar_one_or_none(self):
+            return None
+
     db = MagicMock()
     db.execute.return_value = _Result()
 

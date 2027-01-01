@@ -175,6 +175,7 @@ def validate_production_secrets_backend(
     vault_token: str | None,
     vault_token_file: str | None,
     aws_kms_key_id: str | None,
+    secrets_key: str = "",
 ) -> None:
     """Require external KMS/Vault for data-at-rest secrets in production."""
     if app_env.strip().lower() != "production":
@@ -185,6 +186,12 @@ def validate_production_secrets_backend(
         raise RuntimeError(
             "SECRETS_BACKEND=fernet is forbidden in production. "
             "Use SECRETS_BACKEND=vault or aws_kms, or set SECRETS_FERNET_ALLOWED_IN_PRODUCTION=true for migration only."
+        )
+
+    if backend == "fernet" and not secrets_key.strip():
+        raise RuntimeError(
+            "SECRETS_BACKEND=fernet in production requires SECRETS_KEY - dedicated "
+            "key material for secret encryption, independent from SECRET_KEY."
         )
 
     if backend == "vault":

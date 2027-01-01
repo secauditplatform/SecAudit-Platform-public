@@ -6,6 +6,7 @@ import { Button } from "./ui/Button";
 import { FileUploadZone } from "./ui/FileUploadZone";
 import { Panel } from "./ui/Panel";
 import { useToast } from "./ui/Toast";
+import { qk } from "../api/queryKeys";
 
 export function HostCsvImportPanel({ canExecute }: { canExecute: boolean }) {
   const { t } = useTranslation();
@@ -24,7 +25,7 @@ export function HostCsvImportPanel({ canExecute }: { canExecute: boolean }) {
         toast.success(t("hosts.csvApplied", { created: result.created, updated: result.updated }));
         setPreview(null);
         setFile(null);
-        await queryClient.invalidateQueries({ queryKey: ["hosts"] });
+        await queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       } else {
         setPreview(result);
       }

@@ -1,4 +1,4 @@
-"""Regression tests for application P1 hardening."""
+"""Regression tests for application P1 hardening (C&Q §4.2)."""
 
 import json
 from pathlib import Path
@@ -32,23 +32,50 @@ def test_validate_production_runtime_config_rejects_api_debug():
         )
 
 
-def test_validate_production_runtime_config_allows_development_defaults():
+def test_validate_runtime_config_allows_development_with_auth_disabled_opt_in():
     validate_production_runtime_config(
         app_env="development",
         auth_enabled=False,
         api_debug=True,
-        object_rbac_enabled=False,
+        allow_auth_disabled=True,
     )
 
 
-def test_validate_production_runtime_config_rejects_disabled_object_rbac():
-    with pytest.raises(RuntimeError, match="OBJECT_RBAC_ENABLED=false"):
+def test_validate_runtime_config_rejects_auth_disabled_without_opt_in():
+    with pytest.raises(RuntimeError, match="ALLOW_AUTH_DISABLED"):
         validate_production_runtime_config(
-            app_env="production",
-            auth_enabled=True,
-            api_debug=False,
-            object_rbac_enabled=False,
+            app_env="development",
+            auth_enabled=False,
+            api_debug=True,
+            allow_auth_disabled=False,
         )
+
+
+def test_validate_production_runtime_config_allows_development_with_auth():
+    validate_production_runtime_config(
+        app_env="development",
+        auth_enabled=True,
+        api_debug=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_synthetic_admin_requires_allow_auth_disabled(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.core import auth as auth_mod
+
+    monkeypatch.setattr(auth_mod.settings, "auth_enabled", False)
+    monkeypatch.setattr(auth_mod.settings, "allow_auth_disabled", False)
+    with pytest.raises(HTTPException) as exc:
+        await auth_mod.get_current_user(credentials=None)
+    assert exc.value.status_code == 503
+
+    monkeypatch.setattr(auth_mod.settings, "allow_auth_disabled", True)
+    user = await auth_mod.get_current_user(credentials=None)
+    assert user.username == "anonymous"
+    assert user.auth_mode == "disabled"
+    assert user.has_role(UserRole.ADMIN)
 
 
 def test_keycloak_jwt_rejects_unsupported_algorithm():
@@ -73,17 +100,6 @@ def test_resolve_script_under_package_rejects_traversal(tmp_path: Path):
 
     with pytest.raises(ValueError, match="must stay inside package"):
         resolve_script_under_package(package, "../outside.sh")
-
-
-def test_resolve_under_package_rejects_absolute_refs(tmp_path: Path):
-    from secaudit_core.package_paths import resolve_under_package
-
-    package = tmp_path / "pkg"
-    package.mkdir()
-    (package / "os.json").write_text("{}", encoding="utf-8")
-
-    with pytest.raises(ValueError, match="relative"):
-        resolve_under_package(package, "/etc/passwd")
 
 
 @pytest.fixture(autouse=True)

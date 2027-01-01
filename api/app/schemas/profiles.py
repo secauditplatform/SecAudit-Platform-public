@@ -1,42 +1,14 @@
-import ipaddress
-import json
 from datetime import datetime
-from typing import Annotated, Generic, Literal, TypeVar
+from typing import Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from app.models import (
     CategoryType,
-    CheckStatus,
-    CredentialType,
-    DeadLetterStatus,
     ExecutionType,
-    JobScope,
-    JobStatus,
-    NetworkCheckMode,
-    NetworkVendor,
-    NotificationChannelType,
-    NotificationEventType,
     RemediationRisk,
     ScriptKind,
-    ScheduledReportDelivery,
-    ScheduledReportFormat,
-    UserRole,
-    WaiverStatus,
 )
-
-from secaudit_core.aag_client import AAG_MAX_TIMEOUT_SECONDS
-from secaudit_core.cron import validate_cron_expression
-from secaudit_core.directory_discovery import (
-    DIRECTORY_IMPORT_LIMIT_MAX,
-    normalize_ou_field_map,
-    validate_computer_filter,
-)
-from secaudit_core.maintenance_windows import validate_hhmm, validate_tz
-from secaudit_core.sensitive_data import reject_secret_config
-
-T = TypeVar("T")
-
 
 
 class CategoryBase(BaseModel):
@@ -127,6 +99,27 @@ class CheckScriptContentUpdate(BaseModel):
     content: str
 
 
+class CheckScriptVersionRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    sha256: str
+    source: str
+    created_by: str | None = None
+    created_at: datetime
+
+
+class CheckScriptVersionListRead(BaseModel):
+    versions: list[CheckScriptVersionRead]
+    current_sha256: str | None = None
+
+
+class CheckScriptVersionContentRead(BaseModel):
+    id: int
+    sha256: str
+    content: str
+
+
 class ProfileRuleRead(BaseModel):
     num: str | None = None
     tech_name: str
@@ -205,6 +198,12 @@ class ProfileVersionRead(BaseModel):
 class ProfileVersionDetail(ProfileVersionRead):
     requirement_ids: list[str] = []
     variable_values: dict | None = None
+    # Script file -> sha256 captured when this version was created.
+    script_snapshot: dict[str, str] | None = None
+
+
+class ScriptHashesRead(BaseModel):
+    hashes: dict[str, str]
 
 
 class ProfileVersionDependencies(BaseModel):

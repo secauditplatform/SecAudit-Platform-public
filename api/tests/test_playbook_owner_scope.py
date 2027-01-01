@@ -12,6 +12,10 @@ from app.schemas import PlaybookUpdate
 
 
 def _playbook(**kwargs) -> Playbook:
+    from datetime import UTC, datetime
+
+    from app.models import JobScope
+
     defaults = {
         "id": 1,
         "name": "linux-baseline",
@@ -20,13 +24,17 @@ def _playbook(**kwargs) -> Playbook:
         "owner_sub": "local:alice",
         "platform": "linux",
         "kind": PlaybookKind.USER,
+        "scope": JobScope.STANDARD,
+        "version": "1.0.0",
+        "created_at": datetime.now(UTC),
+        "updated_at": datetime.now(UTC),
     }
     defaults.update(kwargs)
     return Playbook(**defaults)
 
 
 @pytest.mark.asyncio
-async def test_update_playbook_denies_foreign_engineer():
+async def test_update_playbook_allows_cross_owner_when_scope_disabled(monkeypatch):
     playbook = _playbook(owner_sub="local:bob")
     user = AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value])
     db = AsyncMock()
@@ -36,30 +44,25 @@ async def test_update_playbook_denies_foreign_engineer():
             return playbook
 
     db.execute = AsyncMock(return_value=_Result())
+    db.flush = AsyncMock()
+    db.refresh = AsyncMock()
+    monkeypatch.setattr(playbooks_router, "log_audit_event", AsyncMock())
 
-    with pytest.raises(HTTPException) as exc:
-        await playbooks_router.update_playbook(
-            1,
-            PlaybookUpdate(content="---\n"),
-            MagicMock(),
-            db,
-            user,
-        )
-    assert exc.value.status_code == 404
+    result = await playbooks_router.update_playbook(
+        1,
+        PlaybookUpdate(content="---\n"),
+        MagicMock(),
+        db,
+        user,
+    )
+    assert playbook.content == "---\n"
+    assert result is not None
 
 
 @pytest.mark.asyncio
-async def test_list_playbooks_applies_owner_scope(monkeypatch):
+async def test_list_playbooks_does_not_filter_by_owner():
     user = AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value])
     db = AsyncMock()
-    scoped = {"called": False}
-
-    def _applies_engineer_scope(roles, enabled=True):
-        scoped["called"] = True
-        return True
-
-    monkeypatch.setattr(playbooks_router, "applies_engineer_scope", _applies_engineer_scope)
-    monkeypatch.setattr(playbooks_router, "rbac_enabled", lambda: True)
 
     class _Scalars:
         def all(self):
@@ -78,7 +81,6 @@ async def test_list_playbooks_applies_owner_scope(monkeypatch):
         platform=None,
         kind=None,
     )
-    assert scoped["called"]
     assert result == []
     stmt = db.execute.await_args[0][0]
-    assert "owner_sub" in str(stmt)
+    assert stmt.whereclause is None

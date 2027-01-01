@@ -47,6 +47,9 @@ async def test_start_inventory_scan_assigns_owner_sub(monkeypatch):
     async def _commit_dispatch(_db, *, outbox_id, pending_entity):
         return None
 
+    async def _no_audit(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(inventory_router, "log_audit_event", _no_audit)
     monkeypatch.setattr(inventory_router, "enqueue_run_dispatch", _enqueue)
     monkeypatch.setattr(inventory_router, "commit_and_try_dispatch", _commit_dispatch)
 

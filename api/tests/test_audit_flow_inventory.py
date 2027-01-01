@@ -102,3 +102,26 @@ def test_find_inventory_host_prefers_same_owner():
     db.execute.return_value = result
     found = find_inventory_host(db, owner_sub="alice", ip="192.168.1.10", hostname=None)
     assert found is same
+
+
+def test_find_inventory_host_matches_ssh_fingerprint_before_address():
+    by_fp = SimpleNamespace(
+        owner_sub="alice",
+        hostname="10.0.0.99",
+        name="alias",
+        ssh_host_key_fingerprint="SHA256:abc",
+    )
+    fp_result = MagicMock()
+    fp_result.scalars.return_value = [by_fp]
+    db = MagicMock()
+    db.execute.return_value = fp_result
+    found = find_inventory_host(
+        db,
+        owner_sub="alice",
+        ip="192.168.1.10",
+        hostname="gateway.lab",
+        ssh_host_key_fingerprint="SHA256:abc=",
+    )
+    assert found is by_fp
+    # Fingerprint path should short-circuit before identity lookup.
+    assert db.execute.call_count == 1

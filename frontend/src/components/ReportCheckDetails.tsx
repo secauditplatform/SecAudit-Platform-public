@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import "./table-filters.css";
 import { Link } from "react-router-dom";
 import type { CheckResult, ProfileRule } from "../api/client";
 import { useTranslation } from "../i18n/I18nProvider";
@@ -23,7 +24,18 @@ export type CheckResultFilterState = {
   message: string;
 };
 
-type CheckSortKey = "host" | "rule" | "severity" | "status" | "message";
+export type CheckSortKey = "host" | "rule" | "severity" | "status" | "message";
+
+export type ReportCheckServerPage = {
+  total: number;
+  unfilteredTotal: number;
+  hostIds: number[];
+  page: number;
+  pageSize: number;
+  onPageChange: (page: number) => void;
+  sort: { key: CheckSortKey; direction: "asc" | "desc" };
+  onSort: (key: CheckSortKey) => void;
+};
 
 type ReportCheckDetailsProps = {
   rows: CheckResult[];
@@ -37,6 +49,7 @@ type ReportCheckDetailsProps = {
   profileId: number | null;
   runId?: number | null;
   onRequestWaiver: (row: CheckResult) => void;
+  server?: ReportCheckServerPage;
 };
 
 function severityOf(rules: ProfileRule[] | undefined, ruleTechName: string): string {
@@ -81,6 +94,7 @@ export function ReportCheckDetails({
   profileId,
   runId,
   onRequestWaiver,
+  server,
 }: ReportCheckDetailsProps) {
   const { t } = useTranslation();
   const [expandedCheckId, setExpandedCheckId] = useState<number | null>(null);
@@ -101,27 +115,36 @@ export function ReportCheckDetails({
   );
 
   const hostOptions = useMemo(() => {
-    return [...new Set(rows.map((row) => row.host_id))].sort((a, b) =>
+    const ids = server ? server.hostIds : [...new Set(rows.map((row) => row.host_id))];
+    return [...ids].sort((a, b) =>
       hostLabel(a).localeCompare(hostLabel(b), undefined, { sensitivity: "base" })
     );
-  }, [rows, hostLabel]);
+  }, [rows, hostLabel, server]);
 
   const statusOptions = useMemo(() => {
+    if (server) return ["error", "fail", "pass", "skip"];
     return [...new Set(rows.map((row) => row.status.toLowerCase()))].sort();
-  }, [rows]);
+  }, [rows, server]);
 
   const severityOptions = useMemo(() => {
     const set = new Set<string>();
-    for (const row of rows) {
-      const severity = severityOf(profileRules, row.rule_tech_name);
-      if (severity) set.add(severity);
+    if (server && profileRules) {
+      for (const rule of profileRules) {
+        const severity = (rule.criticality || rule.impact || "").trim().toLowerCase();
+        if (severity) set.add(severity);
+      }
+    } else {
+      for (const row of rows) {
+        const severity = severityOf(profileRules, row.rule_tech_name);
+        if (severity) set.add(severity);
+      }
     }
     return Array.from(set).sort();
-  }, [rows, profileRules]);
+  }, [rows, profileRules, server]);
 
   const filtered = useMemo(
-    () => filterCheckResults(rows, filters, profileRules),
-    [rows, filters, profileRules]
+    () => (server ? rows : filterCheckResults(rows, filters, profileRules)),
+    [rows, filters, profileRules, server]
   );
 
   const sortAccessor = useCallback(
@@ -135,17 +158,20 @@ export function ReportCheckDetails({
     [hostLabel, profileRules]
   );
 
-  const { sortedRows, sort, toggleSort } = useTableSort<CheckResult, CheckSortKey>(
+  const localSort = useTableSort<CheckResult, CheckSortKey>(
     filtered,
     { key: "host", direction: "asc" },
     sortAccessor
   );
+  const sortedRows = server ? filtered : localSort.sortedRows;
+  const sort = server ? server.sort : localSort.sort;
+  const toggleSort = server ? server.onSort : localSort.toggleSort;
   const checksPage = usePagination(sortedRows);
   const filterKey = `${resetKey}|${filters.host}|${filters.rule}|${filters.status}|${filters.severity}|${filters.message}`;
 
   useEffect(() => {
-    checksPage.setPage(1);
-  }, [filterKey, checksPage.setPage]);
+    if (!server) checksPage.setPage(1);
+  }, [filterKey, checksPage.setPage, server]);
 
   const hasActiveFilters =
     filters.host !== "all" ||
@@ -237,8 +263,14 @@ export function ReportCheckDetails({
         <div className="pf-check-details__filters-meta">
           <p className="pf-filters__summary">
             {hasActiveFilters
-              ? t("reports.filterResultsActive", { count: filtered.length, total: rows.length })
-              : t("reports.filterShown", { count: filtered.length, total: rows.length })}
+              ? t("reports.filterResultsActive", {
+                  count: server ? server.total : filtered.length,
+                  total: server ? server.unfilteredTotal : rows.length,
+                })
+              : t("reports.filterShown", {
+                  count: server ? server.total : filtered.length,
+                  total: server ? server.unfilteredTotal : rows.length,
+                })}
           </p>
 
           {hasActiveFilters ? (
@@ -351,7 +383,7 @@ export function ReportCheckDetails({
             </tr>
           </thead>
           <tbody>
-            {checksPage.items.length === 0 ? (
+            {(server ? rows : checksPage.items).length === 0 ? (
               <tr>
                 <td colSpan={6}>
                   <div className="pf-check-details__empty">
@@ -361,7 +393,7 @@ export function ReportCheckDetails({
                 </td>
               </tr>
             ) : (
-              checksPage.items.map((row) => {
+              (server ? rows : checksPage.items).map((row) => {
                 const ruleMeta = findProfileRule(profileRules, row.rule_tech_name);
                 const hasDetails = hasProfileRuleMetadata(ruleMeta);
                 const expanded = expandedCheckId === row.id;
@@ -442,6 +474,14 @@ export function ReportCheckDetails({
                               {t("aag.openExplain")}
                             </Link>
                           ) : null}
+                          {runId != null && row.status.toLowerCase() === "fail" ? (
+                            <Link
+                              to={`/aag/remediation?runId=${runId}&checks=${row.id}`}
+                              className="pf-btn pf-btn--secondary pf-btn--sm"
+                            >
+                              {t("aag.openFixDraft")}
+                            </Link>
+                          ) : null}
                         </div>
                       </td>
                     </tr>
@@ -482,10 +522,10 @@ export function ReportCheckDetails({
         </table>
       </div>
       <Pagination
-        page={checksPage.page}
-        pageSize={checksPage.pageSize}
-        total={checksPage.total}
-        onPageChange={checksPage.setPage}
+        page={server ? server.page : checksPage.page}
+        pageSize={server ? server.pageSize : checksPage.pageSize}
+        total={server ? server.total : checksPage.total}
+        onPageChange={server ? server.onPageChange : checksPage.setPage}
       />
     </Panel>
   );

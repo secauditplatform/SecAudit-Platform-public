@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 from app.core.auth import (
     LOCAL_REFRESH_TOKEN_TYPE,
     LOCAL_TOKEN_TYPE,
+    AuthUser,
+    _enforce_local_access_token,
     create_local_token,
     create_local_token_pair,
     refresh_local_tokens,
@@ -56,8 +58,16 @@ def _restore_auth_settings(monkeypatch: pytest.MonkeyPatch):
         "bootstrap_admin_password": settings.bootstrap_admin_password,
         "bootstrap_admin_password_file": settings.bootstrap_admin_password_file,
         "bootstrap_admin_email": settings.bootstrap_admin_email,
+        "demo_mode": settings.demo_mode,
+        "demo_operator_usernames": settings.demo_operator_usernames,
+        "demo_max_sessions": settings.demo_max_sessions,
+        "demo_session_idle_seconds": settings.demo_session_idle_seconds,
+        "auth_idle_timeout_seconds": settings.auth_idle_timeout_seconds,
     }
     settings.local_auth_rate_limit_enabled = False
+    settings.demo_mode = False
+    settings.demo_operator_usernames = ""
+    settings.auth_idle_timeout_seconds = 0
     yield
     for key, value in original.items():
         setattr(settings, key, value)
@@ -133,7 +143,7 @@ def test_local_login_uses_database_user_role(
     token = body["access_token"]
     assert body["refresh_token"]
     assert body["expires_in"] == settings.local_auth_token_ttl_seconds
-    payload = jwt.decode(token, settings.local_jwt_signing_key_effective, algorithms=["HS256"])
+    payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
     assert payload["typ"] == LOCAL_TOKEN_TYPE
     assert payload["realm_access"]["roles"] == [UserRole.OPERATOR.value]
     assert payload["local_source"] == "database"
@@ -157,7 +167,7 @@ def test_local_token_rejects_expired_token(client: TestClient):
             "iat": int((now - timedelta(hours=2)).timestamp()),
             "exp": int((now - timedelta(hours=1)).timestamp()),
         },
-        settings.local_jwt_signing_key_effective,
+        settings.secret_key,
         algorithm="HS256",
     )
 
@@ -242,11 +252,11 @@ def test_local_refresh_token_issues_new_access_token(
     body = refreshed.json()
     assert body["access_token"]
     assert body["refresh_token"]
-    payload = jwt.decode(body["access_token"], settings.local_jwt_signing_key_effective, algorithms=["HS256"])
+    payload = jwt.decode(body["access_token"], settings.secret_key, algorithms=["HS256"])
     assert payload["typ"] == LOCAL_TOKEN_TYPE
     assert UserRole.OPERATOR.value in payload["realm_access"]["roles"]
 
-    refresh_payload = jwt.decode(body["refresh_token"], settings.local_jwt_signing_key_effective, algorithms=["HS256"])
+    refresh_payload = jwt.decode(body["refresh_token"], settings.secret_key, algorithms=["HS256"])
     assert refresh_payload["typ"] == LOCAL_REFRESH_TOKEN_TYPE
 
 
@@ -293,7 +303,7 @@ def test_local_login_rate_limited(client: TestClient, monkeypatch: pytest.Monkey
 def test_create_local_token_pair_roundtrip():
     pair = create_local_token_pair("alice", [UserRole.OPERATOR.value], local_source="database")
     refreshed = refresh_local_tokens(pair.refresh_token, [UserRole.OPERATOR.value])
-    access = jwt.decode(refreshed.access_token, settings.local_jwt_signing_key_effective, algorithms=["HS256"])
+    access = jwt.decode(refreshed.access_token, settings.secret_key, algorithms=["HS256"])
     assert access["preferred_username"] == "alice"
 
 
@@ -345,6 +355,134 @@ async def test_database_refresh_rejects_deactivated_user():
 
 
 @pytest.mark.asyncio
+async def test_access_token_version_rejects_old_session(monkeypatch):
+    db_user = User(
+        username="alice",
+        email="alice@example.test",
+        hashed_password="unused",
+        role=UserRole.OPERATOR,
+        is_active=True,
+        token_version=2,
+    )
+
+    class _Result:
+        def scalar_one_or_none(self):
+            return db_user
+
+    class _Db:
+        async def execute(self, _stmt):
+            return _Result()
+
+    class _Ctx:
+        async def __aenter__(self):
+            return _Db()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    monkeypatch.setattr("app.core.database.async_session", lambda: _Ctx())
+    monkeypatch.setattr(settings, "local_auth_revalidate_user", False)
+    token = create_local_token(
+        "alice",
+        [UserRole.OPERATOR.value],
+        local_source="database",
+        token_version=1,
+    )
+    user = AuthUser(
+        sub="local:alice",
+        username="alice",
+        roles=[UserRole.OPERATOR.value],
+        auth_mode="local",
+        local_source="database",
+        token_version=1,
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        await _enforce_local_access_token(token, user)
+    assert exc.value.status_code == 401
+    assert "revoked" in str(exc.value.detail)
+
+    current = AuthUser(
+        sub="local:alice",
+        username="alice",
+        roles=[UserRole.OPERATOR.value],
+        auth_mode="local",
+        local_source="database",
+        token_version=2,
+    )
+    current_token = create_local_token(
+        "alice",
+        [UserRole.OPERATOR.value],
+        local_source="database",
+        token_version=2,
+    )
+    result = await _enforce_local_access_token(current_token, current)
+    assert result.token_version == 2
+
+
+@pytest.mark.asyncio
+async def test_database_refresh_rejects_old_token_version():
+    db_user = User(
+        username="alice",
+        email="alice@example.test",
+        hashed_password="unused",
+        role=UserRole.ADMIN,
+        is_active=True,
+        token_version=2,
+    )
+    token_user = auth_router._decode_local_refresh_token(
+        create_local_token_pair(
+            "alice",
+            [UserRole.ADMIN.value],
+            local_source="database",
+            token_version=1,
+        ).refresh_token
+    )
+    assert token_user is not None
+    with pytest.raises(HTTPException) as exc:
+        await auth_router._resolve_refresh_user(_refresh_db(db_user), token_user)
+    assert exc.value.status_code == 401
+    assert "revoked" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_local_logout_bumps_token_version(monkeypatch):
+    db_user = User(
+        username="alice",
+        email="alice@example.test",
+        hashed_password="unused",
+        role=UserRole.OPERATOR,
+        is_active=True,
+        token_version=3,
+    )
+    pair = create_local_token_pair(
+        "alice",
+        [UserRole.OPERATOR.value],
+        local_source="database",
+        token_version=3,
+        jti="logout-session-1",
+    )
+    db = _refresh_db(db_user)
+    db.commit = AsyncMock()
+    request = AsyncMock()
+    request.headers = {"authorization": f"Bearer {pair.access_token}"}
+    credentials = AsyncMock()
+    credentials.credentials = pair.access_token
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(auth_router, "release_auth_session", AsyncMock())
+    monkeypatch.setattr(auth_router, "revoke_auth_token", AsyncMock())
+    monkeypatch.setattr(auth_router, "log_audit_event", AsyncMock())
+
+    await auth_router.local_logout(request, credentials, db)
+
+    assert db_user.token_version == 4
+    db.commit.assert_awaited()
+    auth_router.revoke_auth_token.assert_awaited()
+    auth_router.release_auth_session.assert_awaited()
+
+
+@pytest.mark.asyncio
 async def test_database_refresh_uses_current_downgraded_role():
     db_user = User(
         username="alice",
@@ -362,13 +500,13 @@ async def test_database_refresh_uses_current_downgraded_role():
     assert token_user is not None
     current_user, source = await auth_router._resolve_refresh_user(_refresh_db(db_user), token_user)
     refreshed = refresh_local_tokens(pair.refresh_token, current_user.roles, local_source=source)
-    access = jwt.decode(refreshed.access_token, settings.local_jwt_signing_key_effective, algorithms=["HS256"])
+    access = jwt.decode(refreshed.access_token, settings.secret_key, algorithms=["HS256"])
     assert access["realm_access"]["roles"] == [UserRole.OPERATOR.value]
 
 
 def test_local_token_decodes_without_keycloak_aud_iss_checks():
     token = create_local_token("alice", [UserRole.OPERATOR.value], local_source="database")
-    payload = jwt.decode(token, settings.local_jwt_signing_key_effective, algorithms=["HS256"])
+    payload = jwt.decode(token, settings.secret_key, algorithms=["HS256"])
     assert payload["typ"] == LOCAL_TOKEN_TYPE
     assert UserRole.OPERATOR.value in payload["realm_access"]["roles"]
 
@@ -422,14 +560,14 @@ def test_validate_production_secret_key_allows_default_in_development():
     )
 
 
-def test_local_auth_is_disabled_by_default():
+def test_local_auth_is_enabled_by_default():
     configured = Settings(
         _env_file=None,
-        local_auth_enabled=False,
+        local_auth_enabled=True,
     )
 
-    assert Settings.model_fields["local_auth_enabled"].default is False
-    assert configured.local_auth_enabled is False
+    assert Settings.model_fields["local_auth_enabled"].default is True
+    assert configured.local_auth_enabled is True
     assert "local_auth_username" not in Settings.model_fields
     assert "local_auth_password" not in Settings.model_fields
 
@@ -552,22 +690,156 @@ def test_keycloak_issuer_url_splits_jwks_host_from_token_issuer():
 
 def test_dashboard_overview_rbac_for_read_only_roles(
     client: TestClient,
-    auth_headers: dict[str, str],
     operator_headers: dict[str, str],
     admin_headers: dict[str, str],
 ):
-    """Viewer/auditor can load overview data except operator-only credentials."""
-    viewer_credentials = client.get("/api/v1/credentials", headers=auth_headers)
-    assert viewer_credentials.status_code == 403
+    """Auditor can load overview data except operator-only credentials."""
+    from app.core.auth import create_local_token
 
-    viewer_profiles = client.get("/api/v1/profiles", headers=auth_headers)
-    assert viewer_profiles.status_code == 200
+    auditor_headers = {
+        "Authorization": (
+            f"Bearer {create_local_token('auditor', [UserRole.AUDITOR.value], local_source='fixture')}"
+        )
+    }
+    auditor_credentials = client.get("/api/v1/credentials", headers=auditor_headers)
+    assert auditor_credentials.status_code == 403
 
-    viewer_jobs = client.get("/api/v1/jobs", headers=auth_headers)
-    assert viewer_jobs.status_code == 200
+    auditor_profiles = client.get("/api/v1/profiles", headers=auditor_headers)
+    assert auditor_profiles.status_code == 200
+
+    auditor_jobs = client.get("/api/v1/jobs", headers=auditor_headers)
+    assert auditor_jobs.status_code == 200
 
     operator_credentials = client.get("/api/v1/credentials", headers=operator_headers)
     assert operator_credentials.status_code == 200
 
     admin_credentials = client.get("/api/v1/credentials", headers=admin_headers)
     assert admin_credentials.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_local_login_blocked_in_demo_mode_for_guests():
+    settings.auth_enabled = True
+    settings.local_auth_enabled = True
+    settings.demo_mode = True
+    settings.demo_operator_usernames = "demo-op"
+
+    with pytest.raises(HTTPException) as exc:
+        await auth_router.local_login(
+            auth_router.LocalLoginRequest(username="admin", password="x"),
+            request=type("R", (), {"headers": {}, "client": None})(),
+            db=None,
+        )
+    assert exc.value.status_code == 403
+    assert "Password login is disabled" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_local_login_allowed_for_demo_operator(monkeypatch: pytest.MonkeyPatch):
+    settings.auth_enabled = True
+    settings.local_auth_enabled = True
+    settings.demo_mode = True
+    settings.demo_operator_usernames = "demo-op"
+    user = _db_user(username="demo-op", role=UserRole.ADMIN)
+
+    async def _auth(_db, _username, _password):
+        return user
+
+    monkeypatch.setattr(auth_router, "_authenticate_db_user", _auth)
+    monkeypatch.setattr(
+        auth_router,
+        "create_local_token_pair",
+        lambda *a, **k: type(
+            "T",
+            (),
+            {"access_token": "operator-token", "refresh_token": "refresh-token"},
+        )(),
+    )
+    monkeypatch.setattr(auth_router, "acquire_auth_session", AsyncMock(return_value=None))
+    monkeypatch.setattr(auth_router, "auth_idle_enabled", lambda: False)
+    monkeypatch.setattr(auth_router, "log_audit_event", AsyncMock())
+
+    result = await auth_router.local_login(
+        auth_router.LocalLoginRequest(username="demo-op", password="secret"),
+        request=type("R", (), {"headers": {}, "client": None})(),
+        db=None,
+    )
+    assert result.access_token == "operator-token"
+    assert result.username == "demo-op"
+
+
+@pytest.mark.asyncio
+async def test_demo_login_issues_admin_token_with_session_jti(monkeypatch: pytest.MonkeyPatch):
+    settings.auth_enabled = True
+    settings.local_auth_enabled = True
+    settings.demo_mode = True
+    settings.bootstrap_admin_username = "admin"
+    user = _db_user(username="admin", role=UserRole.ADMIN)
+
+    class _Result:
+        def scalar_one_or_none(self):
+            return user
+
+    class _Session:
+        async def execute(self, *_a, **_k):
+            return _Result()
+
+    monkeypatch.setattr(auth_router, "acquire_demo_session", AsyncMock(return_value="demo-session-1"))
+    monkeypatch.setattr(auth_router, "log_audit_event", AsyncMock())
+
+    response = await auth_router.demo_login(
+        request=type("R", (), {"headers": {}, "client": None})(),
+        db=_Session(),
+    )
+    payload = jwt.decode(response.access_token, settings.secret_key, algorithms=["HS256"])
+    assert payload["realm_access"]["roles"] == [UserRole.ADMIN.value]
+    assert payload["jti"] == "demo-session-1"
+    assert response.username == "admin"
+
+
+@pytest.mark.asyncio
+async def test_demo_login_rejected_when_stand_full(monkeypatch: pytest.MonkeyPatch):
+    settings.auth_enabled = True
+    settings.local_auth_enabled = True
+    settings.demo_mode = True
+    user = _db_user(username="admin", role=UserRole.ADMIN)
+
+    class _Result:
+        def scalar_one_or_none(self):
+            return user
+
+    class _Session:
+        async def execute(self, *_a, **_k):
+            return _Result()
+
+    async def _full(*_a, **_k):
+        raise HTTPException(
+            status_code=429,
+            detail="Demo stand is at capacity (5 concurrent sessions).",
+        )
+
+    monkeypatch.setattr(auth_router, "acquire_demo_session", _full)
+    monkeypatch.setattr(auth_router, "log_audit_event", AsyncMock())
+
+    with pytest.raises(HTTPException) as exc:
+        await auth_router.demo_login(
+            request=type("R", (), {"headers": {}, "client": None})(),
+            db=_Session(),
+        )
+    assert exc.value.status_code == 429
+    assert "capacity" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_demo_login_disabled_outside_demo_mode():
+    settings.auth_enabled = True
+    settings.local_auth_enabled = True
+    settings.demo_mode = False
+
+    with pytest.raises(HTTPException) as exc:
+        await auth_router.demo_login(
+            request=type("R", (), {"headers": {}, "client": None})(),
+            db=None,
+        )
+    assert exc.value.status_code == 403
+    assert exc.value.detail == "Demo login is disabled"

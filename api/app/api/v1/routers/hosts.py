@@ -235,11 +235,13 @@ def _host_to_read(host: Host) -> HostRead:
         environment=host.environment,
         criticality=host.criticality,
         network_vendor=host.network_vendor,
+        network_transport=host.network_transport,
         os_family=host.os_family,
         credential_id=host.credential_id,
         credential_ids=credential_ids,
         linked_credentials=linked_credentials,
         is_active=host.is_active,
+        power_state=host.power_state,
         created_at=host.created_at,
         owner_sub=host.owner_sub,
         ssh_host_key_fingerprint=host.ssh_host_key_fingerprint,
@@ -568,6 +570,9 @@ async def create_host(
     payload = data.model_dump(exclude={"credential_ids"})
     host = Host(**payload)
     assign_owner(host, user)
+    from app.services.host_zone_keys import pin_host_key_for_zone
+
+    await pin_host_key_for_zone(host)
     db.add(host)
     await db.flush()
     credential_ids = data.credential_ids or (
@@ -919,6 +924,10 @@ async def update_host(
     for field, value in updates.items():
         setattr(host, field, value)
 
+    from app.services.host_zone_keys import pin_host_key_for_zone
+
+    await pin_host_key_for_zone(host)
+
     await db.flush()
     host = await _load_host(db, host.id)
     assert host is not None
@@ -1126,6 +1135,7 @@ async def delete_host(
 @router.put("/{host_id}/tags", response_model=HostRead)
 async def set_host_tags(
     host_id: int,
+    request: Request,
     data: HostTagAssignRequest,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.OPERATOR, UserRole.ADMIN)),
@@ -1147,6 +1157,16 @@ async def set_host_tags(
         db.add(HostTagLink(host_id=host_id, tag_id=tag.id))
 
     await db.flush()
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="host.tags_set",
+        resource_type="host",
+        resource_id=host_id,
+        resource_name=host.name,
+        metadata={"tags": names},
+    )
     result = await db.execute(
         select(Host).options(*_HOST_LOAD_OPTIONS).where(Host.id == host_id)
     )

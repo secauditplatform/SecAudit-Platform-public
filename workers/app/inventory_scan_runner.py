@@ -7,7 +7,6 @@ import os
 import subprocess
 import tempfile
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import create_engine, func, or_, select

@@ -40,6 +40,7 @@ def _abort_lock_wait(settings: SecAuditSettings) -> bool:
     try:
         return is_run_cancel_requested(settings.redis_url, active[0], active[1])
     except Exception:
+        logger.warning("Cancel probe could not reach Redis; treating run as active", exc_info=True)
         return False
 
 
@@ -85,6 +86,14 @@ def hold_host_lock(
             except Exception:
                 logger.exception("Host %s lock renewal failed (%s)", host_id, label)
 
+    # Verify ownership right away: a queued wait can hand us a lock whose TTL
+    # the previous holder already let lapse (R&D 3.3.8).
+    if not extend_host_lock(client, host_id, token, ttl_seconds=settings.host_lock_ttl_seconds):
+        logger.warning("Host %s lock ownership lost immediately after acquire", host_id)
+        release_host_lock(client, host_id, token)
+        client.close()
+        yield False
+        return
     renewer = threading.Thread(
         target=_renew_lock, name=f"host-lock-renew-{host_id}", daemon=True
     )

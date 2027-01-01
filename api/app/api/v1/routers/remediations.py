@@ -7,10 +7,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from secaudit_core.celery_dispatch import revoke_task
+from secaudit_core.hosts import host_is_runnable
 from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.profile_packages import package_supports_check_mode
 from secaudit_core.run_cancel import set_run_cancel_flag
-from secaudit_core.notifications import enqueue_run_notification, events_for_terminal_status
 from secaudit_core.canary import next_wave_hosts, split_canary_waves
 from secaudit_core.script_subset import script_file_isolates_rules
 
@@ -158,7 +158,7 @@ async def _canary_host_rows(db: AsyncSession, job: RemediationJob) -> list[tuple
             )
         ).scalars().all()
     )
-    stmt = select(Host.id, Host.environment).where(Host.is_active.is_(True))
+    stmt = select(Host.id, Host.environment).where(host_is_runnable())
     if explicit:
         stmt = stmt.where(Host.id.in_(explicit))
     else:
@@ -554,6 +554,7 @@ async def get_remediation_workflow(
 @router.patch("/workflow/{source_run_id}/reaudit", response_model=RemediationWorkflowRead)
 async def set_remediation_workflow_reaudit(
     source_run_id: int,
+    request: Request,
     data: RemediationWorkflowReauditUpdate,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
@@ -563,6 +564,15 @@ async def set_remediation_workflow_reaudit(
         raise HTTPException(status_code=404, detail="Re-audit run not found")
     job.workflow_reaudit_run_id = data.reaudit_run_id
     await db.commit()
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="remediation.workflow_reaudit_set",
+        resource_type="remediation_job",
+        resource_id=job.id,
+        metadata={"source_run_id": source_run_id, "reaudit_run_id": data.reaudit_run_id},
+    )
     return await _workflow_read(db, job)
 
 
@@ -722,7 +732,7 @@ async def run_remediation_job(
 
     from app.services.run_start import start_remediation_run
 
-    remediation_run = await start_remediation_run(db, request, user, job, remediation_run)
+    remediation_run = await start_remediation_run(db, request, user, job, remediation_run, audit_action="remediation.run")
     extra = (
         await db.execute(
             select(RemediationJobProfile.profile_id)
@@ -1115,6 +1125,7 @@ async def stop_remediation_run(
 @router.delete("/runs/{run_id}", status_code=204)
 async def delete_remediation_run(
     run_id: int,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN)),
 ) -> None:
@@ -1154,6 +1165,15 @@ async def delete_remediation_run(
     from secaudit_core.retention import unlink_files
 
     unlink_files(backup_refs)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="remediation.run_delete",
+        resource_type="remediation_run",
+        resource_id=run_id,
+        metadata={"remediation_job_id": remediation_run.remediation_job_id},
+    )
 
 
 @router.delete("/{job_id}", status_code=204)

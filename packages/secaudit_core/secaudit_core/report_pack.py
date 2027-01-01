@@ -193,6 +193,8 @@ def _evidence_docs_sync(db: Session, job_run: JobRun, hosts: dict) -> tuple[dict
         "version_number": snapshot.get("version_number"),
         "version_label": snapshot.get("version_label") or "",
         "variables": snapshot.get("variables") or [],
+        # Hashes captured when the run started: proof of which script content produced the results.
+        "script_hashes": snapshot.get("script_hashes") or {},
     }
     host_rows = [
         {

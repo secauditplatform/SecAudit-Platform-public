@@ -15,6 +15,7 @@ import { Spinner } from "./ui/Spinner";
 import { useConfirm } from "./ui/ConfirmDialog";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 const ALL_SCOPES: ApiKeyScope[] = ["jobs:run", "reports:read", "inventory:scan"];
 
@@ -58,7 +59,7 @@ export function ApiKeysPanel() {
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
 
   const keys = useQuery({
-    queryKey: ["api-keys"],
+    queryKey: qk.of("api-keys"),
     queryFn: api.apiKeys,
   });
 
@@ -78,7 +79,7 @@ export function ApiKeysPanel() {
   const createMutation = useMutation({
     mutationFn: api.createApiKey,
     onSuccess: (created: ApiKeyCreated) => {
-      queryClient.invalidateQueries({ queryKey: ["api-keys"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("api-keys") });
       setForm(emptyForm());
       setShowForm(false);
       setRevealedSecret(created.secret);
@@ -90,7 +91,7 @@ export function ApiKeysPanel() {
   const rotateMutation = useMutation({
     mutationFn: api.rotateApiKey,
     onSuccess: (created: ApiKeyCreated) => {
-      queryClient.invalidateQueries({ queryKey: ["api-keys"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("api-keys") });
       setRevealedSecret(created.secret);
       toast.success(t("users.apiKeys.rotated"));
     },
@@ -100,7 +101,7 @@ export function ApiKeysPanel() {
   const revokeMutation = useMutation({
     mutationFn: api.revokeApiKey,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["api-keys"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("api-keys") });
       toast.success(t("users.apiKeys.revoked"));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -109,7 +110,7 @@ export function ApiKeysPanel() {
   const deleteMutation = useMutation({
     mutationFn: api.deleteApiKey,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["api-keys"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("api-keys") });
       toast.success(t("users.apiKeys.deleted"));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -255,6 +256,9 @@ export function ApiKeysPanel() {
                 <p className="pf-form__hint">{t("users.apiKeys.expiresHint")}</p>
               </div>
             </div>
+            <p className="pf-form__hint" role="note">
+              {t("users.apiKeys.mfaWarning")}
+            </p>
 
             <div className="pf-form__group">
               <span className="pf-api-keys__scopes-label" id="api-keys-scopes-label">

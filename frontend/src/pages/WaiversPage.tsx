@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "../components/table-filters.css";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type ComplianceWaiver, type WaiverHistoryEntry, type WaiverStatus } from "../api/client";
@@ -20,6 +21,8 @@ import { Spinner } from "../components/ui/Spinner";
 import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { useHostsByIds } from "../hooks/useHostsByIds";
+import { qk } from "../api/queryKeys";
+
 
 const STATUS_OPTIONS: Array<WaiverStatus | "all"> = [
   "all",
@@ -120,17 +123,37 @@ export function WaiversPage() {
       ? undefined
       : Number(hostFilter);
 
-  const waivers = useQuery({
-    queryKey: ["waivers", statusFilter, apiProfileId, apiHostId],
+  const [waiversLimit, setWaiversLimit] = useState(50);
+  const waiversQuery = useQuery({
+    queryKey: qk.of("waivers", statusFilter, apiProfileId, apiHostId, waiversLimit),
     queryFn: () =>
-      api.waivers({
+      api.waiversPage({
         status: statusFilter === "all" ? undefined : statusFilter,
         profile_id: apiProfileId,
         host_id: apiHostId,
+        offset: 0,
+        limit: Math.min(200, waiversLimit),
+      }).then(async (first) => {
+        const items = [...first.items];
+        let offset = items.length;
+        while (items.length < waiversLimit && offset < first.total) {
+          const page = await api.waiversPage({
+            status: statusFilter === "all" ? undefined : statusFilter,
+            profile_id: apiProfileId,
+            host_id: apiHostId,
+            offset,
+            limit: Math.min(200, waiversLimit - items.length),
+          });
+          items.push(...page.items);
+          offset += page.items.length;
+          if (page.items.length === 0) break;
+        }
+        return { ...first, items };
       }),
   });
+  const waivers = { ...waiversQuery, data: waiversQuery.data?.items };
 
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
   const waiverHostIds = useMemo(() => {
     const ids: number[] = [];
     for (const row of waivers.data ?? []) {
@@ -211,7 +234,7 @@ export function WaiversPage() {
     hostFilter !== "all" ||
     expiryFilter !== "all";
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["waivers"] });
+  const invalidate = () => queryClient.invalidateQueries({ queryKey: qk.of("waivers") });
 
   const exportParams = {
     profile_id: apiProfileId,
@@ -220,24 +243,24 @@ export function WaiversPage() {
   };
 
   const history = useQuery({
-    queryKey: ["waiver-history", historyId],
+    queryKey: qk.of("waiver-history", historyId),
     queryFn: () => api.waiverHistory(historyId!),
     enabled: historyId != null,
   });
   const historyProfileId = (waivers.data ?? []).find((row) => row.id === historyId)?.profile_id;
   const historyJobId = (waivers.data ?? []).find((row) => row.id === historyId)?.job_id ?? null;
   const historyProfileRules = useQuery({
-    queryKey: ["profile-rules", historyProfileId],
+    queryKey: qk.of("profile-rules", historyProfileId),
     queryFn: () => api.getProfileRules(historyProfileId!),
     enabled: historyProfileId != null,
   });
   const historyJobs = useQuery({
-    queryKey: ["jobs"],
+    queryKey: qk.of("jobs"),
     queryFn: () => api.jobs(),
     enabled: historyJobId != null,
   });
   const historyRuns = useQuery({
-    queryKey: ["job-runs", "waiver-history", historyJobId],
+    queryKey: qk.of("job-runs", "waiver-history", historyJobId),
     queryFn: () => api.jobRuns({ job_id: historyJobId!, limit: 20 }),
     enabled: historyJobId != null,
   });
@@ -259,7 +282,7 @@ export function WaiversPage() {
       toast.success(t("waivers.renewed"));
       invalidate();
       if (historyId != null) {
-        queryClient.invalidateQueries({ queryKey: ["waiver-history", historyId] });
+        queryClient.invalidateQueries({ queryKey: qk.of("waiver-history", historyId) });
       }
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -297,7 +320,7 @@ export function WaiversPage() {
       subtitle: waiverRules(row).join(", "),
       message: t("waivers.renewLabel"),
       label: t("waivers.renewLabel"),
-      placeholder: "2026-12-31",
+      placeholder: "2027-12-31",
       confirmLabel: t("waivers.renew"),
     });
     if (!raw) return;
@@ -349,7 +372,7 @@ export function WaiversPage() {
     mutationFn: (id: number) => api.reopenWaiver(id),
     onSuccess: () => {
       toast.success(t("waivers.reopened"));
-      queryClient.invalidateQueries({ queryKey: ["waivers"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("waivers") });
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
   });
@@ -951,6 +974,11 @@ export function WaiversPage() {
             </table>
           </div>
         )}
+        {(waiversQuery.data?.total ?? 0) > (waivers.data?.length ?? 0) ? (
+          <Button variant="link" className="pf-btn--sm" type="button" onClick={() => setWaiversLimit((value) => value + 50)}>
+            {t("jobs.showMoreRows", { count: (waiversQuery.data?.total ?? 0) - (waivers.data?.length ?? 0) })}
+          </Button>
+        ) : null}
       </Panel>
       {historyId != null && historyRow ? (
         <Panel title={t("waivers.history")}>

@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -7,23 +8,24 @@ import pytest
 from app.executors import winrm_exec
 
 
-def test_iter_winrm_targets_defaults_to_http_then_https():
-    assert winrm_exec.iter_winrm_targets(22) == [(5985, False), (5986, True)]
-    assert winrm_exec.iter_winrm_targets(5985) == [(5985, False), (5986, True)]
+def test_iter_winrm_targets_defaults_to_https_then_http():
+    assert winrm_exec.iter_winrm_targets(22) == [(5986, True), (5985, False)]
+    assert winrm_exec.iter_winrm_targets(5985) == [(5986, True), (5985, False)]
     assert winrm_exec.iter_winrm_targets(5986) == [(5986, True), (5985, False)]
+    assert winrm_exec.iter_winrm_targets(5985, allow_http=False) == [(5986, True)]
 
 
 def test_iter_winrm_targets_discovery_ports_map_to_winrm():
     assert winrm_exec.normalize_winrm_port(445) == 5985
     assert winrm_exec.normalize_winrm_port(3389) == 5985
-    assert winrm_exec.iter_winrm_targets(445) == [(5985, False), (5986, True)]
+    assert winrm_exec.iter_winrm_targets(445) == [(5986, True), (5985, False)]
 
 
 def test_iter_winrm_targets_custom_port_prefers_explicit_then_defaults():
     assert winrm_exec.iter_winrm_targets(55985) == [
         (55985, False),
-        (5985, False),
         (5986, True),
+        (5985, False),
     ]
 
 
@@ -66,6 +68,50 @@ def test_temp_cleanup_command_uses_test_path_guard():
     assert "Test-Path -LiteralPath $p" in command
     assert "Remove-Item" in command
     assert "-ErrorAction SilentlyContinue" not in command
+
+
+def test_winrm_operation_timeout_polls_when_cancel_is_watched():
+    assert winrm_exec._winrm_operation_timeout(120, None) == 120
+    assert winrm_exec._winrm_operation_timeout(120, threading.Event()) == winrm_exec.WINRM_CANCEL_POLL_SEC
+    assert winrm_exec._winrm_operation_timeout(1, threading.Event()) == 1
+
+
+def test_run_ps_cancel_closes_remote_shell():
+    from winrm.exceptions import WinRMOperationTimeoutError
+
+    cancel = threading.Event()
+    session = MagicMock()
+    session.protocol.open_shell.return_value = "shell-1"
+    session.protocol.run_command.return_value = "cmd-1"
+
+    def _idle(_shell_id, _command_id):
+        cancel.set()
+        raise WinRMOperationTimeoutError("receive idle")
+
+    session.protocol.get_command_output_raw.side_effect = _idle
+
+    with pytest.raises(InterruptedError, match="cancelled"):
+        winrm_exec._invoke_run_ps(session, winrm_exec._UTF8_PREAMBLE + 'Write-Output "hi"', cancel)
+
+    session.protocol.close_shell.assert_called_once_with("shell-1")
+    session.protocol.cleanup_command.assert_not_called()
+    session.run_ps.assert_not_called()
+
+
+def test_run_ps_cancellable_returns_output_when_command_finishes():
+    cancel = threading.Event()
+    session = MagicMock()
+    session.protocol.open_shell.return_value = "shell-1"
+    session.protocol.run_command.return_value = "cmd-1"
+    session.protocol.get_command_output_raw.return_value = (b"ok", b"", 0, True)
+    session._clean_error_msg.side_effect = lambda msg: msg
+
+    result = winrm_exec._invoke_run_ps(session, 'Write-Output "ok"', cancel)
+
+    assert result.std_out == b"ok"
+    assert result.status_code == 0
+    session.protocol.cleanup_command.assert_called_once_with("shell-1", "cmd-1")
+    session.protocol.close_shell.assert_called_once_with("shell-1")
 
 
 @patch("app.executors.winrm_exec.winrm.Session")
@@ -123,7 +169,7 @@ def test_run_script_over_winrm_passes_timeout_to_session_not_run_ps(mock_session
     session_kwargs = mock_session_cls.call_args.kwargs
     assert session_kwargs["operation_timeout_sec"] == 120
     assert session_kwargs["read_timeout_sec"] == 150
-    mock_session.run_ps.assert_called_once_with('Write-Output "RULE1= PASS: ok"')
+    mock_session.run_ps.assert_called_once_with(winrm_exec._UTF8_PREAMBLE + 'Write-Output "RULE1= PASS: ok"')
 
 
 @patch("app.executors.winrm_exec._run_winrm_once")
@@ -132,7 +178,7 @@ def test_run_script_over_winrm_falls_back_to_https(mock_run_once, tmp_path: Path
     script.write_text('Write-Output "RULE1= PASS: ok"', encoding="utf-8")
 
     mock_run_once.side_effect = [
-        RuntimeError("HTTPConnectionPool(host='10.0.0.1', port=5985): Connection refused"),
+        RuntimeError("HTTPSConnectionPool(host='10.0.0.1', port=5986): Connection refused"),
         "RULE1= PASS: ok",
     ]
 
@@ -146,10 +192,10 @@ def test_run_script_over_winrm_falls_back_to_https(mock_run_once, tmp_path: Path
 
     assert output == "RULE1= PASS: ok"
     assert mock_run_once.call_count == 2
-    assert mock_run_once.call_args_list[0].kwargs["port"] == 5985
-    assert mock_run_once.call_args_list[0].kwargs["use_ssl"] is False
-    assert mock_run_once.call_args_list[1].kwargs["port"] == 5986
-    assert mock_run_once.call_args_list[1].kwargs["use_ssl"] is True
+    assert mock_run_once.call_args_list[0].kwargs["port"] == 5986
+    assert mock_run_once.call_args_list[0].kwargs["use_ssl"] is True
+    assert mock_run_once.call_args_list[1].kwargs["port"] == 5985
+    assert mock_run_once.call_args_list[1].kwargs["use_ssl"] is False
 
 
 @patch("app.executors.winrm_exec._run_winrm_once")

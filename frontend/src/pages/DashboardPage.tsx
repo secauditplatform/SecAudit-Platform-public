@@ -1,4 +1,6 @@
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import "./dashboard.css";
+import "./hosts-scan.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type Job, type JobRun, type ReportSummary } from "../api/client";
@@ -22,6 +24,7 @@ import { Panel } from "../components/ui/Panel";
 import { Spinner } from "../components/ui/Spinner";
 import { useTranslation } from "../i18n/I18nProvider";
 import { runStatusVariant } from "../utils/statusVariant";
+import { qk } from "../api/queryKeys";
 
 // -v2: reset the stored view so the new "cards" default applies to everyone once.
 const RUNS_VIEW_STORAGE_KEY = "secaudit-dashboard-runs-view-v2";
@@ -183,28 +186,28 @@ export function DashboardPage() {
   const { isAuditorPortal, canOperate, canAccessRemediation } = useAuth();
   const queryClient = useQueryClient();
   const [runsView, setRunsView] = useState<RunsView>(readRunsView);
-  const health = useQuery({ queryKey: ["health"], queryFn: api.health, refetchInterval: 30000 });
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
-  const hostsSummary = useQuery({ queryKey: ["hosts-summary"], queryFn: api.hostsSummary });
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs() });
+  const health = useQuery({ queryKey: qk.of("health"), queryFn: ({ signal }) => api.health(signal), refetchInterval: 30000 });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
+  const hostsSummary = useQuery({ queryKey: qk.of("hosts-summary"), queryFn: api.hostsSummary });
+  const jobs = useQuery({ queryKey: qk.of("jobs"), queryFn: () => api.jobs() });
   const remediations = useQuery({
-    queryKey: ["remediations"],
+    queryKey: qk.of("remediations"),
     queryFn: () => api.remediations(),
     enabled: canAccessRemediation,
   });
   const playbooks = useQuery({
-    queryKey: ["playbooks"],
+    queryKey: qk.of("playbooks"),
     queryFn: () => api.playbooks(),
     enabled: !isAuditorPortal,
   });
   const credentials = useQuery({
-    queryKey: ["credentials"],
+    queryKey: qk.of("credentials"),
     queryFn: api.credentials,
     enabled: canOperate,
   });
   const runs = useQuery({
-    queryKey: ["job-runs"],
-    queryFn: () => api.jobRuns({ limit: 200 }),
+    queryKey: qk.of("job-runs"),
+    queryFn: ({ signal }) => api.jobRuns({ limit: 200, signal }),
     refetchInterval: 10000,
   });
 
@@ -232,14 +235,14 @@ export function DashboardPage() {
   const prevApiOnline = useRef<boolean | null>(null);
 
   const retryDashboard = () => {
-    void queryClient.invalidateQueries({ queryKey: ["profiles"] });
-    void queryClient.invalidateQueries({ queryKey: ["hosts-summary"] });
-    void queryClient.invalidateQueries({ queryKey: ["jobs"] });
-    void queryClient.invalidateQueries({ queryKey: ["job-runs"] });
-    void queryClient.invalidateQueries({ queryKey: ["remediations"] });
-    void queryClient.invalidateQueries({ queryKey: ["playbooks"] });
-    void queryClient.invalidateQueries({ queryKey: ["credentials"] });
-    void queryClient.invalidateQueries({ queryKey: ["dashboard-summary"] });
+    void queryClient.invalidateQueries({ queryKey: qk.of("profiles") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("hosts-summary") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("jobs") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("job-runs") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("remediations") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("playbooks") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("credentials") });
+    void queryClient.invalidateQueries({ queryKey: qk.of("dashboard-summary") });
   };
 
   useEffect(() => {
@@ -277,7 +280,7 @@ export function DashboardPage() {
     queries: recentRuns
       .filter((r) => r.status === "completed")
       .map((run) => ({
-        queryKey: ["dashboard-summary", run.id],
+        queryKey: qk.of("dashboard-summary", run.id),
         queryFn: () => api.runSummary(run.id),
         staleTime: 60_000,
       })),
@@ -437,7 +440,7 @@ export function DashboardPage() {
       <nav
         className="pf-dash-kpi"
         aria-label={t("dashboard.title")}
-        style={{ gridTemplateColumns: `repeat(${kpiSegments.length}, minmax(0, 1fr))` }}
+        style={{ ["--dash-kpi-cols" as string]: String(kpiSegments.length) }}
       >
         {kpiSegments.map((seg) =>
           seg.to ? (

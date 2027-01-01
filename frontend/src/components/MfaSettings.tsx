@@ -8,6 +8,7 @@ import { Button } from "./ui/Button";
 import { PasswordInput } from "./ui/PasswordInput";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
+import { qk } from "../api/queryKeys";
 
 export function MfaSettings() {
   const { t } = useTranslation();
@@ -26,7 +27,7 @@ export function MfaSettings() {
 
   const enabled = authMode === "local";
   const status = useQuery({
-    queryKey: ["mfa-status"],
+    queryKey: qk.of("mfa-status"),
     queryFn: () => api.mfaStatus(),
     enabled,
     retry: false,
@@ -85,7 +86,7 @@ export function MfaSettings() {
     onSuccess: (data) => {
       setRecoveryCodes(data.recovery_codes);
       resetEnrollment();
-      void queryClient.invalidateQueries({ queryKey: ["mfa-status"] });
+      void queryClient.invalidateQueries({ queryKey: qk.of("mfa-status") });
       toast.success(t("settings.mfaEnabled"));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -97,7 +98,7 @@ export function MfaSettings() {
       setDisablePassword("");
       setDisableCode("");
       setRecoveryCodes(null);
-      void queryClient.invalidateQueries({ queryKey: ["mfa-status"] });
+      void queryClient.invalidateQueries({ queryKey: qk.of("mfa-status") });
       toast.success(t("settings.mfaDisabled"));
     },
     onError: (err) => toast.error(err instanceof Error ? err.message : t("toast.genericError")),
@@ -138,6 +139,9 @@ export function MfaSettings() {
             {t("settings.mfaTitle")}
           </h3>
           {!enrolling ? <p className="pf-settings-block__desc">{t("settings.mfaDesc")}</p> : null}
+          {status.data?.required_by_policy && !mfaOn ? (
+            <p className="pf-settings-block__desc">{t("settings.mfaRequiredHint")}</p>
+          ) : null}
         </div>
         {!status.isLoading && !enrolling ? (
           <Badge variant={mfaOn ? "success" : "neutral"} literal>

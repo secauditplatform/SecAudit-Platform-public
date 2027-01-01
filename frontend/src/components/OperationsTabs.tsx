@@ -1,6 +1,12 @@
+import { useMemo } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "../auth/AuthProvider";
 import { useTranslation } from "../i18n/I18nProvider";
+import { api } from "../api/client";
+import { useHostsByIds } from "../hooks/useHostsByIds";
+import { usePlatformHostTotals } from "../hooks/usePlatformHostTotals";
+import { qk } from "../api/queryKeys";
 import {
   IconJobs,
   IconLinux,
@@ -65,11 +71,14 @@ const TASK_ICON: Record<OperationsTask, typeof IconJobs> = {
   offline: IconOffline,
 };
 
-const TASK_LABEL: Record<OperationsTask, string> = {
-  compliance: "operations.tabCompliance",
-  remediation: "operations.tabRemediation",
-  offline: "operations.tabOffline",
+const TASK_TILE_LABEL: Record<OperationsTask, string> = {
+  compliance: "operations.typeCompliance",
+  remediation: "operations.typeRemediation",
+  offline: "operations.typeOffline",
 };
+
+/** Mirrors OfflineJobsPanel.isOfflineImportJob; kept local to avoid an import cycle. */
+const OFFLINE_JOB_PREFIX = "Offline import — ";
 
 const TASK_DESCRIPTION: Record<OperationsTask, Record<OperationsPlatform, string>> = {
   compliance: {
@@ -207,11 +216,107 @@ type OperationsPageHeaderProps = {
   platform: OperationsPlatform;
 };
 
+type OperationsCounts = Record<OperationsPlatform, Record<OperationsTask, number>>;
+
+/**
+ * Job counts per (platform, task) + host counts per platform, for the tile meta lines.
+ * Always reads BOTH scopes, so the numbers are global and do not jump when the user
+ * switches between pages that run under a different scope (e.g. /jobs vs /network/jobs).
+ * Cache keys match the page-level queries, so the current page's data is reused.
+ */
+function useOperationsCounts() {
+  const jobsStandard = useQuery({ queryKey: qk.of("jobs", "standard"), queryFn: () => api.jobs("standard") });
+  const jobsNetwork = useQuery({ queryKey: qk.of("jobs", "network"), queryFn: () => api.jobs("network") });
+  const remediationsStandard = useQuery({
+    queryKey: qk.of("remediations", "standard"),
+    queryFn: () => api.remediations("standard"),
+  });
+  const remediationsNetwork = useQuery({
+    queryKey: qk.of("remediations", "network"),
+    queryFn: () => api.remediations("network"),
+  });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
+  const hostIds = useMemo(
+    () => [
+      ...new Set(
+        [
+          ...(jobsStandard.data ?? []),
+          ...(jobsNetwork.data ?? []),
+          ...(remediationsStandard.data ?? []),
+          ...(remediationsNetwork.data ?? []),
+        ].flatMap((item) => item.host_ids ?? []),
+      ),
+    ],
+    [jobsStandard.data, jobsNetwork.data, remediationsStandard.data, remediationsNetwork.data],
+  );
+  const jobHosts = useHostsByIds(hostIds);
+  const hostTotalsQuery = usePlatformHostTotals();
+
+  const counts = useMemo<OperationsCounts | undefined>(() => {
+    const jobLists = [jobsStandard.data, jobsNetwork.data];
+    const remediationLists = [remediationsStandard.data, remediationsNetwork.data];
+    // Partial lists, or jobs whose host OS is not loaded yet, classify unknown hosts as Linux.
+    if (
+      jobLists.some((list) => !list) ||
+      remediationLists.some((list) => !list) ||
+      !profiles.data ||
+      (hostIds.length > 0 && !jobHosts.data)
+    ) {
+      return undefined;
+    }
+    const table: OperationsCounts = {
+      linux: { compliance: 0, remediation: 0, offline: 0 },
+      windows: { compliance: 0, remediation: 0, offline: 0 },
+      unix: { compliance: 0, remediation: 0, offline: 0 },
+      network: { compliance: 0, remediation: 0, offline: 0 },
+    };
+    const profileCategoryById = new Map(
+      (profiles.data ?? []).map((profile) => [profile.id, profile.category_name] as const),
+    );
+    const hostOsById = new Map(
+      (jobHosts.data?.items ?? []).map((host) => [host.id, host.os_type] as const),
+    );
+    for (const list of jobLists) {
+      for (const job of list ?? []) {
+        const task: OperationsTask = job.name.startsWith(OFFLINE_JOB_PREFIX)
+          ? "offline"
+          : "compliance";
+        for (const platform of PLATFORMS) {
+          if (jobMatchesOperationsPlatform(job, platform, { profileCategoryById, hostOsById })) {
+            table[platform][task] += 1;
+          }
+        }
+      }
+    }
+    for (const list of remediationLists) {
+      for (const job of list ?? []) {
+        for (const platform of PLATFORMS) {
+          if (jobMatchesOperationsPlatform(job, platform, { profileCategoryById, hostOsById })) {
+            table[platform].remediation += 1;
+          }
+        }
+      }
+    }
+    return table;
+  }, [
+    jobsStandard.data,
+    jobsNetwork.data,
+    remediationsStandard.data,
+    remediationsNetwork.data,
+    profiles.data,
+    jobHosts.data,
+    hostIds.length,
+  ]);
+
+  return { counts, hostTotals: hostTotalsQuery.data };
+}
+
 export function OperationsPageHeader({ task, platform }: OperationsPageHeaderProps) {
   const { t } = useTranslation();
   const { canAccessRemediation } = useAuth();
   const location = useLocation();
   const [searchParams] = useSearchParams();
+  const { counts, hostTotals } = useOperationsCounts();
 
   const preserveSearch = (targetPath: string) => {
     const [pathname, query = ""] = targetPath.split("?");
@@ -237,6 +342,24 @@ export function OperationsPageHeader({ task, platform }: OperationsPageHeaderPro
         ? ["compliance", "remediation", "offline"]
         : ["compliance", "offline"];
 
+  const tileMeta = (item: OperationsPlatform) => {
+    const parts: string[] = [];
+    if (hostTotals && hostTotals[item] != null) {
+      parts.push(
+        item === "network"
+          ? t("operations.devicesCount", { count: hostTotals[item] })
+          : t("operations.hostsCount", { count: hostTotals[item] }),
+      );
+    }
+    const row = counts?.[item];
+    if (row) {
+      let jobCount = row.compliance + row.offline;
+      if (canAccessRemediation) jobCount += row.remediation;
+      parts.push(t("operations.jobsCount", { count: jobCount }));
+    }
+    return parts.length > 0 ? parts.join(" · ") : "…";
+  };
+
   return (
     <div className="pf-operations-header">
       <header className="pf-page-header">
@@ -246,8 +369,8 @@ export function OperationsPageHeader({ task, platform }: OperationsPageHeaderPro
         </div>
       </header>
 
-      <nav className="pf-operations-platform-tabs" aria-label={t("operations.platformTabsAria")}>
-        <div className="pf-segmented pf-segmented--platform" role="tablist">
+      <nav className="pf-operations-platform-tiles" aria-label={t("operations.platformTabsAria")}>
+        <div className="pf-tile-row" role="tablist">
           {PLATFORMS.map((item) => {
             const Icon = PLATFORM_ICON[item];
             const isActive = platform === item;
@@ -258,23 +381,27 @@ export function OperationsPageHeader({ task, platform }: OperationsPageHeaderPro
                 role="tab"
                 aria-selected={isActive}
                 data-platform={item}
-                className={`pf-segmented__option${isActive ? " is-active" : ""}`}
+                className={`pf-tile${isActive ? " is-active" : ""}`}
               >
-                <span className="pf-segmented__icon" aria-hidden>
+                <span className="pf-tile__icon" aria-hidden>
                   <Icon />
                 </span>
-                <span className="pf-segmented__label">{t(PLATFORM_LABEL[item])}</span>
+                <span className="pf-tile__body">
+                  <span className="pf-tile__name">{t(PLATFORM_LABEL[item])}</span>
+                  <span className="pf-tile__meta">{tileMeta(item)}</span>
+                </span>
               </Link>
             );
           })}
         </div>
       </nav>
 
-      <nav className="pf-operations-tabs" aria-label={t("operations.tabsAria")}>
-        <div className="pf-segmented pf-segmented--scope" role="tablist">
+      <nav className="pf-operations-type-tiles" aria-label={t("operations.tabsAria")}>
+        <div className="pf-tile-row" role="tablist">
           {tasks.map((item) => {
             const Icon = TASK_ICON[item];
             const isActive = task === item;
+            const taskCount = counts?.[platform]?.[item];
             return (
               <Link
                 key={item}
@@ -282,12 +409,19 @@ export function OperationsPageHeader({ task, platform }: OperationsPageHeaderPro
                 role="tab"
                 aria-selected={isActive}
                 data-scope={item}
-                className={`pf-segmented__option${isActive ? " is-active" : ""}`}
+                className={`pf-tile pf-tile--sm${isActive ? " is-active" : ""}`}
               >
-                <span className="pf-segmented__icon" aria-hidden>
+                <span className="pf-tile__icon" aria-hidden>
                   <Icon />
                 </span>
-                <span className="pf-segmented__label">{t(TASK_LABEL[item])}</span>
+                <span className="pf-tile__body">
+                  <span className="pf-tile__name">{t(TASK_TILE_LABEL[item])}</span>
+                  <span className="pf-tile__meta">
+                    {taskCount != null
+                      ? t("operations.jobsCount", { count: taskCount })
+                      : "…"}
+                  </span>
+                </span>
               </Link>
             );
           })}

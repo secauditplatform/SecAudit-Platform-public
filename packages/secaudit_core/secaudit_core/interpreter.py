@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from functools import lru_cache
 from typing import Any
 
 from secaudit_core.enums import CheckStatus
@@ -81,13 +83,54 @@ def parse_jsonl_check_lines(output: str) -> list[dict[str, Any]]:
     return results
 
 
+class InterpreterTimeoutError(RuntimeError):
+    """Raised when regex matching exceeds the per-script time budget."""
+
+
+# Nested quantifiers like (a+)+ or (a*)*a can backtrack catastrophically.
+# (group-with-quantifier) followed by a quantifier, e.g. (a+)+ or (a*)*,
+# or doubled quantifiers like ** or *+ — classic catastrophic backtracking.
+_CATASTROPHIC_PATTERN = re.compile(r"\([^()]*[+*][^()]*\)\s*[+*{]|[+*][+*]")
+_MAX_PATTERN_LENGTH = 2000
+
+
+def validate_rule_regex(pattern_text: str) -> None:
+    """Reject regexes that fail to compile or risk catastrophic backtracking.
+
+    Called when an interpreter rule is saved, so a bad pattern never reaches
+    the hot parsing path on the worker.
+    """
+    pattern = (pattern_text or "").strip()
+    if not pattern:
+        raise ValueError("Regex is empty")
+    if len(pattern) > _MAX_PATTERN_LENGTH:
+        raise ValueError(f"Regex is longer than {_MAX_PATTERN_LENGTH} characters")
+    try:
+        re.compile(pattern, re.MULTILINE)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex: {exc}") from exc
+    if _CATASTROPHIC_PATTERN.search(pattern):
+        raise ValueError(
+            "Regex uses nested or doubled quantifiers that can backtrack "
+            "catastrophically; simplify the pattern"
+        )
+
+
+@lru_cache(maxsize=1024)
+def _compiled_pattern(pattern_text: str) -> "re.Pattern[str]":
+    # Patterns are validated on save; compile once and reuse across hosts/runs.
+    return re.compile(pattern_text, re.MULTILINE)
+
 def _apply_regex_rules(output: str, rules: list[dict]) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    deadline = _DEADLINE[0]
     for rule in rules:
         pattern_text = rule.get("regex")
         if not pattern_text:
             continue
-        pattern = re.compile(str(pattern_text), re.MULTILINE)
+        if deadline is not None and time.monotonic() > deadline:
+            raise InterpreterTimeoutError("Regex matching exceeded the time budget")
+        pattern = _compiled_pattern(str(pattern_text))
         for match in pattern.finditer(output or ""):
             captured = match.group(1) if match.lastindex else match.group(0)
             status = CheckStatus.PENDING
@@ -119,9 +162,12 @@ def _apply_regex_rules(output: str, rules: list[dict]) -> list[dict[str, Any]]:
     return results
 
 
+_DEADLINE: list[float | None] = [None]
+
 def apply_interpreter_rules(
     output: str,
     rules: list[dict],
+    *, deadline_seconds: float | None = None,
 ) -> list[dict]:
     """Apply JSONL (preferred) then legacy regex rules to script output.
 
@@ -129,6 +175,16 @@ def apply_interpreter_rules(
     covers rules with no JSONL line. When ``rules`` is empty, all JSONL lines
     are returned.
     """
+    if deadline_seconds is not None:
+        _DEADLINE[0] = time.monotonic() + max(0.5, float(deadline_seconds))
+    try:
+        return _apply_rules_with_deadline(output, rules)
+    finally:
+        if deadline_seconds is not None:
+            _DEADLINE[0] = None
+
+
+def _apply_rules_with_deadline(output: str, rules: list[dict]) -> list[dict]:
     allowed = {
         str(rule.get("tech_name") or rule.get("techName") or "").strip()
         for rule in rules

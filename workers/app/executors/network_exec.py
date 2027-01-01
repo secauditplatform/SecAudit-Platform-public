@@ -123,7 +123,22 @@ def fetch_running_config(
     private_key: str | None = None,
     key_passphrase: str | None = None,
     known_hosts_entry: str | None = None,
+    transport: str | None = None,
 ) -> str:
+    from secaudit_core.transports import normalize_network_transport
+
+    method = normalize_network_transport(transport)
+    if method != "cli":
+        return _fetch_config_via_api(
+            hostname=hostname,
+            port=port,
+            username=username,
+            password=password,
+            private_key=private_key,
+            key_passphrase=key_passphrase,
+            known_hosts_entry=known_hosts_entry,
+            transport=method,
+        )
     commands = list(vendor_profile(vendor).show_config_commands)
     results = run_network_commands(
         hostname=hostname,
@@ -140,3 +155,103 @@ def fetch_running_config(
     if not results or not results[0].ok:
         raise RuntimeError(results[0].error if results else "No command output")
     return results[0].output
+
+
+def _fetch_config_via_api(
+    *,
+    hostname: str,
+    port: int,
+    username: str,
+    password: str | None,
+    private_key: str | None,
+    key_passphrase: str | None,
+    known_hosts_entry: str | None,
+    transport: str,
+) -> str:
+    if transport == "netconf":
+        return _fetch_netconf(
+            hostname=hostname,
+            port=port if port not in (22, 0) else 830,
+            username=username,
+            password=password,
+            private_key=private_key,
+            key_passphrase=key_passphrase,
+            known_hosts_entry=known_hosts_entry,
+        )
+    return _fetch_http_config(
+        hostname=hostname,
+        port=port if port not in (22, 0) else 443,
+        username=username,
+        password=password or "",
+        transport=transport,
+    )
+
+
+def _fetch_http_config(*, hostname: str, port: int, username: str, password: str, transport: str) -> str:
+    import httpx
+
+    path = "/restconf/data" if transport == "restconf" else "/"
+    url = f"https://{hostname}:{port}{path}"
+    headers = {"Accept": "application/yang-data+json, application/json, text/plain"}
+    with httpx.Client(verify=False, timeout=30.0, auth=(username, password)) as client:
+        response = client.get(url, headers=headers)
+    if response.status_code >= 400:
+        raise RuntimeError(f"{transport} fetch failed ({response.status_code})")
+    text = response.text.strip()
+    if not text:
+        raise RuntimeError(f"{transport} returned an empty configuration")
+    return text
+
+
+def _fetch_netconf(
+    *,
+    hostname: str,
+    port: int,
+    username: str,
+    password: str | None,
+    private_key: str | None,
+    key_passphrase: str | None,
+    known_hosts_entry: str | None,
+) -> str:
+    import paramiko
+
+    client = paramiko.SSHClient()
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    connect: dict = {"hostname": hostname, "port": port, "username": username, "timeout": 20}
+    if private_key:
+        from io import StringIO
+
+        connect["pkey"] = paramiko.RSAKey.from_private_key(StringIO(private_key), password=key_passphrase)
+    elif password is not None:
+        connect["password"] = password
+    client.connect(**connect)
+    try:
+        channel = client.get_transport().open_session()
+        channel.invoke_subsystem("netconf")
+        hello = (
+            '<?xml version="1.0"?>'
+            '<hello xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
+            "<capabilities><capability>urn:ietf:params:netconf:base:1.0</capability></capabilities>"
+            "</hello>]]>]]>"
+        )
+        channel.send(hello)
+        channel.send(
+            '<?xml version="1.0"?>'
+            '<rpc message-id="1" xmlns="urn:ietf:params:xml:ns:netconf:base:1.0">'
+            "<get-config><source><running/></source></get-config></rpc>]]>]]>"
+        )
+        chunks: list[bytes] = []
+        channel.settimeout(30)
+        while True:
+            data = channel.recv(65535)
+            if not data:
+                break
+            chunks.append(data)
+            if b"]]>]]>" in b"".join(chunks) and b"<rpc-reply" in b"".join(chunks):
+                break
+        text = b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        client.close()
+    if "<rpc-error" in text or not text.strip():
+        raise RuntimeError("NETCONF get-config failed")
+    return text

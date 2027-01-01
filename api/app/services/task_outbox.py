@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-from sqlalchemy import create_engine, update
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import update
+
+from app.core.sync_db import sync_session_factory
 
 from secaudit_core.enums import OutboxStatus
 from secaudit_core.enums import JobStatus
@@ -66,8 +67,7 @@ async def try_dispatch_outbox_immediate(
     metrics_redis_url: str | None = None,
 ) -> bool:
     def _run() -> bool:
-        engine = create_engine(database_url)
-        SessionLocal = sessionmaker(bind=engine)
+        SessionLocal = sync_session_factory(database_url)
         with SessionLocal() as session:
             ok = try_dispatch_outbox_by_id(
                 session,

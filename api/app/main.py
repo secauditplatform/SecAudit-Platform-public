@@ -6,11 +6,14 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy import create_engine, inspect, text
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.error_codes import coded_http_exception_handler, coded_validation_handler
 from app.core.database import async_session, engine as async_engine
 from app.middleware.demo_mode import DemoModeGuardMiddleware
 from app.middleware.observability import observability_middleware
@@ -160,6 +163,7 @@ async def lifespan(app: FastAPI):
         vault_token=settings.vault_token,
         vault_token_file=settings.vault_token_file,
         aws_kms_key_id=settings.aws_kms_key_id,
+        secrets_key=settings.secrets_key,
     )
     settings.validate_bootstrap_admin_security()
 
@@ -215,6 +219,8 @@ app.add_middleware(DemoModeGuardMiddleware, enabled=settings.demo_mode)
 async def _observability(request, call_next):
     return await observability_middleware(request, call_next)
 
+app.add_exception_handler(StarletteHTTPException, coded_http_exception_handler)
+app.add_exception_handler(RequestValidationError, coded_validation_handler)
 app.include_router(api_router, prefix="/api/v1")
 
 

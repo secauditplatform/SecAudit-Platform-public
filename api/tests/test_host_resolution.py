@@ -118,3 +118,55 @@ def test_scoped_dynamic_filter_without_owner_fails_closed():
             enforce_owner_scope=True,
         ) == []
     engine.dispose()
+
+
+def test_resolve_filter_host_ids_by_site_environment_criticality():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        db.add_all(
+            [
+                Host(
+                    name="edge",
+                    hostname="10.0.0.1",
+                    owner_sub="local:alice",
+                    is_active=True,
+                    site="msk-dc1",
+                    environment="prod",
+                    criticality="high",
+                ),
+                Host(
+                    name="lab",
+                    hostname="10.0.0.2",
+                    owner_sub="local:alice",
+                    is_active=True,
+                    site="msk-dc1",
+                    environment="dev",
+                    criticality="low",
+                ),
+                Host(
+                    name="other",
+                    hostname="10.0.0.3",
+                    owner_sub="local:alice",
+                    is_active=True,
+                    site="spb-edge",
+                    environment="prod",
+                    criticality="critical",
+                ),
+            ]
+        )
+        db.commit()
+
+        resolved = resolve_filter_host_ids(
+            db,
+            {
+                "active_only": True,
+                "site": "msk-dc1",
+                "environment": "prod",
+                "criticality": "high",
+            },
+            owner_sub="local:alice",
+            enforce_owner_scope=True,
+        )
+        assert resolved == [1]
+    engine.dispose()

@@ -6,6 +6,7 @@ import { useTranslation } from "../i18n/I18nProvider";
 import { jobRunWebSocketUrl } from "../utils/wsUrl";
 import { authenticateWebSocket } from "../utils/wsAuth";
 import { Panel } from "./ui/Panel";
+import { qk } from "../api/queryKeys";
 
 type JobRunLogsProps = {
   runId: number | null;
@@ -58,8 +59,8 @@ export function JobRunLogs({ runId, runStatus }: JobRunLogsProps) {
   }, [runId]);
 
   const logsQuery = useQuery({
-    queryKey: ["job-run-logs", runId],
-    queryFn: () => api.getJobRunLogs(runId!),
+    queryKey: qk.of("job-run-logs", runId),
+    queryFn: ({ signal }) => api.getJobRunLogs(runId!, signal),
     enabled: canLoad,
     refetchInterval: !isActiveRunStatus(runStatus) || wsConnected ? false : 1500,
     staleTime: 0,

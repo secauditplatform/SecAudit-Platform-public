@@ -6,8 +6,6 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-import redis
-
 from secaudit_core.redis_client import sync_redis
 
 CATALOG_SYNC_STATUS_KEY = "secaudit:profiles:catalog_sync:last_run"

@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import "../components/table-filters.css";
 import { useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
 import { api } from "../api/client";
@@ -19,6 +20,7 @@ import { Panel } from "../components/ui/Panel";
 import { Pagination, DEFAULT_PAGE_SIZE } from "../components/ui/Pagination";
 import { Spinner } from "../components/ui/Spinner";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 const OVERVIEW_DAY_OPTIONS = [7, 14, 30, 90] as const;
 
@@ -45,8 +47,8 @@ export function AuditLogsPage() {
   const offset = (page - 1) * pageSize;
 
   const auditLogs = useQuery({
-    queryKey: ["audit-logs", offset, pageSize, actor, action, resourceType, outcome, fromDate, toDate],
-    queryFn: () =>
+    queryKey: qk.of("audit-logs", offset, pageSize, actor, action, resourceType, outcome, fromDate, toDate),
+    queryFn: ({ signal }) =>
       api.auditLogs({
         offset,
         limit: pageSize,
@@ -56,13 +58,14 @@ export function AuditLogsPage() {
         outcome: outcome || undefined,
         from: fromDate || undefined,
         to: toDate || undefined,
+        signal,
       }),
     enabled: canViewAuditLogs,
     refetchInterval: 30000,
   });
   const auditOverview = useQuery({
-    queryKey: ["audit-overview", overviewDays],
-    queryFn: () => api.auditOverview({ days: overviewDays, top: 6 }),
+    queryKey: qk.of("audit-overview", overviewDays),
+    queryFn: ({ signal }) => api.auditOverview({ days: overviewDays, top: 6, signal }),
     enabled: canViewAuditLogs,
     refetchInterval: 30000,
   });

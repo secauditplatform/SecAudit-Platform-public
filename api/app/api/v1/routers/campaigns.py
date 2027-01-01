@@ -1,12 +1,14 @@
 """Finding campaign cards: one rule, one scope, one owner (R&D §3.2.4)."""
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.auth import AuthUser, require_roles
 from app.core.database import get_db
+from app.pagination import paginate_scalars, pagination_params
+from app.schemas.core import PaginatedResponse
 from app.core.roles import require_remediation
 from app.models import FindingCampaign, Profile, Rule, UserRole
 from app.schemas.campaigns import (
@@ -54,19 +56,26 @@ async def _load_campaign(db: AsyncSession, campaign_id: int) -> FindingCampaign:
     return campaign
 
 
-@router.get("", response_model=list[FindingCampaignRead])
+@router.get("", response_model=PaginatedResponse[FindingCampaignRead])
 async def list_campaigns(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_remediation),
-) -> list[FindingCampaignRead]:
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+) -> PaginatedResponse[FindingCampaignRead]:
     stmt = (
         select(FindingCampaign)
         .options(selectinload(FindingCampaign.profile))
         .order_by(FindingCampaign.id.desc())
     )
     stmt = apply_owner_scope(stmt, FindingCampaign.owner_sub, user)
-    campaigns = (await db.execute(stmt)).scalars().unique().all()
-    return [await _campaign_to_read(db, campaign) for campaign in campaigns]
+    campaigns, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
+    return PaginatedResponse(
+        items=[await _campaign_to_read(db, campaign) for campaign in campaigns],
+        total=total,
+        offset=offset,
+        limit=limit,
+    )
 
 
 @router.post("", response_model=FindingCampaignRead, status_code=201)
@@ -128,6 +137,7 @@ async def update_campaign(
     for field, value in updates.items():
         setattr(campaign, field, value)
     await db.flush()
+    await db.refresh(campaign)
     await log_audit_event(
         db,
         request,

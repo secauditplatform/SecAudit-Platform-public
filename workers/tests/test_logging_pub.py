@@ -33,6 +33,20 @@ def test_publish_remediation_log_writes_to_pubsub_and_list(mock_redis_client):
 
 
 @patch("app.logging_pub._redis_client")
+def test_publish_audit_flow_log_redacts_secret(mock_redis_client):
+    client = MagicMock()
+    mock_redis_client.return_value = client
+
+    publish_audit_flow_log(7, "Service Info: password: SuperSecretBanner\n22/tcp open ssh")
+
+    _channel, payload = client.publish.call_args.args
+    assert "SuperSecretBanner" not in payload
+    assert "22/tcp open ssh" in payload
+    stored = client.lpush.call_args.args[1]
+    assert "SuperSecretBanner" not in stored
+
+
+@patch("app.logging_pub._redis_client")
 def test_publish_audit_flow_log_writes_to_pubsub_and_list(mock_redis_client):
     client = MagicMock()
     mock_redis_client.return_value = client

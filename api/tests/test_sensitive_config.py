@@ -31,6 +31,13 @@ def test_schedule_config_rejects_credential_url():
         )
 
 
+def test_telegram_bot_token_is_redacted_in_text():
+    token = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+    redacted = redact_sensitive(f"failed https://api.telegram.org/bot{token}/sendMessage")
+    assert token not in redacted
+    assert REDACTED in redacted
+
+
 def test_legacy_config_is_recursively_redacted_for_responses_and_audit():
     legacy = {
         "smtp_password": "plaintext",

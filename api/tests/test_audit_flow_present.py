@@ -111,7 +111,7 @@ def test_host_to_read_includes_scores_and_inventory_reuse():
 def test_host_to_read_strips_terminal_noise_from_os_guess():
     row = SimpleNamespace(
         id=1,
-        ip_address="192.0.2.248",
+        ip_address="192.168.1.248",
         hostname=None,
         platform="linux",
         os_guess="\x1b[?2004l",

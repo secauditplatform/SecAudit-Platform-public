@@ -17,6 +17,7 @@ from app.api.v1.routers import (
     hosts,
     inbox,
     inventory,
+    inventory_sources,
     job_templates,
     jobs,
     metrics,
@@ -24,6 +25,7 @@ from app.api.v1.routers import (
     notifications,
     playbooks,
     relay,
+    relay_agents,
     remediations,
     maintenance_windows,
     reports,
@@ -51,6 +53,7 @@ api_router.include_router(notifications.router, prefix="/notifications", tags=["
 api_router.include_router(inbox.router, prefix="/inbox", tags=["inbox"])
 api_router.include_router(hosts.router, prefix="/hosts", tags=["hosts"])
 api_router.include_router(inventory.router, prefix="/inventory", tags=["inventory"])
+api_router.include_router(inventory_sources.router, prefix="/inventory-sources", tags=["inventory-sources"])
 api_router.include_router(directory.router, prefix="/directory", tags=["directory"])
 api_router.include_router(audit_flow.router, prefix="/audit-flow", tags=["audit-flow"])
 api_router.include_router(audit_map.router, prefix="/audit-map", tags=["audit-map"])
@@ -62,6 +65,7 @@ api_router.include_router(
     campaigns.router, prefix="/finding-campaigns", tags=["finding-campaigns"]
 )
 api_router.include_router(relay.router, prefix="/relay", tags=["relay"])
+api_router.include_router(relay_agents.router, prefix="/relay-agents", tags=["relay-agents"])
 api_router.include_router(
     maintenance_windows.router, prefix="/maintenance-windows", tags=["maintenance-windows"]
 )

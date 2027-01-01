@@ -15,10 +15,9 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from secaudit_core.enums import JobScope, JobStatus
+from secaudit_core.hosts import host_is_runnable
 from secaudit_core.models import Host, HostTag, HostTagLink, Job, JobHost, JobRun
 from secaudit_core.zones import ZONE_SUBSET_KIND, split_plan
-
-from app.models import Credential
 
 
 async def resolve_job_host_ids(
@@ -35,13 +34,13 @@ async def resolve_job_host_ids(
     dynamic = job.dynamic_filter or {}
     if not dynamic:
         return []
-    stmt = select(Host.id).where(Host.is_active.is_(True), Host.is_ephemeral.is_(False))
+    stmt = select(Host.id).where(host_is_runnable(), Host.is_ephemeral.is_(False))
     if job.enforce_host_owner_scope:
         if not job.owner_sub:
             return []
         stmt = stmt.where(Host.owner_sub == job.owner_sub)
     if dynamic.get("active_only", True):
-        stmt = stmt.where(Host.is_active.is_(True))
+        stmt = stmt.where(host_is_runnable())
     site = (dynamic.get("site") or "").strip()
     if site:
         stmt = stmt.where(Host.site == site)
@@ -132,7 +131,7 @@ async def resolve_run_hosts(db: AsyncSession, run: JobRun) -> list[Host]:
         stmt = select(Host).where(Host.id.in_(target_ids))
     if run.zone:
         stmt = stmt.where(Host.zone == run.zone)
-    stmt = stmt.where(Host.is_active.is_(True)).order_by(Host.id)
+    stmt = stmt.where(host_is_runnable()).order_by(Host.id)
     return list((await db.execute(stmt)).scalars().all())
 
 

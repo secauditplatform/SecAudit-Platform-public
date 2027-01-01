@@ -7,12 +7,20 @@ class SecAuditSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_env: str = "development"
-    app_version: str = "2.2.0"
+    app_version: str = "2.3.0"
     secret_key: str = "dev-secret-key"
 
     # Data-at-rest encryption backend: fernet (dev), vault (Transit), aws_kms (BYO-KMS).
     secrets_backend: str = "fernet"
     secrets_fernet_allowed_in_production: bool = False
+    # Dedicated key material for secret encryption (former R&D 3.2.4): independent
+    # from SECRET_KEY, so rotating it never invalidates sessions or tokens.
+    secrets_key: str = ""
+    # Comma-separated previous key materials; decryption-only, used during rotation.
+    secrets_key_previous: str = ""
+    # Outside production a random per-installation key is generated here (0600)
+    # when SECRETS_KEY is unset.
+    secrets_key_file: str = "/data/profiles/.secrets.key"
     vault_addr: str | None = None
     vault_token: str | None = None
     vault_token_file: str | None = None
@@ -27,8 +35,7 @@ class SecAuditSettings(BaseSettings):
     # False skips plaintext WinRM (5985) after HTTPS.
     winrm_allow_http: bool = True
 
-    # Execution zones (R&D §3.3.1): bearer token relay workers must present to the
-    # /relay API. Empty disables the endpoints entirely (no relay support deployed).
+    # Legacy shared relay token. Per-zone agents in ``relay_agents`` replaced it.
     relay_api_token: str = ""
 
     @property
@@ -61,11 +68,15 @@ class SecAuditSettings(BaseSettings):
     redis_ssl: bool = False
     redis_ssl_cert_reqs: str = "required"
 
+    # Redis visibility timeout must exceed the longest task (soft limit up to 12h),
+    # or an unacked long task is redelivered to a second worker mid-run (R&D 3.3.1).
+    celery_visibility_timeout: int = 13 * 3600
     celery_task_soft_time_limit: int = 3600
     celery_task_time_limit: int = 3900
     stale_run_timeout_seconds: int | None = None
     pending_orphan_timeout_seconds: int | None = None
-    beat_lock_ttl_seconds: int = 55
+    # Two scheduling intervals: a slow tick must not outlive its own lock (R&D 3.3.10).
+    beat_lock_ttl_seconds: int = 120
     # Cross-JobRun host mutex (SSH/WinRM); TTL covers package/SCAP script defaults.
     host_lock_ttl_seconds: int = 1800
     # How long a run queues for a busy host. None = wait up to host_lock_ttl_seconds.
@@ -111,8 +122,14 @@ class SecAuditSettings(BaseSettings):
     remediation_require_ticket_envs: str = "prod"
     # Host environments whose remediation (and rollback) waits for a second admin to approve.
     remediation_require_approval_envs: str = "prod"
+    # Restore-flow gate (R&D 3.3.7): without a restore script remediation runs
+    # only in check mode unless an administrator explicitly flips this.
+    remediation_allow_missing_restore: bool = False
     remediation_backup_max_bytes: int = 2 * 1024 * 1024
     evidence_signing_key_path: str = "/data/profiles/reports/evidence_ed25519.pem"
+    # Offline collector trust: enrollment lifetime and how old a bundle may be.
+    collector_enrollment_ttl_days: int = 30
+    collector_freshness_hours: int = 48
     report_pack_async_threshold: int = 2000
     profiles_auto_seed: bool = False
     profiles_catalog_sync_enabled: bool = False
@@ -148,7 +165,11 @@ class SecAuditSettings(BaseSettings):
     scheduled_reports_enabled: bool = True
     object_rbac_enabled: bool = True
     # When true, nobody can approve a waiver they requested, including an admin.
-    waiver_strict_four_eyes: bool = False
+    # Default on: four-eyes is the shipped posture (former R&D 3.2.3).
+    waiver_strict_four_eyes: bool = True
+    # Explicit single-administrator mode: lets an admin auto-approve own waivers
+    # at creation. Every such approval is recorded in the audit journal.
+    waiver_single_admin_mode: bool = False
     # AAG (AI Audit Generation): advisory-only contour, off by default.
     # Task screens never write check results; provider is perimeter-local or external API.
     ai_enabled: bool = False
@@ -283,9 +304,13 @@ class SecAuditSettings(BaseSettings):
     def celery_transport_options(self) -> dict:
         from secaudit_core.redis_config import celery_transport_options
 
-        if not self.redis_sentinel_enabled:
-            return {}
-        return celery_transport_options(
-            master_name=self.redis_sentinel_master_name,
-            sentinel_password=self.redis_sentinel_password,
-        )
+        options = {}
+        if self.redis_sentinel_enabled:
+            options.update(
+                celery_transport_options(
+                    master_name=self.redis_sentinel_master_name,
+                    sentinel_password=self.redis_sentinel_password,
+                )
+            )
+        options["visibility_timeout"] = int(self.celery_visibility_timeout)
+        return options

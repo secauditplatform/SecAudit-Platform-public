@@ -23,7 +23,9 @@ def test_hash_and_verify_password_roundtrip():
 
 def test_users_list_requires_admin(client: TestClient):
     settings.auth_enabled = True
-    viewer_token = create_local_token("viewer", [UserRole.OPERATOR.value])
+    viewer_token = create_local_token(
+        "viewer", [UserRole.OPERATOR.value], local_source="fixture"
+    )
     response = client.get("/api/v1/users", headers={"Authorization": f"Bearer {viewer_token}"})
     assert response.status_code == 403
 
@@ -73,6 +75,43 @@ async def test_create_user_hashes_password(monkeypatch):
     assert result.username == "alice"
     assert saved[0].hashed_password != "password123"
     assert verify_password("password123", saved[0].hashed_password)
+
+
+@pytest.mark.asyncio
+async def test_update_user_password_bumps_token_version(monkeypatch):
+    user = User(
+        id=1,
+        username="alice",
+        email="alice@example.com",
+        hashed_password=hash_password("old-password"),
+        role=UserRole.OPERATOR,
+        is_active=True,
+        token_version=4,
+        created_at=datetime.now(UTC),
+    )
+    logged = AsyncMock()
+    monkeypatch.setattr(users_router, "log_audit_event", logged)
+
+    class _Db:
+        async def get(self, _model, user_id):
+            return user if user_id == 1 else None
+
+        async def flush(self):
+            return None
+
+        async def refresh(self, _obj):
+            return None
+
+    await users_router.update_user(
+        user_id=1,
+        data=UserUpdate(password="new-password"),
+        request=type("Req", (), {"headers": {}, "client": None})(),
+        db=_Db(),
+        actor=AuthUser(sub="local:admin", username="admin", roles=[UserRole.ADMIN.value]),
+    )
+
+    assert user.token_version == 5
+    assert verify_password("new-password", user.hashed_password)
 
 
 @pytest.mark.asyncio
@@ -147,3 +186,82 @@ async def test_authenticate_db_user_rejects_inactive():
 
     authenticated = await auth_router._authenticate_db_user(_Db(), "alice", "password123")
     assert authenticated is None
+
+
+@pytest.mark.asyncio
+async def test_list_users_hides_demo_operators_from_guests():
+    settings.demo_mode = True
+    settings.demo_operator_usernames = "demo-op"
+    admin = User(
+        id=1,
+        username="admin",
+        email="admin@localhost",
+        hashed_password="x",
+        role=UserRole.ADMIN,
+        is_active=True,
+        created_at=datetime.now(UTC),
+    )
+    operator = User(
+        id=2,
+        username="demo-op",
+        email="demo-op@localhost",
+        hashed_password="x",
+        role=UserRole.ADMIN,
+        is_active=True,
+        created_at=datetime.now(UTC),
+    )
+
+    class _Result:
+        def scalars(self):
+            return type("S", (), {"all": lambda self: [admin, operator]})()
+
+    class _Db:
+        async def execute(self, _stmt):
+            return _Result()
+
+    try:
+        guest = await users_router.list_users(
+            db=_Db(),
+            actor=AuthUser(sub="local:admin", username="admin", roles=[UserRole.ADMIN.value]),
+        )
+        assert [u.username for u in guest] == ["admin"]
+
+        as_op = await users_router.list_users(
+            db=_Db(),
+            actor=AuthUser(sub="local:demo-op", username="demo-op", roles=[UserRole.ADMIN.value]),
+        )
+        assert [u.username for u in as_op] == ["admin", "demo-op"]
+    finally:
+        settings.demo_mode = False
+        settings.demo_operator_usernames = ""
+
+
+@pytest.mark.asyncio
+async def test_get_user_hides_demo_operator_from_guests():
+    settings.demo_mode = True
+    settings.demo_operator_usernames = "demo-op"
+    operator = User(
+        id=2,
+        username="demo-op",
+        email="demo-op@localhost",
+        hashed_password="x",
+        role=UserRole.ADMIN,
+        is_active=True,
+        created_at=datetime.now(UTC),
+    )
+
+    class _Db:
+        async def get(self, _model, _id):
+            return operator
+
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await users_router.get_user(
+                user_id=2,
+                db=_Db(),
+                actor=AuthUser(sub="local:admin", username="admin", roles=[UserRole.ADMIN.value]),
+            )
+        assert exc.value.status_code == 404
+    finally:
+        settings.demo_mode = False
+        settings.demo_operator_usernames = ""

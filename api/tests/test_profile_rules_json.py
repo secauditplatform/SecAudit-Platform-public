@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from secaudit_core.enums import RemediationRisk
 from secaudit_core.profile_packages import (
     bump_semver_patch,
     load_profile_package,
     load_profile_rules_metadata,
     load_rule_changelog,
     normalize_playbook_version,
+    normalize_remediation_risk,
     update_profile_rule_in_package,
     validate_profile_package,
 )
@@ -201,3 +205,64 @@ def test_update_profile_rule_in_package(tmp_path: Path) -> None:
     assert rule["impact"] == "High risk"
     assert "description" not in rule
     assert "risk" not in rule
+
+def _stored_rules(package_dir: Path) -> list[dict]:
+    return json.loads((package_dir / "profile_rules.json").read_text(encoding="utf-8"))["rules"]
+
+
+def test_rule_remediation_risk_is_set_logged_and_cleared(tmp_path: Path) -> None:
+    package_dir = _write_json_package(tmp_path)
+
+    result = update_profile_rule_in_package(
+        package_dir,
+        "RULE0001",
+        {"remediation_risk": RemediationRisk.SERVICE_RESTART},
+        actor="tester",
+    )
+
+    assert result["rule"]["remediation_risk"] == "service_restart"
+    assert result["changes"]["remediation_risk"] == {"from": None, "to": "service_restart"}
+    assert load_profile_rules_metadata(package_dir)[0]["remediation_risk"] == "service_restart"
+    # The package stores the plain value, not the enum's repr.
+    assert _stored_rules(package_dir)[0]["remediation_risk"] == "service_restart"
+
+    cleared = update_profile_rule_in_package(package_dir, "RULE0001", {"remediation_risk": None})
+
+    assert cleared["changes"]["remediation_risk"] == {"from": "service_restart", "to": None}
+    assert "remediation_risk" not in _stored_rules(package_dir)[0]
+
+
+def test_rule_remediation_risk_rejects_anything_but_the_enum(tmp_path: Path) -> None:
+    package_dir = _write_json_package(tmp_path)
+
+    with pytest.raises(ValueError, match="remediation_risk must be one of"):
+        update_profile_rule_in_package(
+            package_dir, "RULE0001", {"remediation_risk": "probably-fine"}, actor="tester"
+        )
+
+    # Refused before anything was written: the package version did not move.
+    meta = json.loads((package_dir / "description.json").read_text(encoding="utf-8"))
+    assert meta["version"] == "1.0"
+
+
+def test_unknown_rule_risk_in_a_package_loads_as_unassessed(tmp_path: Path) -> None:
+    package_dir = _write_json_package(tmp_path)
+    rules_path = package_dir / "profile_rules.json"
+    payload = json.loads(rules_path.read_text(encoding="utf-8"))
+    payload["rules"][0]["remediation_risk"] = "probably-fine"
+    rules_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert load_profile_rules_metadata(package_dir)[0]["remediation_risk"] is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (RemediationRisk.REBOOT_REQUIRED, "reboot_required"),
+        (" SAFE ", "safe"),
+        (None, None),
+        ("reboot", None),
+    ],
+)
+def test_normalize_remediation_risk(value: object, expected: str | None) -> None:
+    assert normalize_remediation_risk(value) == expected

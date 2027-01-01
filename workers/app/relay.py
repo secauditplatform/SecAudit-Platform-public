@@ -9,7 +9,8 @@ back through ``/relay/results``.
 Configuration (environment):
 - SECAUDIT_RELAY_API_URL     e.g. https://secaudit.example.com (required)
 - SECAUDIT_RELAY_ZONE        zone label to serve (required)
-- SECAUDIT_RELAY_TOKEN       value of the API's RELAY_API_TOKEN (required)
+- SECAUDIT_RELAY_TOKEN       per-agent token issued at enrollment (required)
+- SECAUDIT_RELAY_SIGNING_KEY per-agent HMAC key issued at enrollment (required)
 - SECAUDIT_RELAY_CA_BUNDLE   CA chain that signed the API certificate
 - SECAUDIT_RELAY_CLIENT_CERT / SECAUDIT_RELAY_CLIENT_KEY
                              client certificate for mTLS
@@ -42,6 +43,9 @@ from pathlib import Path
 
 from secaudit_core.enums import ExecutionType
 from secaudit_core.interpreter import apply_interpreter_rules
+from secaudit_core.relay_crypto import sign_relay_body, unwrap_relay_host_secrets
+from secaudit_core.service_credentials import shell_source_env_prefix
+from secaudit_core.ssh_connect import build_ssh_connect_kwargs
 
 logger = logging.getLogger("secaudit.relay")
 
@@ -53,6 +57,7 @@ def _env(name: str, default: str = "") -> str:
 API_URL = _env("SECAUDIT_RELAY_API_URL").rstrip("/")
 ZONE = _env("SECAUDIT_RELAY_ZONE")
 TOKEN = _env("SECAUDIT_RELAY_TOKEN")
+SIGNING_KEY = _env("SECAUDIT_RELAY_SIGNING_KEY")
 POLL_SECONDS = float(_env("SECAUDIT_RELAY_POLL_SECONDS", "5") or 5)
 CONCURRENT_HOSTS = max(1, int(_env("SECAUDIT_RELAY_CONCURRENT_HOSTS", "4") or 4))
 
@@ -69,10 +74,15 @@ def _tls_context() -> ssl.SSLContext:
 
 
 def _api_request(path: str, payload: dict | None) -> dict | None:
+    body = json.dumps(payload or {}).encode("utf-8")
     request = urllib.request.Request(
         f"{API_URL}/api/v1/relay/{path}",
-        data=json.dumps(payload or {}).encode("utf-8"),
-        headers={"Content-Type": "application/json", "X-Relay-Token": TOKEN},
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Relay-Token": TOKEN,
+            "X-Relay-Signature": sign_relay_body(SIGNING_KEY, body),
+        },
         method="POST",
     )
     try:
@@ -106,30 +116,26 @@ async def _run_host_ssh(
 ) -> tuple[list[dict], str | None]:
     """Run SSH audit scripts on one Linux/UNIX host; returns (results, error)."""
     import asyncssh
+    from app.executors.ssh import _sftp_write_env_file
 
     results: list[dict] = []
     if not host.get("secret"):
         return results, f"{host['name']}: no credential assigned"
+    known_hosts_entry = (host.get("ssh_known_hosts_entry") or "").strip()
+    if not known_hosts_entry:
+        return results, f"{host['name']}: SSH host key is not pinned"
 
-    connect_kwargs: dict = {}
-    key_path = package_dir.parent / f".relay_key_{host['id']}"
     try:
-        if host.get("credential_type") == "ssh_key":
-            key_path.write_text(host["secret"], encoding="utf-8")
-            key_path.chmod(0o600)
-            connect_kwargs["client_keys"] = [str(key_path)]
-            if host.get("key_passphrase"):
-                connect_kwargs["passphrase"] = host["key_passphrase"]
-        else:
-            connect_kwargs["password"] = host["secret"]
-
-        async with asyncssh.connect(
-            host["hostname"],
+        connect_kwargs = build_ssh_connect_kwargs(
+            host=host["hostname"],
             port=int(host.get("port") or 22),
             username=host.get("username") or "root",
-            known_hosts=None,  # relay segment trusts its own inventory; central run keeps fingerprint checks
-            **connect_kwargs,
-        ) as connection:
+            password=None if host.get("credential_type") == "ssh_key" else host["secret"],
+            private_key=host["secret"] if host.get("credential_type") == "ssh_key" else None,
+            known_hosts_entry=known_hosts_entry,
+            key_passphrase=host.get("key_passphrase"),
+        )
+        async with asyncssh.connect(**connect_kwargs) as connection:
             script_env = _script_env(env, check_mode)
             for script in scripts:
                 if script["execution_type"] != ExecutionType.SSH.value:
@@ -149,11 +155,11 @@ async def _run_host_ssh(
                 remote_env = f"/tmp/.secaudit_relay_{host['id']}_env"
                 async with connection.async_sftp() as sftp:
                     await sftp.put(str(script_path), remote_script)
-                    await sftp.write(
-                        remote_env,
-                        "".join(f"{key}={value}\n" for key, value in script_env.items()),
-                    )
-                command = f"set -a; . '{remote_env}'; bash '{remote_script}' 2>&1; rm -f '{remote_script}' '{remote_env}'"
+                    await _sftp_write_env_file(sftp, remote_env, script_env)
+                command = (
+                    f"{shell_source_env_prefix(remote_env)}"
+                    f"bash '{remote_script}' 2>&1; rm -f '{remote_script}' '{remote_env}'"
+                )
                 output = await connection.run(command, check=False)
                 text = output.stdout or ""
                 results.extend(
@@ -162,8 +168,6 @@ async def _run_host_ssh(
         return results, None
     except Exception as exc:  # noqa: BLE001 — one host failing must not sink the run
         return results, f"{host['name']}: {exc}"
-    finally:
-        key_path.unlink(missing_ok=True)
 
 
 
@@ -239,6 +243,7 @@ async def _run_host_winrm(
                 script_path,
                 extra_env=script_env,
                 server_cert_validation=str(validation) if validation else None,
+                winrm_auth=host.get("winrm_auth"),
             )
             results.extend(
                 _parse_script_results(output, host["id"], interpreter_rules.get(script["script_file"], []))
@@ -254,10 +259,7 @@ async def _run_host_scap(
     package_dir: Path,
 ) -> tuple[list[dict], str | None]:
     """Evaluate OpenSCAP content on one host (oscap runs on the target)."""
-    from secaudit_core.oscap import (
-        resolve_scap_content_files,
-        merge_scap_and_script_results,
-    )
+    from secaudit_core.oscap import merge_scap_and_script_results
     from app.executors.oscap_exec import run_oval_eval_over_ssh, run_oscap_eval_over_ssh
 
     results: list[dict] = []
@@ -280,6 +282,7 @@ async def _run_host_scap(
                     private_key=host["secret"] if host.get("credential_type") == "ssh_key" else None,
                     oval_path=benchmark_path,
                     key_passphrase=host.get("key_passphrase"),
+                    known_hosts_entry=host.get("ssh_known_hosts_entry"),
                     rule_ids=None,
                     become_method=host.get("become_method"),
                     become_username=host.get("become_username"),
@@ -298,6 +301,7 @@ async def _run_host_scap(
                     content_files=content_files,
                     profile_id=scap.get("scap_profile_id"),
                     key_passphrase=host.get("key_passphrase"),
+                    known_hosts_entry=host.get("ssh_known_hosts_entry"),
                     become_method=host.get("become_method"),
                     become_username=host.get("become_username"),
                     become_password=become_password,
@@ -365,7 +369,7 @@ async def _run_host_ansible(
             "hostname": host["hostname"],
             "port": int(host.get("port") or 22),
             "ansible_vars": {},
-            "ssh_known_hosts_entry": None,
+            "ssh_known_hosts_entry": host.get("ssh_known_hosts_entry"),
         }
     ]
     try:
@@ -433,7 +437,12 @@ async def execute_job(payload: dict) -> None:
             package_dir.mkdir()
             zipfile_extract(base64.b64decode(package_b64), package_dir)
 
-        hosts = payload.get("hosts") or []
+        raw_hosts = payload.get("hosts") or []
+        hosts = (
+            [unwrap_relay_host_secrets(SIGNING_KEY, host) for host in raw_hosts]
+            if SIGNING_KEY
+            else raw_hosts
+        )
         semaphore = asyncio.Semaphore(CONCURRENT_HOSTS)
         results: list[dict] = []
         host_errors: list[dict] = []
@@ -532,6 +541,7 @@ def _ready() -> bool:
         ("SECAUDIT_RELAY_API_URL", API_URL),
         ("SECAUDIT_RELAY_ZONE", ZONE),
         ("SECAUDIT_RELAY_TOKEN", TOKEN),
+        ("SECAUDIT_RELAY_SIGNING_KEY", SIGNING_KEY),
     ) if not value]
     if missing:
         logger.error("Relay is not configured; set %s", ", ".join(missing))

@@ -139,28 +139,91 @@ def _lint_powershell(script: str) -> list[str]:
 
 
 def _heuristic_shell(script: str) -> list[str]:
-    errors: list[str] = []
-    if script.count("'") % 2:
-        errors.append("Shell script has unmatched single quotes")
-    if script.count('"') % 2:
-        errors.append("Shell script has unmatched double quotes")
-    opens = script.count("if ") + script.count("if\t") + script.count("\nif")
-    # Cheap brace/fi balance for POSIX shells.
-    if script.count("{{") == 0 and script.count("{") != script.count("}"):
-        errors.append("Shell script has unmatched braces")
-    if "if " in script or "\nif" in script:
-        if script.count("\nfi") + (1 if script.strip().endswith("fi") else 0) < 1 and "fi" not in script:
-            if opens:
-                errors.append("Shell script may be missing fi")
-    return errors
+    return _delimiter_errors(script, powershell=False)
 
 
 def _heuristic_powershell(script: str) -> list[str]:
+    return _delimiter_errors(script, powershell=True)
+
+
+def _delimiter_errors(text: str, *, powershell: bool) -> list[str]:
+    """Bracket balance outside strings and comments, for hosts without a real linter.
+
+    Shell checks braces only: ``case`` patterns use a bare ``)`` legitimately.
+    """
+    label = "PowerShell" if powershell else "Shell"
+    closers = {"{": "}"}
+    if powershell:
+        closers.update({"(": ")", "[": "]"})
+    closing = set(closers.values())
+    stack: list[str] = []
+    in_single = in_double = in_line_comment = in_block = False
+    pending_escape = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        prev = text[i - 1] if i else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block:
+            if ch == ">" and nxt == "#":
+                in_block = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            if powershell and ch == "`":
+                pending_escape = not pending_escape
+            elif powershell and ch == "'" and nxt == "'":
+                i += 1
+            elif ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if pending_escape:
+                pending_escape = False
+            elif powershell and ch == "`":
+                pending_escape = True
+            elif not powershell and ch == "\\":
+                pending_escape = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "<" and nxt == "#":
+            in_block = True
+            i += 2
+            continue
+        # A '#' only starts a comment at a word boundary, so ${var#pat} and ${#len} stay intact.
+        if ch == "#" and (not prev or prev.isspace() or prev in ";([|&>"):
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch in closers:
+            stack.append(ch)
+        elif ch in closing:
+            if not stack or closers.get(stack[-1]) != ch:
+                return [f"{label} script has unmatched {ch}"]
+            stack.pop()
+        i += 1
     errors: list[str] = []
-    if script.count("'") % 2:
-        errors.append("PowerShell script has unmatched single quotes")
-    if script.count('"') % 2:
-        errors.append("PowerShell script has unmatched double quotes")
-    if script.count("{") != script.count("}"):
-        errors.append("PowerShell script has unmatched braces")
-    return errors
+    if in_single or in_double:
+        errors.append(f"{label} script has an unterminated string")
+    for opener in stack:
+        errors.append(f"{label} script has unmatched {opener}")
+    return errors[:4]

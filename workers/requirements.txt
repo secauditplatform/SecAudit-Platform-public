@@ -5,6 +5,7 @@ sqlalchemy==2.0.36
 psycopg2-binary==2.9.10
 asyncssh==2.24.1
 pywinrm==0.5.0
+pypsrp==0.8.1
 ansible-runner==2.4.0
 ansible-core==2.18.19
 paramiko==5.1.0

@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import "./audit-map.css";
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, type AuditMapNode, type AuditMapPayload } from "../api/client";
@@ -10,6 +11,7 @@ import { Spinner } from "../components/ui/Spinner";
 import { useTranslation } from "../i18n/I18nProvider";
 import { gridCells, treemap, type TreeItem, type TreeRect } from "./auditMapDesignsLayout";
 import "./auditMapDesigns.css";
+import { qk } from "../api/queryKeys";
 
 type DesignGroup = AuditMapPayload["views"]["network"][number];
 type Variant = "board" | "radar" | "tree";
@@ -817,7 +819,7 @@ export function AuditMapDesignsPage() {
   const [selection, setSelection] = useState<Selection | null>(null);
 
   const mapQuery = useQuery({
-    queryKey: ["audit-map-designs"],
+    queryKey: qk.of("audit-map-designs"),
     queryFn: () => api.auditMap(),
   });
   const data = mapQuery.data;

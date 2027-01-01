@@ -26,6 +26,18 @@ It is built for security and infrastructure teams that need a controlled, audita
 - **Security built in** — Keycloak OIDC or local users, object-level RBAC, encrypted credentials, audit trail, and SIEM export.
 - **Production-ready packaging** — develop on lab Compose; deploy with hardened Compose or Helm on your infrastructure.
 
+## What's new in v2.3.0
+
+v2.3.0 fills inventory from the systems that already list the hosts, and stores a collector or relay result only after that agent signed it.
+
+- **Hosts can be imported from FreeIPA, ALD Pro, NetBox, Proxmox, and vSphere** — Hosts has Inventory connectors. A test connection shows a sample of names. Import creates and updates hosts. A powered-off VM stays in the list, and a scheduled run skips it. The connector reads the remote system.
+- **A Windows or network check uses the protocol named on the host** — a WinRM credential names NTLM, Kerberos, or CredSSP. A Windows host that has an SSH credential and no WinRM credential runs the PowerShell check over SSH. A network host names CLI, NETCONF, RESTCONF, or REST.
+- **AAG can draft a fix for a failed check** — the operator picks FAIL rows from a finished run. The draft is a unified diff against the current remediation script. Accept saves a new script variant and a profile version. The current script stays as it is, and the host is left for a later remediation run.
+- **Every saved script keeps its history** — a save, upload, import, or accepted AI fix stores the text and its hash. History shows the diff and can put an older text back in the editor. A profile version records the script hashes it was built from.
+- **An offline bundle belongs to the collector that was downloaded** — the download enrolls that collector for 30 days. The first import pins the key the collector generated. A later import must match that key. A bundle older than 48 hours, or one already imported, is refused. A hostname missing from inventory is created only after the operator confirms.
+- **Each execution zone has its own relay agent** — an administrator enrolls the agent and is shown its token and signing key once. Every pull and every result is signed with that key. Host secrets on the pull are wrapped for that agent. Placing a Linux or UNIX host in a zone pins its SSH key when the host has none stored.
+- **Local sign-in, waivers, and stored secrets follow a stricter default** — ten failed local logins lock that username for five minutes. Refresh issues a new token id and rejects a reused refresh token. A role named in the MFA policy, other than administrator, must enroll an authenticator before using the rest of the platform. Each API key is rate-limited. A requester cannot approve their own waiver, including an administrator, until single-administrator mode is turned on. Production Fernet encryption uses `SECRETS_KEY`. `scripts/rotate_secrets_key.py` rewrites stored secrets onto a new key. After remediation, re-audit is on by default. A compliance start that repeats the same `Idempotency-Key` returns the run already created.
+
 ## What's new in v2.2.0
 
 v2.2.0 runs a check on a host the platform cannot reach, and lets a remediation move out one wave at a time.

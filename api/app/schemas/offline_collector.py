@@ -10,3 +10,4 @@ class CollectorImportRead(BaseModel):
     host_created: bool
     results_count: int
     status: str
+    ingress: str | None = None

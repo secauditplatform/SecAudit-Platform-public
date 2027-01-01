@@ -9,6 +9,7 @@ import { Button } from "./ui/Button";
 import { Panel } from "./ui/Panel";
 import { QueryErrorState } from "./ui/QueryErrorState";
 import { Spinner } from "./ui/Spinner";
+import { qk } from "../api/queryKeys";
 
 function RunScore({
   passCount,
@@ -64,7 +65,7 @@ export function HostHistoryPanel({
   const [profileId, setProfileId] = useState<number | "">("");
   const [rule, setRule] = useState("");
   const history = useQuery({
-    queryKey: ["host-history", hostId, profileId, rule],
+    queryKey: qk.of("host-history", hostId, profileId, rule),
     queryFn: () => api.hostHistory(hostId, profileId === "" ? undefined : profileId, rule),
     placeholderData: keepPreviousData,
   });

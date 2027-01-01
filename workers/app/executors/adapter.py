@@ -79,6 +79,7 @@ def _audit_ssh(host, **ctx) -> str:
                         known_hosts_entry=ctx["known_hosts_entry"],
                         key_passphrase=key_passphrase,
                         extra_env=ctx["extra_env"],
+                        encoding=ctx.get("encoding") or "utf-8",
                         script_content_override=ctx["script_override"],
                         **become,
                     )
@@ -92,6 +93,7 @@ def _audit_ssh(host, **ctx) -> str:
                     known_hosts_entry=ctx["known_hosts_entry"],
                     key_passphrase=key_passphrase,
                     extra_env=ctx["extra_env"],
+                    encoding=ctx.get("encoding") or "utf-8",
                     **become,
                 )
             except Exception as exc:
@@ -114,15 +116,44 @@ def _audit_winrm(host, **ctx) -> str:
     from app.tasks.compliance import _credential_secret
 
     winrm_cred = next((item for item in ctx["creds"] if item.credential_type == CredentialType.WINRM), None)
-    if not winrm_cred:
+    if winrm_cred:
+        return run_script_over_winrm(
+            hostname=host.hostname.strip(),
+            port=host.port,
+            username=winrm_cred.username or "root",
+            password=_credential_secret(winrm_cred),
+            script_path=ctx["run_script_path"],
+            server_cert_validation=settings.winrm_server_cert_validation_effective,
+            extra_env=ctx["extra_env"],
+            encoding=ctx.get("encoding") or "utf-8",
+            winrm_auth=getattr(winrm_cred, "winrm_auth", None),
+        )
+    from secaudit_core.credential_auth import ssh_auth_from_credential
+    from secaudit_core.models import CredentialType as CredType
+
+    from app.executors.pssh_exec import run_powershell_over_ssh
+
+    ssh_cred = next(
+        (
+            item
+            for item in ctx["creds"]
+            if item.credential_type in (CredType.SSH_PASSWORD, CredType.SSH_KEY)
+        ),
+        None,
+    )
+    if not ssh_cred:
         raise ValueError("WinRM checks require winrm credential")
-    return run_script_over_winrm(
+    secret = _credential_secret(ssh_cred)
+    password, private_key, key_passphrase = ssh_auth_from_credential(ssh_cred, secret, settings)
+    return run_powershell_over_ssh(
         hostname=host.hostname.strip(),
-        port=host.port,
-        username=winrm_cred.username or "root",
-        password=_credential_secret(winrm_cred),
+        port=host.port or 22,
+        username=ssh_cred.username or "root",
+        password=password,
+        private_key=private_key,
         script_path=ctx["run_script_path"],
-        server_cert_validation=settings.winrm_server_cert_validation_effective,
+        known_hosts_entry=ctx["known_hosts_entry"],
+        key_passphrase=key_passphrase,
         extra_env=ctx["extra_env"],
     )
 
@@ -215,15 +246,45 @@ def _remediation_winrm(host, **ctx) -> str:
         (item for item in linked_credentials(host) if item.credential_type == CredentialType.WINRM),
         None,
     )
-    if not winrm_cred:
+    if winrm_cred:
+        return run_script_over_winrm(
+            hostname=host.hostname,
+            port=host.port,
+            username=winrm_cred.username or "root",
+            password=_credential_secret(winrm_cred),
+            script_path=ctx["run_script_path"],
+            server_cert_validation=settings.winrm_server_cert_validation_effective,
+            extra_env=ctx["extra_env"],
+            encoding=ctx.get("encoding") or "utf-8",
+            winrm_auth=getattr(winrm_cred, "winrm_auth", None),
+        )
+    from secaudit_core.credential_auth import ssh_auth_from_credential
+    from secaudit_core.host_credentials import linked_credentials
+    from secaudit_core.models import CredentialType as CredType
+
+    from app.executors.pssh_exec import run_powershell_over_ssh
+
+    ssh_cred = next(
+        (
+            item
+            for item in linked_credentials(host)
+            if item.credential_type in (CredType.SSH_PASSWORD, CredType.SSH_KEY)
+        ),
+        None,
+    )
+    if not ssh_cred:
         raise ValueError(f"Host '{host.name}' has no winrm credential assigned")
-    return run_script_over_winrm(
-        hostname=host.hostname,
-        port=host.port,
-        username=winrm_cred.username or "root",
-        password=_credential_secret(winrm_cred),
+    secret = _credential_secret(ssh_cred)
+    password, private_key, key_passphrase = ssh_auth_from_credential(ssh_cred, secret, settings)
+    return run_powershell_over_ssh(
+        hostname=host.hostname.strip(),
+        port=host.port or 22,
+        username=ssh_cred.username or "root",
+        password=password,
+        private_key=private_key,
         script_path=ctx["run_script_path"],
-        server_cert_validation=settings.winrm_server_cert_validation_effective,
+        known_hosts_entry=host.ssh_known_hosts_entry,
+        key_passphrase=key_passphrase,
         extra_env=ctx["extra_env"],
     )
 

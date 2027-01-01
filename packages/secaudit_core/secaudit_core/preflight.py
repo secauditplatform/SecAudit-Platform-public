@@ -140,13 +140,6 @@ def profile_platform(*, os_name: str | None, category_name: str | None, category
     return host_platform(name)
 
 
-def platforms_compatible(host_os_type: str | None, profile_plat: str) -> bool:
-    host_plat = host_platform(host_os_type)
-    if host_plat == "unknown" or profile_plat == "unknown":
-        return True  # shortcut: do not block when metadata is missing
-    return host_plat == profile_plat
-
-
 FitVerdict = Literal["match", "version_mismatch", "distro_mismatch", "unknown_os"]
 _GENERIC_OS_NAMES = frozenset({"", "linux", "windows", "unix", "network", "*", "any"})
 

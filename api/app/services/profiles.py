@@ -1,3 +1,5 @@
+import hashlib
+import logging
 import json
 from pathlib import Path
 
@@ -5,19 +7,23 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from secaudit_core.interpreter import validate_rule_regex
+from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.profile_variables import load_package_variables, resolve_profile_variables
 from secaudit_core.waivers import revoked_fk_clear
 
+from app.core.blocking import run_blocking
 from app.core.config import settings
 from app.models import (
   Category,
-  CategoryType,
   CheckResult,
   CheckScript,
+  CheckScriptVersion,
   ComplianceWaiver,
   InterpreterRule,
   Job,
   JobRun,
+  ReportArtifact,
   JobStatus,
   JobTemplate,
   Playbook,
@@ -66,6 +72,76 @@ from secaudit_core.profile_resync import (
 )
 
 MAX_SCRIPT_CONTENT_BYTES = 1_048_576
+
+logger = logging.getLogger(__name__)
+
+
+async def record_script_versions(
+  db: AsyncSession,
+  profile: Profile,
+  scripts: list[CheckScript],
+  *,
+  source: str,
+  actor: str | None = None,
+) -> None:
+  """Record a check_script_versions row for every script whose file content changed.
+
+  A row is skipped when the newest stored version already has this sha256,
+  so no-op saves and unchanged resyncs do not spam the history.
+  """
+  if not profile.package_path:
+    return
+
+  def _read_payloads() -> dict[int, bytes]:
+    payloads: dict[int, bytes] = {}
+    for script in scripts:
+      try:
+        path = resolve_script_under_package(Path(profile.package_path), script.script_file)
+        payloads[script.id] = path.read_bytes()
+      except (OSError, ValueError, FileNotFoundError):
+        continue
+    return payloads
+
+  payloads = await run_blocking(_read_payloads)
+  for script in scripts:
+    payload = payloads.get(script.id)
+    if payload is None:
+      continue
+    digest = hashlib.sha256(payload).hexdigest()
+    latest_sha = await db.scalar(
+      select(CheckScriptVersion.sha256)
+      .where(CheckScriptVersion.check_script_id == script.id)
+      .order_by(CheckScriptVersion.id.desc())
+      .limit(1)
+    )
+    if latest_sha == digest:
+      continue
+    db.add(
+      CheckScriptVersion(
+        check_script_id=script.id,
+        sha256=digest,
+        content=payload.decode("utf-8", errors="replace"),
+        source=source,
+        created_by=actor,
+      )
+    )
+
+
+async def current_script_hashes(db: AsyncSession, profile: Profile) -> dict[str, str]:
+  """sha256 of every check script file of the profile; unreadable files are omitted."""
+  if not profile.package_path:
+    return {}
+  scripts = (
+    await db.execute(select(CheckScript).where(CheckScript.profile_id == profile.id))
+  ).scalars().all()
+  hashes: dict[str, str] = {}
+  for script in scripts:
+    try:
+      path = resolve_script_under_package(Path(profile.package_path), script.script_file)
+      hashes[script.script_file] = hashlib.sha256(path.read_bytes()).hexdigest()
+    except (OSError, ValueError, FileNotFoundError):
+      continue
+  return hashes
 
 
 class ProfileDependencyError(ValueError):
@@ -218,11 +294,7 @@ class ProfileService:
 
     counts: dict[int, dict[str, int]] = {}
     for profile in profiles:
-      rules_count = 0
-      if profile.package_path:
-        package_dir = Path(profile.package_path)
-        if package_dir.is_dir():
-          rules_count = count_profile_rules_metadata(package_dir)
+      rules_count = int(getattr(profile, "rules_count", 0) or 0)
       if not rules_count:
         rules_count = interp_counts.get(profile.id, 0)
       counts[profile.id] = {
@@ -336,7 +408,9 @@ class ProfileService:
     profile_id: int,
     script_id: int,
     content: str,
-  ) -> dict[str, str]:
+    *,
+    actor: str | None = None,
+  ) -> dict[str, str | None]:
     profile, script = await self._get_script_record(db, profile_id, script_id)
 
     if not profile.package_path:
@@ -353,12 +427,82 @@ class ProfileService:
     if len(encoded) > MAX_SCRIPT_CONTENT_BYTES:
       raise ValueError(f"Script content exceeds maximum size of {MAX_SCRIPT_CONTENT_BYTES} bytes")
 
-    script_path.write_text(content, encoding="utf-8", newline="\n")
+    def _rewrite_script() -> str:
+      before = hashlib.sha256(script_path.read_bytes()).hexdigest()
+      script_path.write_text(content, encoding="utf-8", newline="\n")
+      return before
+
+    sha256_before = await run_blocking(_rewrite_script)
+    sha256 = hashlib.sha256(encoded).hexdigest()
+    version_id = None
+    if sha256 != sha256_before:
+      version = CheckScriptVersion(
+        check_script_id=script.id,
+        sha256=sha256,
+        content=content,
+        source="editor",
+        created_by=actor,
+      )
+      db.add(version)
+      await db.flush()
+      version_id = version.id
 
     return {
       "script_file": script.script_file,
       "content": content,
+      "sha256": sha256,
+      "sha256_before": sha256_before,
+      "version_id": version_id,
     }
+
+  async def list_check_script_versions(
+    self,
+    db: AsyncSession,
+    profile_id: int,
+    script_id: int,
+  ) -> dict:
+    profile, script = await self._get_script_record(db, profile_id, script_id)
+    rows = (
+      await db.execute(
+        select(CheckScriptVersion)
+        .where(CheckScriptVersion.check_script_id == script.id)
+        .order_by(CheckScriptVersion.id.desc())
+        .limit(200)
+      )
+    ).scalars().all()
+    current_sha256 = None
+    if profile.package_path:
+      try:
+        path = resolve_script_under_package(Path(profile.package_path), script.script_file)
+        current_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+      except (OSError, ValueError, FileNotFoundError):
+        current_sha256 = None
+    return {
+      "versions": [
+        {
+          "id": row.id,
+          "sha256": row.sha256,
+          "source": row.source,
+          "created_by": row.created_by,
+          "created_at": row.created_at,
+        }
+        for row in rows
+      ],
+      "current_sha256": current_sha256,
+    }
+
+  async def get_check_script_version_content(
+    self,
+    db: AsyncSession,
+    profile_id: int,
+    script_id: int,
+    version_id: int,
+  ) -> dict[str, object]:
+    profile, script = await self._get_script_record(db, profile_id, script_id)
+    version = await db.get(CheckScriptVersion, version_id)
+    if version is None or version.check_script_id != script.id:
+      raise LookupError("Script version not found")
+    return {"id": version.id, "sha256": version.sha256, "content": version.content}
 
   async def add_check_scripts(
     self,
@@ -368,6 +512,7 @@ class ProfileService:
     uploads: list[tuple[str, bytes]],
     *,
     rules_from: str | None = None,
+    actor: str | None = None,
   ) -> list[CheckScript]:
     """Store uploaded script variants in the package dir and register them like an import would.
 
@@ -511,6 +656,11 @@ class ProfileService:
         tech_name = rule.get("tech_name") or rule.get("techName")
         if not tech_name:
           continue
+        try:
+          validate_rule_regex(str(rule["regex"]))
+        except ValueError as exc:
+          logger.warning("Skipping unsafe regex for %s on upload: %s", tech_name, exc)
+          continue
         rules.append(
           InterpreterRule(
             regex=rule["regex"],
@@ -528,6 +678,7 @@ class ProfileService:
     if created and not has_active:
       created[0].is_primary = True
     await db.flush()
+    await record_script_versions(db, profile, created, source="upload", actor=actor)
     return created
 
   def _rules_base_script(self, profile: Profile, rules_from: str | None) -> CheckScript | None:
@@ -674,7 +825,12 @@ class ProfileService:
     if not package_dir.is_dir():
       raise FileNotFoundError("Profile package directory not found")
 
-    result = update_profile_rule_in_package(
+    regex_text = updates.get("regex")
+    if isinstance(regex_text, str):
+      # Bad patterns hang the worker's parser; reject at save time (R&D 3.3.5).
+      validate_rule_regex(regex_text)
+    result = await run_blocking(
+      update_profile_rule_in_package,
       package_dir,
       requirement_id,
       updates,
@@ -705,6 +861,7 @@ class ProfileService:
       if rule_meta.get("criticality") or rule_meta.get("impact"):
         db_rule.severity = rule_meta.get("criticality") or rule_meta.get("impact")
 
+    await self._store_rules_count(db, profile)
     await db.flush()
     return result
 
@@ -730,6 +887,7 @@ class ProfileService:
       "created_by": version.created_by,
       "created_at": version.created_at,
       "variable_values": version.variable_values,
+      "script_snapshot": version.script_snapshot,
     }
 
   async def list_profile_versions(self, db: AsyncSession, profile_id: int) -> list[dict]:
@@ -806,6 +964,8 @@ class ProfileService:
       variable_values=frozen,
       is_active=activate,
       created_by=actor,
+      # Script file -> sha256 now; lets a run form warn when files drifted (item 3.1.2).
+      script_snapshot=await current_script_hashes(db, profile) or None,
     )
     db.add(version)
     await db.flush()
@@ -910,11 +1070,28 @@ class ProfileService:
       raise ValueError(f"Category not found for slug '{category_slug}'")
     return category
 
-  def _persist_rule_rows(self, db: AsyncSession, profile: Profile, package_dir: Path) -> None:
+  async def _store_rules_count(self, db: AsyncSession, profile: Profile) -> None:
+    count = 0
+    if profile.package_path:
+      count = await run_blocking(count_profile_rules_metadata, Path(profile.package_path))
+    if not count:
+      count = int(
+        (
+          await db.scalar(
+            select(func.count(InterpreterRule.id))
+            .join(CheckScript, CheckScript.id == InterpreterRule.check_script_id)
+            .where(CheckScript.profile_id == profile.id)
+          )
+        )
+        or 0
+      )
+    profile.rules_count = count
+
+  def _persist_rule_rows(self, db: AsyncSession, profile: Profile, rules_meta: list[dict]) -> None:
     from secaudit_core.rule_tech_names import allocate_rule_tech_name
 
     seen: set[str] = set()
-    for meta in load_profile_rules_metadata(package_dir):
+    for meta in rules_meta:
       base = str(meta.get("requirement_id") or meta.get("tech_name") or "").strip()
       if not base:
         continue
@@ -943,7 +1120,7 @@ class ProfileService:
     source_format: str = "custom",
     replace_existing: bool = False,
   ) -> Profile:
-    package = load_profile_package(package_dir)
+    package = await run_blocking(load_profile_package, package_dir)
     meta = package["profile"]
     scripts = package["scripts"]
     remediation_scripts = package.get("remediation_scripts", [])
@@ -983,11 +1160,11 @@ class ProfileService:
     if profile and not replace_existing:
       raise ValueError(f"Profile '{name}' already imported")
 
-    stored_path = self._persist_package(package_dir, name)
+    stored_path = await run_blocking(self._persist_package, package_dir, name)
     from secaudit_core.profile_packages import ensure_compliance_playbook_declared
 
     # Catalog mount (/profiles) is read-only; declare/normalize only on writable storage copy.
-    ensure_compliance_playbook_declared(stored_path)
+    await run_blocking(ensure_compliance_playbook_declared, stored_path)
     job_script_files: dict[int, str] = {}
     primary_by_kind: dict[ScriptKind, tuple[str, str]] = {}
     if profile is None:
@@ -1006,7 +1183,7 @@ class ProfileService:
         os_version=os_fields["os_version"],
         os_vendor=os_fields["os_vendor"],
         is_active=meta.get("is_active", True),
-        variable_schema=load_package_variables(package_dir),
+        variable_schema=await run_blocking(load_package_variables, package_dir),
       )
       db.add(profile)
       await db.flush()
@@ -1025,7 +1202,7 @@ class ProfileService:
       profile.os_version = os_fields["os_version"]
       profile.os_vendor = os_fields["os_vendor"]
       profile.is_active = meta.get("is_active", True)
-      profile.variable_schema = load_package_variables(package_dir)
+      profile.variable_schema = await run_blocking(load_package_variables, package_dir)
       job_script_files = await db.run_sync(
         lambda sync_session: capture_remediation_script_links(sync_session, profile.id)
       )
@@ -1041,7 +1218,8 @@ class ProfileService:
       await db.execute(delete(CheckScript).where(CheckScript.profile_id == profile.id))
       await db.execute(delete(Rule).where(Rule.profile_id == profile.id))
       await db.flush()
-    self._persist_rule_rows(db, profile, package_dir)
+    rules_meta = await run_blocking(load_profile_rules_metadata, package_dir)
+    self._persist_rule_rows(db, profile, rules_meta)
 
     # Keep the operator's choice when its file is still packaged; otherwise the packaged
     # script is active by default, so one script of each kind always runs.
@@ -1083,6 +1261,14 @@ class ProfileService:
       for rule in item.get("context", []):
         tech_name = rule.get("techName") or rule.get("tech_name")
         if not tech_name:
+          continue
+        try:
+          validate_rule_regex(str(rule["regex"]))
+        except ValueError as exc:
+          logger.warning(
+            "Import: skipping unsafe regex for %s in %s: %s",
+            tech_name, item.get("script_file"), exc,
+          )
           continue
         db.add(
           InterpreterRule(
@@ -1137,6 +1323,12 @@ class ProfileService:
     _add_side_scripts(remediation_restore_scripts, ScriptKind.REMEDIATION_RESTORE, chosen_restore)
 
     await db.flush()
+    all_scripts = (
+      await db.execute(select(CheckScript).where(CheckScript.profile_id == profile.id))
+    ).scalars().all()
+    await record_script_versions(
+      db, profile, list(all_scripts), source="resync" if replace_existing else "import"
+    )
     if job_script_files:
       await db.run_sync(
         lambda sync_session: restore_remediation_script_links(
@@ -1152,6 +1344,7 @@ class ProfileService:
         sync_session, profile, package_dir=Path(stored_path)
       )
     )
+    await self._store_rules_count(db, profile)
     await db.flush()
 
     result = await db.execute(
@@ -1187,9 +1380,10 @@ class ProfileService:
     replace_existing: bool = False,
     compliance_playbook: tuple[str, bytes] | None = None,
   ) -> Profile:
-    package_dir, temp_dir = materialize_uploaded_package(uploads)
+    package_dir, temp_dir = await run_blocking(materialize_uploaded_package, uploads)
     try:
-      package_dir, source_format = prepare_upload_package(
+      package_dir, source_format = await run_blocking(
+        prepare_upload_package,
         package_dir,
         scap_profile_id=scap_profile_id,
       )
@@ -1197,13 +1391,14 @@ class ProfileService:
 
       if compliance_playbook is not None:
         filename, content = compliance_playbook
-        ensure_compliance_playbook_declared(
+        await run_blocking(
+          ensure_compliance_playbook_declared,
           package_dir,
           filename=filename,
           content=content,
         )
       else:
-        ensure_compliance_playbook_declared(package_dir)
+        await run_blocking(ensure_compliance_playbook_declared, package_dir)
       return await self._import_package_dir(
         db,
         package_dir,
@@ -1212,7 +1407,7 @@ class ProfileService:
         replace_existing=replace_existing,
       )
     finally:
-      temp_dir.cleanup()
+      await run_blocking(temp_dir.cleanup)
 
   async def list_catalog(
     self,
@@ -1656,7 +1851,7 @@ class ProfileService:
     result = await db.execute(
       select(Job)
       .options(
-        selectinload(Job.runs).selectinload(JobRun.check_results),
+        selectinload(Job.runs),
         selectinload(Job.job_hosts),
       )
       .where(condition)
@@ -1668,8 +1863,29 @@ class ProfileService:
       return {"deleted_jobs": 0, "deleted_job_runs": 0, "deleted_check_results": 0}
 
     job_ids = [job.id for job in jobs]
-    run_ids = [run.id for job in jobs for run in job.runs]
-    check_results = sum(len(run.check_results) for job in jobs for run in job.runs)
+    run_ids = list(
+      (await db.execute(select(JobRun.id).where(JobRun.job_id.in_(job_ids)))).scalars().all()
+    )
+    check_results = 0
+    artifact_paths: list[str] = []
+    if run_ids:
+      check_results = (
+        await db.execute(
+          select(func.count()).select_from(CheckResult).where(CheckResult.job_run_id.in_(run_ids))
+        )
+      ).scalar_one()
+      artifact_paths = [
+        path
+        for path in (
+          await db.execute(
+            select(ReportArtifact.file_path).where(
+              ReportArtifact.job_run_id.in_(run_ids),
+              ReportArtifact.file_path.is_not(None),
+            )
+          )
+        ).scalars().all()
+        if path
+      ]
 
     await self._cancel_dispatchable_outbox(db, callback_kind="job_run", run_ids=run_ids)
 
@@ -1693,14 +1909,13 @@ class ProfileService:
       .values(**revoked_fk_clear(job_id=None))
     )
 
-    for job in jobs:
-      for job_run in list(job.runs):
-        for check in list(job_run.check_results):
-          await db.delete(check)
-        await db.delete(job_run)
-      for job_host in list(job.job_hosts):
-        await db.delete(job_host)
-      await db.delete(job)
+    if run_ids:
+      await db.execute(delete(CheckResult).where(CheckResult.job_run_id.in_(run_ids)))
+      await db.execute(delete(JobRun).where(JobRun.id.in_(run_ids)))
+    await db.execute(delete(Job).where(Job.id.in_(job_ids)))
+    from secaudit_core.retention import unlink_files
+
+    unlink_files(artifact_paths)
 
     await db.flush()
     return {

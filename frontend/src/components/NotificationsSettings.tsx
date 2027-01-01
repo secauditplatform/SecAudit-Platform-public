@@ -15,6 +15,7 @@ import { PasswordInput } from "./ui/PasswordInput";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 type UiChannelType = "email" | "slack" | "telegram" | "siem";
 type SiemFormat = "json" | "ecs" | "cef" | "leef";
@@ -192,12 +193,12 @@ export function NotificationsSettings() {
     [t]
   );
 
-  const channels = useQuery({ queryKey: ["notification-channels"], queryFn: api.notificationChannels });
+  const channels = useQuery({ queryKey: qk.of("notification-channels"), queryFn: api.notificationChannels });
 
   const createMutation = useMutation({
     mutationFn: api.createNotificationChannel,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["notification-channels"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("notification-channels") });
       setForm(emptyForm());
       setShowForm(false);
       setShowSmtpAdvanced(false);
@@ -210,7 +211,7 @@ export function NotificationsSettings() {
     mutationFn: ({ id, data }: { id: number; data: ReturnType<typeof buildPayload> }) =>
       api.updateNotificationChannel(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["notification-channels"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("notification-channels") });
       setEditingId(null);
       setForm(emptyForm());
       setShowForm(false);
@@ -223,7 +224,7 @@ export function NotificationsSettings() {
   const deleteMutation = useMutation({
     mutationFn: api.deleteNotificationChannel,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["notification-channels"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("notification-channels") });
       if (editingId != null) {
         setEditingId(null);
         setForm(emptyForm());

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import "./compliance-ring.css";
 import { useId } from "react";
 import { Link } from "react-router-dom";
 import type { ReportSummary } from "../api/client";

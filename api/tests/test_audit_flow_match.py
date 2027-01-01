@@ -198,6 +198,16 @@ def test_cisco_ranks_network():
     assert ranked[0]["profile_id"] == 4
 
 
+def test_snmp_sysdescr_cisco_is_network_fingerprint():
+    fp = fingerprint_from_facts(
+        platform=None,
+        snmp_sysdescr="Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.2(2)E",
+    )
+    assert fp["platform"] == "network"
+    assert fp["family"] == "cisco"
+    assert fp["source"] == "snmp"
+
+
 def test_unknown_host_has_no_match():
     fp = fingerprint_from_facts(platform=None, services="80/http nginx", open_ports=[80])
     ranked = rank_profiles(fp, PROFILES)
@@ -295,7 +305,7 @@ def test_authenticated_ubuntu_is_auto_selected():
     assert decision["skip_reason"] is None
 
 
-def test_nmap_only_match_needs_confirmation():
+def test_ubuntu_without_a_release_is_not_assigned_one():
     fp = fingerprint_from_facts(
         platform=None,
         nmap_os=None,
@@ -303,10 +313,14 @@ def test_nmap_only_match_needs_confirmation():
         open_ports=[22],
     )
     assert fp["source"] == "nmap"
+    assert fp["family"] == "ubuntu"
+    assert not fp.get("os_version")
     decision = decide_profile(fp, PROFILES, authenticated=True)
-    assert decision["profile_id"] in {1, 5}
+    assert decision["profile_id"] is None
     assert decision["auto_select"] is False
-    assert decision["skip_reason"] == "low_confidence"
+    assert decision["skip_reason"] == "version_unknown"
+    nearest = {hint["detail"] for hint in decision["hints"] if hint["code"] == "nearest"}
+    assert nearest == {"Ubuntu 22", "Ubuntu 24"}
 
 
 def test_pretty_fingerprint_uses_os_release_name():

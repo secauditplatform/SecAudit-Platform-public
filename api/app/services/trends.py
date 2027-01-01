@@ -248,7 +248,7 @@ async def fetch_compliance_timeline(
             JobRun.finished_at >= start,
             JobRun.finished_at <= end,
         )
-        .order_by(JobRun.finished_at.asc())
+        .order_by(JobRun.finished_at.desc())
         .limit(limit)
     )
     if job_id is not None:
@@ -261,6 +261,7 @@ async def fetch_compliance_timeline(
 
     result = await db.execute(stmt)
     runs = list(result.scalars().all())
+    runs.reverse()
     if not runs:
         return []
 
@@ -688,13 +689,14 @@ async def fetch_compliance_ops_overview(
             JobRun.finished_at >= start,
             JobRun.finished_at <= end,
         )
-        .order_by(JobRun.finished_at.asc())
+        .order_by(JobRun.finished_at.desc())
         .limit(2000)
     )
     if user is not None:
         completed_stmt = apply_job_scope(completed_stmt, user)
         completed_stmt = apply_owner_scope(completed_stmt, Job.owner_sub, user)
     completed_runs = list((await db.execute(completed_stmt)).scalars().unique().all())
+    completed_runs.reverse()
 
     period_stmt = (
         select(JobRun)

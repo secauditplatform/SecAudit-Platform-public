@@ -6,14 +6,19 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 
+from app.models import CredentialType
 from app.services.host_credentials import link_host_credential, replace_host_credentials
 
 
 @pytest.mark.asyncio
 async def test_replace_host_credentials_sets_primary_and_links(monkeypatch):
     host = SimpleNamespace(id=1, credential_id=None, credential_links=[])
-    cred_password = SimpleNamespace(id=10, owner_sub="local:alice")
-    cred_key = SimpleNamespace(id=11, owner_sub="local:alice")
+    cred_password = SimpleNamespace(
+        id=10, owner_sub="local:alice", credential_type=CredentialType.SSH_PASSWORD
+    )
+    cred_key = SimpleNamespace(
+        id=11, owner_sub="local:alice", credential_type=CredentialType.SSH_KEY
+    )
 
     async def _get(model, pk):
         return {10: cred_password, 11: cred_key}.get(pk)
@@ -42,7 +47,9 @@ async def test_replace_host_credentials_sets_primary_and_links(monkeypatch):
 async def test_link_host_credential_appends_without_duplicates(monkeypatch):
     link = SimpleNamespace(credential_id=10, sort_order=0)
     host = SimpleNamespace(id=1, credential_id=10, credential_links=[link])
-    cred_key = SimpleNamespace(id=11, owner_sub="local:alice")
+    cred_key = SimpleNamespace(
+        id=11, owner_sub="local:alice", credential_type=CredentialType.SSH_KEY
+    )
 
     monkeypatch.setattr(
         "app.services.host_credentials.assert_credential_attachable",
@@ -53,7 +60,9 @@ async def test_link_host_credential_appends_without_duplicates(monkeypatch):
         if pk == 11:
             return cred_key
         if pk == 10:
-            return SimpleNamespace(id=10, owner_sub="local:alice")
+            return SimpleNamespace(
+                id=10, owner_sub="local:alice", credential_type=CredentialType.SSH_PASSWORD
+            )
         return None
 
     db = AsyncMock()

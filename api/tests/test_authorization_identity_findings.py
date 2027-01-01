@@ -45,6 +45,7 @@ def _result(rows):
                 {"all": lambda self: rows},
             )(),
             "scalar_one_or_none": lambda self: rows[0] if rows else None,
+            "scalar_one": lambda self: 0,
         },
     )()
 
@@ -54,6 +55,7 @@ def _scan(owner: str) -> InventoryScan:
         id=7,
         target="10.0.0.1",
         status=JobStatus.RUNNING,
+        method="nmap",
         hosts_found=0,
         hosts_created=0,
         owner_sub=owner,
@@ -64,7 +66,7 @@ def _scan(owner: str) -> InventoryScan:
 
 
 @pytest.mark.asyncio
-async def test_inventory_list_scopes_engineer_but_not_operator():
+async def test_inventory_list_does_not_scope_by_owner():
     sql: list[str] = []
     db = AsyncMock()
 
@@ -75,30 +77,28 @@ async def test_inventory_list_scopes_engineer_but_not_operator():
     db.execute = execute
     await inventory.list_inventory_scans(db=db, user=_user(UserRole.OPERATOR))
     await inventory.list_inventory_scans(db=db, user=_user(UserRole.OPERATOR, "operator"))
-    assert "inventory_scans.owner_sub" in sql[0]
-    assert "inventory_scans.owner_sub =" not in sql[1]
+    assert all("inventory_scans.owner_sub =" not in fragment for fragment in sql)
 
 
 @pytest.mark.asyncio
-async def test_inventory_get_hides_cross_owner_and_allows_operator(monkeypatch):
+async def test_inventory_get_allows_cross_owner_for_operator(monkeypatch):
     scan = _scan("local:bob")
     monkeypatch.setattr(inventory, "get_scan_detail", AsyncMock(return_value=scan))
-    with pytest.raises(HTTPException) as exc:
-        await inventory.get_inventory_scan(7, db=AsyncMock(), user=_user(UserRole.OPERATOR))
-    assert exc.value.status_code == 404
-    result = await inventory.get_inventory_scan(
-        7, db=AsyncMock(), user=_user(UserRole.OPERATOR, "operator")
-    )
-    assert result.id == 7
+    for user in (_user(UserRole.OPERATOR), _user(UserRole.OPERATOR, "operator")):
+        result = await inventory.get_inventory_scan(7, db=AsyncMock(), user=user)
+        assert result.id == 7
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["stop", "delete"])
-async def test_inventory_mutations_hide_cross_owner_and_allow_operator(monkeypatch, operation):
+async def test_inventory_mutations_allow_cross_owner_for_operator(monkeypatch, operation):
     scan = _scan("local:bob")
     db = AsyncMock()
     db.get.return_value = scan
     db.refresh = AsyncMock()
+    async def _no_audit(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(inventory, "log_audit_event", _no_audit)
     monkeypatch.setattr(inventory, "request_scan_cancel", lambda *_args: None)
     monkeypatch.setattr(
         inventory,
@@ -110,16 +110,12 @@ async def test_inventory_mutations_hide_cross_owner_and_allow_operator(monkeypat
         if operation == "stop"
         else inventory.delete_inventory_scan
     )
-    with pytest.raises(HTTPException) as exc:
-        await function(7, db=db, user=_user(UserRole.OPERATOR))
-    assert exc.value.status_code == 404
-
     scan.status = JobStatus.RUNNING
-    await function(7, db=db, user=_user(UserRole.OPERATOR, "operator"))
+    await function(7, db=db, user=_user(UserRole.OPERATOR))
 
 
 @pytest.mark.asyncio
-async def test_playbook_run_rejects_cross_owner_host_before_creating_job():
+async def test_playbook_run_allows_cross_owner_host(monkeypatch):
     host = type(
         "Host",
         (),
@@ -130,17 +126,37 @@ async def test_playbook_run_rejects_cross_owner_host_before_creating_job():
             "owner_sub": "local:bob",
         },
     )()
+    added: list[object] = []
     db = AsyncMock()
     db.get.return_value = host
-    with pytest.raises(HTTPException) as exc:
-        await PlaybookService().run_playbook(
-            db,
-            _user(UserRole.OPERATOR),
-            Playbook(id=3, name="PB", content="---", is_active=True),
-            [9],
-        )
-    assert exc.value.status_code == 404
-    db.add.assert_not_called()
+    db.add = added.append
+
+    async def flush():
+        for item in added:
+            if isinstance(item, Job):
+                item.id = 11
+            elif isinstance(item, JobRun):
+                item.id = 12
+
+    db.flush = flush
+    db.refresh = AsyncMock()
+    monkeypatch.setattr(
+        "app.services.playbooks.enqueue_run_dispatch",
+        AsyncMock(return_value=type("Outbox", (), {"id": 1})()),
+    )
+
+    async def dispatch(_db, *, outbox_id, pending_entity):
+        pending_entity.status = JobStatus.RUNNING
+
+    monkeypatch.setattr("app.services.playbooks.commit_and_try_dispatch", dispatch)
+    run = await PlaybookService().run_playbook(
+        db,
+        _user(UserRole.OPERATOR),
+        Playbook(id=3, name="PB", content="---", is_active=True),
+        [9],
+    )
+    assert run.id == 12
+    assert any(isinstance(item, Job) for item in added)
 
 
 @pytest.mark.asyncio
@@ -192,7 +208,7 @@ async def test_playbook_run_assigns_job_owner_and_allows_operator(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_playbook_run_list_scopes_engineer_but_not_operator():
+async def test_playbook_run_list_does_not_scope_by_owner():
     sql: list[str] = []
     db = AsyncMock()
 
@@ -204,12 +220,11 @@ async def test_playbook_run_list_scopes_engineer_but_not_operator():
     service = PlaybookService()
     await service.list_playbook_runs(db, _user(UserRole.OPERATOR))
     await service.list_playbook_runs(db, _user(UserRole.OPERATOR, "operator"))
-    assert "jobs.owner_sub" in sql[0]
-    assert "jobs.owner_sub =" not in sql[1]
+    assert all("jobs.owner_sub =" not in fragment for fragment in sql)
 
 
 @pytest.mark.asyncio
-async def test_playbook_run_detail_hides_cross_owner_and_allows_operator():
+async def test_playbook_run_detail_allows_cross_owner_for_operator():
     job = Job(id=2, name="PB run", playbook_id=3, owner_sub="local:bob")
     job.job_hosts = []
     run = JobRun(
@@ -228,13 +243,9 @@ async def test_playbook_run_detail_hides_cross_owner_and_allows_operator():
     db.get = get
     db.execute.return_value = _result([run])
     service = PlaybookService()
-    with pytest.raises(HTTPException) as exc:
-        await service.get_playbook_run(db, _user(UserRole.OPERATOR), 4)
-    assert exc.value.status_code == 404
-    detail = await service.get_playbook_run(
-        db, _user(UserRole.OPERATOR, "operator"), 4
-    )
-    assert detail["id"] == 4
+    for user in (_user(UserRole.OPERATOR), _user(UserRole.OPERATOR, "operator")):
+        detail = await service.get_playbook_run(db, user, 4)
+        assert detail["id"] == 4
 
 
 def _schedule() -> ScheduledReport:
@@ -252,7 +263,7 @@ def _schedule() -> ScheduledReport:
 
 
 @pytest.mark.asyncio
-async def test_scheduled_report_list_scopes_by_parent_job_owner():
+async def test_scheduled_report_list_does_not_scope_by_owner():
     sql: list[str] = []
     db = AsyncMock()
 
@@ -262,13 +273,12 @@ async def test_scheduled_report_list_scopes_by_parent_job_owner():
 
     db.execute = execute
     await scheduled_reports.list_scheduled_reports(
-        db=db, user=_user(UserRole.OPERATOR)
+        db=db, user=_user(UserRole.OPERATOR), offset=0, limit=50
     )
     await scheduled_reports.list_scheduled_reports(
-        db=db, user=_user(UserRole.OPERATOR, "operator")
+        db=db, user=_user(UserRole.OPERATOR, "operator"), offset=0, limit=50
     )
-    assert "jobs.owner_sub" in sql[0]
-    assert "jobs.owner_sub =" not in sql[1]
+    assert all("jobs.owner_sub =" not in fragment for fragment in sql)
 
 
 @pytest.mark.asyncio
@@ -390,7 +400,7 @@ def _waiver(owner: str) -> ComplianceWaiver:
 
 
 @pytest.mark.asyncio
-async def test_waiver_list_scopes_engineer_but_not_operator():
+async def test_waiver_list_does_not_scope_by_owner():
     sql: list[str] = []
     db = AsyncMock()
 
@@ -401,46 +411,39 @@ async def test_waiver_list_scopes_engineer_but_not_operator():
     db.execute = execute
     await list_waivers(db, _user(UserRole.OPERATOR))
     await list_waivers(db, _user(UserRole.OPERATOR, "operator"))
-    assert "compliance_waivers.owner_sub" in sql[0]
-    assert "compliance_waivers.owner_sub =" not in sql[1]
+    assert all("compliance_waivers.owner_sub =" not in fragment for fragment in sql)
 
 
 @pytest.mark.asyncio
-async def test_waiver_get_hides_cross_owner_and_allows_operator():
+async def test_waiver_get_allows_cross_owner_for_operator():
     db = AsyncMock()
     db.get.return_value = _waiver("local:bob")
-    with pytest.raises(HTTPException) as exc:
-        await waivers.get_compliance_waiver(
-            6, db=db, user=_user(UserRole.OPERATOR)
-        )
-    assert exc.value.status_code == 404
-    result = await waivers.get_compliance_waiver(
-        6, db=db, user=_user(UserRole.OPERATOR, "operator")
-    )
-    assert result.id == 6
+    for user in (_user(UserRole.OPERATOR), _user(UserRole.OPERATOR, "operator")):
+        result = await waivers.get_compliance_waiver(6, db=db, user=user)
+        assert result.id == 6
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["update", "delete"])
-async def test_waiver_engineer_mutations_hide_cross_owner(operation):
+async def test_waiver_mutations_allow_cross_owner_for_operator(monkeypatch, operation):
     db = AsyncMock()
     db.get.return_value = _waiver("local:bob")
+    db.refresh = AsyncMock()
+    monkeypatch.setattr(waivers, "log_audit_event", AsyncMock())
     request = type("Request", (), {"headers": {}, "client": None})()
     if operation == "update":
-        call = waivers.update_compliance_waiver(
+        result = await waivers.update_compliance_waiver(
             6,
             waivers.ComplianceWaiverUpdate(reason="new reason"),
             request,
             db=db,
             user=_user(UserRole.OPERATOR),
         )
+        assert result.reason == "new reason"
     else:
-        call = waivers.delete_compliance_waiver(
+        await waivers.delete_compliance_waiver(
             6, request, db=db, user=_user(UserRole.OPERATOR)
         )
-    with pytest.raises(HTTPException) as exc:
-        await call
-    assert exc.value.status_code == 404
 
 
 @pytest.mark.asyncio

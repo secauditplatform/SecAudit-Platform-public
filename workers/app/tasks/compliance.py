@@ -1,4 +1,4 @@
-import json
+import hashlib
 import logging
 import re
 import tempfile
@@ -7,8 +7,8 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from sqlalchemy import create_engine, func, or_, select, update
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import and_, create_engine, func, or_, select, update
+from sqlalchemy.orm import Session, sessionmaker, aliased
 
 from app.celery_app import celery_app, settings
 from secaudit_core.beat_lock import acquire_beat_lock, release_beat_lock
@@ -18,7 +18,7 @@ from secaudit_core.package_paths import resolve_script_under_package
 from secaudit_core.transient import is_transient_error, reraise_if_transient
 from secaudit_core.host_credentials import linked_credentials
 from secaudit_core.hosts import load_active_hosts, resolve_job_targets
-from secaudit_core.interpreter import apply_interpreter_rules
+from secaudit_core.interpreter import InterpreterTimeoutError, apply_interpreter_rules
 from secaudit_core.script_selection import select_active_scripts
 from secaudit_core.script_subset import materialize_subset_script, normalize_allowed_ids
 from secaudit_core.profile_packages import rule_identity_keys
@@ -29,7 +29,7 @@ from secaudit_core.oscap import (
     resolve_scap_content_files,
     resolve_scap_profile_id,
 )
-from secaudit_core.tracing import set_current_span_attributes, start_span
+from secaudit_core.tracing import set_current_span_attributes
 from secaudit_core.evidence_profile import profile_snapshot_from_profile
 from secaudit_core.profile_variables import build_tailoring_xml, resolve_profile_variables, variable_env_for
 from secaudit_core.models import (
@@ -165,20 +165,52 @@ def _emit_compliance_regression_if_needed(
     counts = counts or {}
     regressed, detail = False, None
     if job.baseline_run_id:
-        baseline_checks = list(
-            db.execute(
-                select(CheckResult).where(CheckResult.job_run_id == job.baseline_run_id)
-            ).scalars()
-        )
-        current_checks = list(
-            db.execute(select(CheckResult).where(CheckResult.job_run_id == job_run_id)).scalars()
-        )
-        regressed, detail = detect_compliance_regression(
-            baseline_checks,
-            current_checks,
-            baseline_run_id=job.baseline_run_id,
-            current_run_id=job_run_id,
-        )
+        # Regressions and summary counts are computed in the database (R&D 3.3.3):
+        # loading both runs into Python does not scale to millions of results.
+        baseline = aliased(CheckResult)
+        new_fails = db.scalar(
+            select(func.count())
+            .select_from(CheckResult)
+            .join(
+                baseline,
+                and_(
+                    baseline.job_run_id == job.baseline_run_id,
+                    baseline.host_id == CheckResult.host_id,
+                    baseline.rule_tech_name == CheckResult.rule_tech_name,
+                ),
+            )
+            .where(
+                CheckResult.job_run_id == job_run_id,
+                baseline.status == CheckStatus.PASS,
+                CheckResult.status.in_([CheckStatus.FAIL, CheckStatus.ERROR]),
+            )
+        ) or 0
+        def _run_counts(run_id: int) -> dict[str, int]:
+            rows = db.execute(
+                select(CheckResult.status, func.count())
+                .where(CheckResult.job_run_id == run_id)
+                .group_by(CheckResult.status)
+            ).all()
+            counts = {row[0].value if hasattr(row[0], "value") else str(row[0]): int(row[1]) for row in rows}
+            return counts
+        def _pct(counts: dict[str, int]) -> float:
+            passed = counts.get(CheckStatus.PASS.value, 0)
+            failed = counts.get(CheckStatus.FAIL.value, 0)
+            errors = counts.get(CheckStatus.ERROR.value, 0)
+            applicable = passed + failed + errors
+            return round((passed / applicable) * 100, 2) if applicable else 0.0
+        base_counts = _run_counts(job.baseline_run_id)
+        cur_counts = _run_counts(job_run_id)
+        baseline_pct = _pct(base_counts)
+        current_pct = _pct(cur_counts)
+        pct_dropped = current_pct < baseline_pct
+        regressed = bool(new_fails) or pct_dropped
+        parts = []
+        if new_fails:
+            parts.append(f"{new_fails} new FAIL/ERROR vs baseline PASS")
+        if pct_dropped:
+            parts.append(f"compliance {baseline_pct:.1f}% → {current_pct:.1f}%")
+        detail = "; ".join(parts) or None
     if regressed:
         enqueue_run_notification(
             broker_url=settings.celery_broker_url,
@@ -281,6 +313,26 @@ def _filter_rule_results(items: list[dict], allowed: set[str] | None) -> list[di
     ]
 
 
+def _audit_script_hashes(db: Session, profile: Profile) -> dict[str, str]:
+    """sha256 of every audit script file at capture time; unreadable files are omitted."""
+    if not profile.package_path:
+        return {}
+    hashes: dict[str, str] = {}
+    scripts = db.execute(
+        select(CheckScript).where(
+            CheckScript.profile_id == profile.id,
+            CheckScript.script_kind == ScriptKind.AUDIT,
+        )
+    ).scalars().all()
+    for script in scripts:
+        try:
+            path = resolve_script_under_package(Path(profile.package_path), script.script_file)
+            hashes[script.script_file] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except (OSError, ValueError, FileNotFoundError):
+            continue
+    return hashes
+
+
 def _remember_profile_snapshot(
     db: Session, job: Job, job_run: JobRun
 ) -> ProfileVersion | None:
@@ -299,6 +351,7 @@ def _remember_profile_snapshot(
     snapshot = profile_snapshot_from_profile(
         profile, version, all_rule_tech_names=rule_names
     )
+    snapshot["script_hashes"] = _audit_script_hashes(db, profile)
     db.execute(
         update(JobRun)
         .where(JobRun.id == job_run.id, JobRun.profile_snapshot.is_(None))
@@ -684,6 +737,13 @@ def _execute_check(
         script_override = run_script_path.read_text(encoding="utf-8", errors="replace")
 
     publish_job_log(job_run_id, f"[{host.name}] Running {execution_type.value}: {script_path.name}")
+    encoding_hint = "utf-8"
+    if package_dir is not None:
+        try:
+            from secaudit_core.profile_packages import package_encoding_hint
+            encoding_hint = package_encoding_hint(package_dir) or "utf-8"
+        except OSError:
+            pass
     known_hosts_entry = _host_known_hosts_entry(host)
     use_package = bool(
         package_dir
@@ -712,6 +772,7 @@ def _execute_check(
             username=username,
             known_hosts_entry=known_hosts_entry,
             has_config_file=has_config_file,
+            encoding=encoding_hint,
         )
 
     try:
@@ -800,11 +861,9 @@ def _publish_compliance_helpers() -> None:
 
 _publish_compliance_helpers()
 from app.tasks.compliance_jobs import (  # noqa: E402
-    _network_compliance_for_host,
     _run_network_compliance_job,
     _run_playbook_job,
     _run_profile_job,
-    _run_scap_profile_job,
 )
 
 
@@ -1080,6 +1139,21 @@ def finalize_compliance_job_error(job_run_id: int, *args) -> dict:
     # Celery may pass (request, exc, traceback) either before or after bound args.
     exc = next((item for item in args if isinstance(item, BaseException)), None)
     message = str(exc) if exc is not None else "Compliance shard failed"
+    # Degradation handling (R&D 3.3.6): sibling shards keep writing results while
+    # this callback fires. Wait for every shard task to reach a terminal state
+    # before transitioning, so late results do not land in a finished run.
+    try:
+        with SessionLocal() as wait_db:
+            run = wait_db.get(JobRun, job_run_id)
+            shard_ids = [s for s in (run.celery_task_id or "").split(",") if s] if run else []
+        deadline = time.monotonic() + 900
+        while shard_ids and time.monotonic() < deadline:
+            pending = [i for i in shard_ids if celery_app.AsyncResult(i).state in ("PENDING", "STARTED", "RETRY")]
+            if not pending:
+                break
+            time.sleep(5)
+    except Exception:
+        logger.warning("Shard wait failed for run %s", job_run_id, exc_info=True)
     with SessionLocal() as db:
         if _is_run_cancelled(db, job_run_id):
             transition_running_run(db, JobRun, job_run_id, JobStatus.CANCELLED)
@@ -1087,8 +1161,8 @@ def finalize_compliance_job_error(job_run_id: int, *args) -> dict:
             return {"job_run_id": job_run_id, "status": JobStatus.CANCELLED.value}
         job_run = db.get(JobRun, job_run_id)
         job = apply_run_profile(db, db.get(Job, job_run.job_id), job_run) if job_run else None
-        publish_job_log(job_run_id, f"Job failed: {message}", level="error")
-        transition_running_run(db, JobRun, job_run_id, JobStatus.FAILED, error_message=message[:2000])
+        publish_job_log(job_run_id, f"Job failed (degraded): {message}", level="error")
+        transition_running_run(db, JobRun, job_run_id, JobStatus.FAILED, error_message=("[degraded] " + message)[:2000])
         if job_run and job:
             job_run = db.get(JobRun, job_run_id)
             emit_run_notification(

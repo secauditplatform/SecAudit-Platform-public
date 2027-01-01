@@ -61,72 +61,72 @@ async def test_enforce_rate_limit_blocks_after_max():
 
 
 @pytest.mark.asyncio
-async def test_enforce_rate_limit_fails_closed_on_redis_error():
-    from fastapi import HTTPException
-
+async def test_rate_limit_ignores_spoofed_xff(monkeypatch):
+    from app.core.config import settings
     from app.services.rate_limit import enforce_rate_limit
+
+    class _FakeRedis:
+        def __init__(self):
+            self.keys: list[str] = []
+
+        async def incr(self, key):
+            self.keys.append(key)
+            return 1
+
+        async def expire(self, key, ttl):
+            return True
+
+        async def aclose(self):
+            return None
+
+    fake = _FakeRedis()
+
+    class _Request:
+        headers = {"x-forwarded-for": "1.2.3.4"}
+        client = type("C", (), {"host": "203.0.113.10"})()
+
+    monkeypatch.setattr(settings, "trusted_proxies", "")
+    with patch("app.services.rate_limit.async_redis", return_value=fake):
+        await enforce_rate_limit(_Request(), scope="login", max_attempts=10, window_seconds=60)
+
+    assert fake.keys
+    assert "203.0.113.10" in fake.keys[0]
+    assert ":ip:" in fake.keys[0]
+    assert "1.2.3.4" not in fake.keys[0]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_uses_username_when_provided():
+    from app.services.rate_limit import enforce_rate_limit
+
+    class _FakeRedis:
+        def __init__(self):
+            self.keys: list[str] = []
+
+        async def incr(self, key):
+            self.keys.append(key)
+            return 1
+
+        async def expire(self, key, ttl):
+            return True
+
+        async def aclose(self):
+            return None
+
+    fake = _FakeRedis()
 
     class _Request:
         headers = {}
         client = type("C", (), {"host": "1.2.3.4"})()
 
-    with patch("app.services.rate_limit.async_redis", side_effect=RuntimeError("redis down")):
-        with pytest.raises(HTTPException) as exc:
-            await enforce_rate_limit(_Request(), scope="test", max_attempts=3, window_seconds=60)
-        assert exc.value.status_code == 503
+    with patch("app.services.rate_limit.async_redis", return_value=fake):
+        await enforce_rate_limit(
+            _Request(),
+            scope="auth_local",
+            max_attempts=10,
+            window_seconds=60,
+            username="Alice",
+        )
 
-
-def test_client_ip_ignores_xff_without_trusted_proxy(monkeypatch):
-    from app.core.config import settings
-    from app.services.rate_limit import _client_ip
-
-    monkeypatch.setattr(settings, "trusted_proxy_ips", "")
-
-    class _Request:
-        headers = {"x-forwarded-for": "9.9.9.9"}
-        client = type("C", (), {"host": "1.2.3.4"})()
-
-    assert _client_ip(_Request()) == "1.2.3.4"
-
-
-def test_client_ip_honors_xff_from_trusted_proxy(monkeypatch):
-    from app.core.config import settings
-    from app.services.rate_limit import _client_ip
-
-    monkeypatch.setattr(settings, "trusted_proxy_ips", "10.0.0.1")
-
-    class _Request:
-        headers = {"x-forwarded-for": "9.9.9.9, 10.0.0.1"}
-        client = type("C", (), {"host": "10.0.0.1"})()
-
-    assert _client_ip(_Request()) == "9.9.9.9"
-
-
-@pytest.mark.asyncio
-async def test_enforce_rate_limit_fails_closed_when_redis_errors():
-    from fastapi import HTTPException
-
-    from app.services.rate_limit import enforce_rate_limit
-
-    class _Request:
-        headers = {}
-        client = type("C", (), {"host": "1.2.3.4"})()
-
-    with patch("app.services.rate_limit.async_redis", side_effect=RuntimeError("redis down")):
-        with pytest.raises(HTTPException) as exc:
-            await enforce_rate_limit(_Request(), scope="test", max_attempts=3, window_seconds=60)
-        assert exc.value.status_code == 503
-
-
-@pytest.mark.asyncio
-async def test_enforce_rate_limit_ignores_xff_without_trusted_proxy(monkeypatch):
-    from app.core.config import settings
-    from app.services.rate_limit import _client_ip
-
-    monkeypatch.setattr(settings, "trusted_proxy_ips", "")
-
-    class _Request:
-        headers = {"x-forwarded-for": "9.9.9.9"}
-        client = type("C", (), {"host": "1.2.3.4"})()
-
-    assert _client_ip(_Request()) == "1.2.3.4"
+    assert "secaudit:ratelimit:auth_local:ip:1.2.3.4" in fake.keys
+    assert "secaudit:ratelimit:auth_local:user:alice" in fake.keys

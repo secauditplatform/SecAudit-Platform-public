@@ -1,9 +1,19 @@
 """Shared host resolution for compliance and remediation jobs."""
 
-from sqlalchemy import distinct, select
+from sqlalchemy import and_, distinct, or_, select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from secaudit_core.models import Host, HostCredentialLink, HostTag, HostTagLink, JobHost, RemediationJobHost
+
+POWERED_OFF = "powered_off"
+
+
+def host_is_runnable():
+    """Active hosts that a hypervisor has not marked powered off."""
+    return and_(
+        Host.is_active.is_(True),
+        or_(Host.power_state.is_(None), Host.power_state != POWERED_OFF),
+    )
 
 
 def resolve_job_host_ids(db: Session, job_id: int) -> list[int]:
@@ -35,7 +45,7 @@ def resolve_filter_host_ids(
             return []
         stmt = stmt.where(Host.owner_sub == owner_sub)
     if dynamic_filter.get("active_only", True):
-        stmt = stmt.where(Host.is_active.is_(True))
+        stmt = stmt.where(host_is_runnable())
     search = (dynamic_filter.get("search") or "").strip()
     if search:
         q = f"%{search}%"
@@ -112,6 +122,6 @@ def load_active_hosts(db: Session, host_ids: list[int]) -> list[Host]:
             joinedload(Host.credential),
             selectinload(Host.credential_links).joinedload(HostCredentialLink.credential),
         )
-        .where(Host.is_active.is_(True), Host.id.in_(host_ids))
+        .where(host_is_runnable(), Host.id.in_(host_ids))
     )
     return list(db.execute(query).scalars().unique().all())

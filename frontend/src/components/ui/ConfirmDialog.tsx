@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "../../i18n/I18nProvider";
+import { useDialogA11y } from "../../hooks/useDialogA11y";
 import { Button } from "./Button";
 
 export type ConfirmVariant = "default" | "warning" | "danger";
@@ -91,6 +92,8 @@ function ConfirmDialogView({
 }) {
   const { t } = useTranslation();
   const variant = request.variant ?? "default";
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogA11y(true, () => onClose(false), dialogRef);
 
   return (
     <div
@@ -99,10 +102,12 @@ function ConfirmDialogView({
       onClick={() => onClose(false)}
     >
       <div
+        ref={dialogRef}
         className="pf-login-shell pf-confirm-shell"
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="pf-login-brand">
@@ -152,6 +157,8 @@ function ConfirmChoicesDialogView({
 }) {
   const { t } = useTranslation();
   const variant = request.variant ?? "default";
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogA11y(true, () => onClose(null), dialogRef);
   const [checked, setChecked] = useState<Record<string, boolean>>(() =>
     Object.fromEntries(
       request.choices.map((choice) => [choice.id, Boolean(choice.defaultChecked)])
@@ -179,10 +186,12 @@ function ConfirmChoicesDialogView({
       onClick={() => onClose(null)}
     >
       <div
+        ref={dialogRef}
         className="pf-login-shell pf-confirm-shell"
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-choices-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="pf-login-brand">
@@ -259,6 +268,8 @@ function PromptDialogView({
   const { t } = useTranslation();
   const fieldId = useId();
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogA11y(true, () => onClose(null), dialogRef);
   const [value, setValue] = useState(request.defaultValue ?? "");
   const required = request.required !== false;
   const trimmed = value.trim();
@@ -281,10 +292,12 @@ function PromptDialogView({
       onClick={() => onClose(null)}
     >
       <div
+        ref={dialogRef}
         className="pf-login-shell pf-confirm-shell"
         role="dialog"
         aria-modal="true"
         aria-labelledby="prompt-dialog-title"
+        tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
         <header className="pf-login-brand">

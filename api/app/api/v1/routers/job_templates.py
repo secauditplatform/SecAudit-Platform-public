@@ -294,7 +294,14 @@ async def apply_job_template(
 
     job = Job(
         **job_payload.model_dump(
-            exclude={"host_ids", "webhook_url", "webhook_enabled", "webhook_events", "network_check_mode"}
+            exclude={
+                "host_ids",
+                "profile_ids",
+                "webhook_url",
+                "webhook_enabled",
+                "webhook_events",
+                "network_check_mode",
+            }
         ),
         network_check_mode=network_check_mode,
     )

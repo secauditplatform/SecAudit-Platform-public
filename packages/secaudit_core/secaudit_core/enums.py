@@ -17,6 +17,7 @@ class AssetIdentityKind(str, enum.Enum):
     SNMP_SERIAL = "snmp_serial"
     MACHINE_ID = "machine_id"
     MAC = "mac"
+    EXTERNAL_ID = "external_id"
 
 
 class ExecutionType(str, enum.Enum):

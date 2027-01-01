@@ -10,6 +10,7 @@ import { Spinner } from "./ui/Spinner";
 import { useConfirm } from "./ui/ConfirmDialog";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 
 const STATUS_VARIANT: Record<string, "neutral" | "info" | "success"> = {
   open: "neutral",
@@ -31,19 +32,33 @@ export function FindingCampaignsPanel({ canOperate }: { canOperate: boolean }) {
   const [newEnvironment, setNewEnvironment] = useState("");
   const [newTags, setNewTags] = useState("");
 
-  const campaigns = useQuery({
-    queryKey: ["finding-campaigns"],
-    queryFn: api.findingCampaigns,
+  const [campaignsLimit, setCampaignsLimit] = useState(50);
+  const campaignsQuery = useQuery({
+    queryKey: qk.of("finding-campaigns", campaignsLimit),
+    queryFn: async () => {
+      const items: FindingCampaign[] = [];
+      let offset = 0;
+      let total = 0;
+      while (items.length < campaignsLimit) {
+        const page = await api.findingCampaignsPage(offset, Math.min(200, campaignsLimit - items.length));
+        items.push(...page.items);
+        total = page.total;
+        offset += page.items.length;
+        if (page.items.length === 0 || offset >= page.total) break;
+      }
+      return { items, total, offset: 0, limit: campaignsLimit };
+    },
   });
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
+  const campaigns = { ...campaignsQuery, data: campaignsQuery.data?.items };
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
   const newProfileRules = useQuery({
-    queryKey: ["profile-rules", newProfileId],
+    queryKey: qk.of("profile-rules", newProfileId),
     queryFn: () => api.getProfileRules(newProfileId as number),
     enabled: newProfileId !== "",
   });
 
   const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ["finding-campaigns"] });
+    queryClient.invalidateQueries({ queryKey: qk.of("finding-campaigns") });
 
   const createMutation = useMutation({
     mutationFn: () =>
@@ -323,6 +338,11 @@ export function FindingCampaignsPanel({ canOperate }: { canOperate: boolean }) {
           ))}
         </div>
       )}
+      {(campaignsQuery.data?.total ?? 0) > items.length ? (
+        <Button variant="link" className="pf-btn--sm" type="button" onClick={() => setCampaignsLimit((value) => value + 50)}>
+          {t("jobs.showMoreRows", { count: (campaignsQuery.data?.total ?? 0) - items.length })}
+        </Button>
+      ) : null}
     </div>
   );
 }

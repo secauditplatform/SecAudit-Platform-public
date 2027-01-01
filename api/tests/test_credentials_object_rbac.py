@@ -44,7 +44,7 @@ async def test_assert_credential_visible_allows_shared_via_host():
 
 
 @pytest.mark.asyncio
-async def test_assert_credential_visible_denies_foreign_credential():
+async def test_assert_credential_visible_allows_foreign_credential_when_scope_disabled():
     credential = Credential(
         id=3,
         name="foreign",
@@ -59,17 +59,16 @@ async def test_assert_credential_visible_denies_foreign_credential():
         return_value=type("R", (), {"scalar_one_or_none": lambda self: None})()
     )
 
-    with pytest.raises(HTTPException) as exc:
-        await object_rbac_service.assert_credential_visible(
-            fake_db,
-            AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value]),
-            3,
-        )
-    assert exc.value.status_code == 404
+    result = await object_rbac_service.assert_credential_visible(
+        fake_db,
+        AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value]),
+        3,
+    )
+    assert result.id == 3
 
 
 @pytest.mark.asyncio
-async def test_list_credentials_applies_shared_scope_for_engineer(monkeypatch):
+async def test_list_credentials_does_not_apply_engineer_scope(monkeypatch):
     fake_db = AsyncMock()
     captured: dict[str, str] = {}
 
@@ -85,14 +84,17 @@ async def test_list_credentials_applies_shared_scope_for_engineer(monkeypatch):
         db=fake_db,
         user=AuthUser(sub="local:eng1", username="eng1", roles=[UserRole.OPERATOR.value]),
     )
-    assert "credentials.owner_sub" in captured["sql"]
-    assert "hosts.credential_id" in captured["sql"]
+    assert "credentials.owner_sub =" not in captured["sql"]
+    assert "hosts.credential_id" not in captured["sql"]
     assert "is_ephemeral" in captured["sql"]
 
 
 @pytest.mark.asyncio
-async def test_update_host_rejects_foreign_credential_attach(monkeypatch):
+async def test_update_host_allows_foreign_credential_attach_when_scope_disabled(monkeypatch):
+    from datetime import UTC, datetime
+
     monkeypatch.setattr(hosts, "log_audit_event", AsyncMock())
+    monkeypatch.setattr(hosts, "replace_host_credentials", AsyncMock())
 
     host = Host(
         id=1,
@@ -101,6 +103,7 @@ async def test_update_host_rejects_foreign_credential_attach(monkeypatch):
         port=22,
         is_active=True,
         owner_sub="local:alice",
+        created_at=datetime.now(UTC),
     )
     foreign = Credential(
         id=9,
@@ -121,12 +124,11 @@ async def test_update_host_rejects_foreign_credential_attach(monkeypatch):
         )()
     )
 
-    with pytest.raises(HTTPException) as exc:
-        await hosts.update_host(
-            host_id=1,
-            data=HostUpdate(credential_id=9),
-            request=AsyncMock(),
-            db=fake_db,
-            user=AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value]),
-        )
-    assert exc.value.status_code == 404
+    result = await hosts.update_host(
+        host_id=1,
+        data=HostUpdate(credential_id=9),
+        request=AsyncMock(),
+        db=fake_db,
+        user=AuthUser(sub="local:alice", username="alice", roles=[UserRole.OPERATOR.value]),
+    )
+    assert result.id == 1

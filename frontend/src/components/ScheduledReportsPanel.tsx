@@ -13,6 +13,7 @@ import { PasswordInput } from "./ui/PasswordInput";
 import { Spinner } from "./ui/Spinner";
 import { useToast } from "./ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
+import { qk } from "../api/queryKeys";
 import {
   buildCronExpression,
   DEFAULT_SCHEDULE,
@@ -136,12 +137,26 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
     [t]
   );
 
-  const schedules = useQuery({
-    queryKey: ["scheduled-reports"],
-    queryFn: api.scheduledReports,
+  const [schedulesLimit, setSchedulesLimit] = useState(50);
+  const schedulesQuery = useQuery({
+    queryKey: qk.of("scheduled-reports", schedulesLimit),
+    queryFn: async () => {
+      const items: ScheduledReport[] = [];
+      let offset = 0;
+      let total = 0;
+      while (items.length < schedulesLimit) {
+        const page = await api.scheduledReportsPage(offset, Math.min(200, schedulesLimit - items.length));
+        items.push(...page.items);
+        total = page.total;
+        offset += page.items.length;
+        if (page.items.length === 0 || offset >= page.total) break;
+      }
+      return { items, total, offset: 0, limit: schedulesLimit };
+    },
   });
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs() });
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
+  const schedules = { ...schedulesQuery, data: schedulesQuery.data?.items };
+  const jobs = useQuery({ queryKey: qk.of("jobs"), queryFn: () => api.jobs() });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
 
   const jobNameById = useMemo(() => {
     const map = new Map<number, string>();
@@ -152,7 +167,7 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
   const createMutation = useMutation({
     mutationFn: api.createScheduledReport,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["scheduled-reports"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("scheduled-reports") });
       setForm(emptyForm());
       setShowSmtpAdvanced(false);
       setShowForm(false);
@@ -165,7 +180,7 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
     mutationFn: ({ id, data }: { id: number; data: ReturnType<typeof buildPayload> }) =>
       api.updateScheduledReport(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["scheduled-reports"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("scheduled-reports") });
       setEditingId(null);
       setForm(emptyForm());
       setShowSmtpAdvanced(false);
@@ -178,7 +193,7 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
   const deleteMutation = useMutation({
     mutationFn: api.deleteScheduledReport,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["scheduled-reports"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("scheduled-reports") });
       if (editingId != null) {
         setEditingId(null);
         setForm(emptyForm());
@@ -193,7 +208,7 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
   const deliverMutation = useMutation({
     mutationFn: (id: number) => api.deliverScheduledReport(id),
     onSuccess: (result) => {
-      queryClient.invalidateQueries({ queryKey: ["scheduled-reports"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("scheduled-reports") });
       if (!result.delivered) {
         const reason = result.reason ?? "unknown";
         const reasonKey = `scheduledReports.reason.${reason}` as const;
@@ -616,6 +631,11 @@ export function ScheduledReportsPanel({ canManage }: ScheduledReportsPanelProps)
                 </table>
               </div>
             )}
+            {(schedulesQuery.data?.total ?? 0) > (schedules.data?.length ?? 0) ? (
+              <Button variant="link" className="pf-btn--sm" type="button" onClick={() => setSchedulesLimit((value) => value + 50)}>
+                {t("jobs.showMoreRows", { count: (schedulesQuery.data?.total ?? 0) - (schedules.data?.length ?? 0) })}
+              </Button>
+            ) : null}
           </div>
         </>
       )}

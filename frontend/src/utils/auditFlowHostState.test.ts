@@ -5,7 +5,7 @@ import type { AuditFlowHost, AuditFlowRun } from "../api/client";
 function host(overrides: Partial<AuditFlowHost>): AuditFlowHost {
   return {
     id: 1,
-    ip_address: "192.0.2.248",
+    ip_address: "192.168.1.248",
     open_ports: [],
     confidence: 0,
     alternatives: [],
@@ -61,5 +61,24 @@ describe("applyAuditFlowHostPatch", () => {
     });
     expect(updated.hosts[0]?.skip_reason).toBeNull();
     expect(updated.hosts[0]?.profile_id).toBe(10);
+  });
+
+  it("clears profile back to not selected", () => {
+    const updated = applyAuditFlowHostPatch(
+      runWith([
+        host({
+          profile_id: 10,
+          profile_name: "Debian 13",
+          confidence: 100,
+          selected: true,
+          skip_reason: null,
+        }),
+      ]),
+      { id: 1, profile_id: null, profile_name: null }
+    );
+    expect(updated.hosts[0]?.profile_id).toBeNull();
+    expect(updated.hosts[0]?.profile_name).toBeNull();
+    expect(updated.hosts[0]?.confidence).toBe(0);
+    expect(updated.hosts[0]?.selected).toBe(false);
   });
 });

@@ -204,7 +204,7 @@ NAGIOS_XML = """
 <nmaprun>
   <host>
     <status state="up"/>
-    <address addr="192.0.2.248" addrtype="ipv4"/>
+    <address addr="192.168.1.248" addrtype="ipv4"/>
     <ports>
       <port protocol="tcp" portid="22">
         <state state="open"/>
@@ -240,7 +240,7 @@ OPENWRT_XML = """
 
 
 def test_nagios_service_is_not_used_as_os():
-    host = parse_nmap_service_xml(NAGIOS_XML)["192.0.2.248"]
+    host = parse_nmap_service_xml(NAGIOS_XML)["192.168.1.248"]
     assert "nagios" not in (host["os_guess"] or "").lower()
     assert host["os_guess"] == "Linux"
 

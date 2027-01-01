@@ -24,14 +24,21 @@ test.describe("Critical journeys", () => {
     await expect(page).toHaveURL(/\/jobs/);
     await expect(page.getByText(E2E_DATA.jobName)).toBeVisible({ timeout: 15_000 });
 
-    await page.getByRole("row", { name: new RegExp(E2E_DATA.jobName) }).click();
+    await page
+      .getByRole("row", { name: new RegExp(E2E_DATA.jobName) })
+      .filter({ has: page.getByRole("button", { name: "Edit" }) })
+      .click();
     await expect(page.getByText("completed").first()).toBeVisible({ timeout: 15_000 });
   });
 
   test("report page opens for seeded completed run", async ({ page }) => {
     await page.goto("/jobs");
-    await page.getByRole("row", { name: new RegExp(E2E_DATA.jobName) }).click();
-    await page.getByRole("link", { name: /#\d+/ }).first().click();
+    const complianceRunRow = page
+      .getByRole("row")
+      .filter({ hasText: E2E_DATA.jobName })
+      .filter({ has: page.getByRole("link", { name: /^#\d+$/ }) })
+      .first();
+    await complianceRunRow.getByRole("link", { name: /^#\d+$/ }).click();
     await expect(page).toHaveURL(/\/reports\?run=\d+/);
     await expect(page.getByText(/e2e\.check\.(pass|fail)/i).first()).toBeVisible({
       timeout: 15_000,

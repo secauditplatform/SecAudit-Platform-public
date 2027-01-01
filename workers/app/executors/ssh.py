@@ -1,4 +1,5 @@
 import asyncio
+import time
 import contextvars
 import secrets
 import shlex
@@ -72,6 +73,59 @@ def _get_event_loop() -> asyncio.AbstractEventLoop:
 
 def _run_async(coro):
     return _get_event_loop().run_until_complete(coro)
+
+
+# Per-host connection reuse (R&D 3.3.2): one connection per host+credential on the
+# thread-local loop, kept open across the host's script loop and closed afterwards
+# by release_host_connections(). Dropped automatically on connection loss.
+_HOST_CONNECTION_IDLE_SECONDS = 300
+_host_connections: dict[tuple, tuple["asyncssh.SSHClientConnection", float]] = {}
+
+
+async def _acquire_host_connection(cache_key: tuple, connect_kwargs: dict):
+    entry = _host_connections.get(cache_key)
+    if entry is not None:
+        conn, _ts = entry
+        _host_connections[cache_key] = (conn, time.monotonic())
+        return conn
+    conn = await asyncssh.connect(**connect_kwargs, keepalive_interval=30)
+    _host_connections[cache_key] = (conn, time.monotonic())
+    return conn
+
+
+class _reusable_host_connection:
+    """Async context manager over the per-host connection cache."""
+
+    def __init__(self, cache_key: tuple, connect_kwargs: dict) -> None:
+        self._key = cache_key
+        self._kwargs = connect_kwargs
+
+    async def __aenter__(self):
+        return await _acquire_host_connection(self._key, self._kwargs)
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is not None and issubclass(
+            exc_type, (asyncssh.ConnectionLost, asyncssh.DisconnectError)
+        ):
+            entry = _host_connections.pop(self._key, None)
+            if entry is not None:
+                entry[0].close()
+        return False
+
+
+def release_host_connections() -> None:
+    """Close cached per-host connections owned by this thread's loop."""
+    loop = _get_event_loop()
+    keys = [key for key in _host_connections if key[0] == id(loop)]
+
+    async def _close_all():
+        for key in keys:
+            entry = _host_connections.pop(key, None)
+            if entry is not None:
+                entry[0].close()
+
+    if keys:
+        _run_async(_close_all())
 
 
 def unique_remote_script_path(stem: str, suffix: str = ".sh") -> str:
@@ -238,9 +292,10 @@ async def _stream_remote_command(
     timeout: int,
     stdin_data: str | None,
     process_box: dict,
+    encoding: str = "utf-8",
 ) -> SimpleNamespace:
     # The shell that sshd starts owns the group, so SIGTERM kills children too.
-    process_kwargs = {"encoding": "utf-8", "errors": "replace"}
+    process_kwargs = {"encoding": encoding, "errors": "replace"}
     if stdin_data is not None:
         process_kwargs["input"] = stdin_data
     process = await conn.create_process(
@@ -292,6 +347,7 @@ async def _run_script_async(
     script_content: str,
     remote_path: str,
     timeout: int = 900,
+    encoding: str = "utf-8",
     known_hosts_entry: str | None = None,
     cancel_event: threading.Event | None = None,
     key_passphrase: str | None = None,
@@ -320,7 +376,11 @@ async def _run_script_async(
         become_password=become_password,
     )
 
-    async with asyncssh.connect(**connect_kwargs) as conn:
+    cache_key = (
+        id(_get_event_loop()), hostname, port, username, password,
+        private_key, key_passphrase,
+    )
+    async with _reusable_host_connection(cache_key, connect_kwargs) as conn:
         process_box: dict = {}
         watcher = asyncio.create_task(_watch_cancel(conn, cancel_event, process_box))
         try:
@@ -338,6 +398,7 @@ async def _run_script_async(
                 timeout=timeout,
                 stdin_data=stdin_data,
                 process_box=process_box,
+                encoding=encoding,
             )
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Job run cancelled")
@@ -347,6 +408,7 @@ async def _run_script_async(
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Job run cancelled") from exc
             raise
+            _host_connections.pop(cache_key, None)
         finally:
             watcher.cancel()
             try:
@@ -370,6 +432,7 @@ def run_script_over_ssh(
     become_method: str | None = None,
     become_username: str | None = None,
     become_password: str | None = None,
+    encoding: str = "utf-8",
 ) -> str:
     if not script_path.exists():
         raise FileNotFoundError(f"Script not found: {script_path}")
@@ -377,7 +440,7 @@ def run_script_over_ssh(
     cancel_event = cancel_event if cancel_event is not None else get_cancel_event()
     raise_if_cancelled()
 
-    script_content = script_path.read_text(encoding="utf-8", errors="replace")
+    script_content = script_path.read_text(encoding=encoding, errors="replace")
     remote_path = unique_remote_script_path(script_path.stem, suffix=".sh")
 
     span_attrs = {
@@ -397,6 +460,7 @@ def run_script_over_ssh(
                 private_key=private_key,
                 script_content=script_content,
                 remote_path=remote_path,
+                encoding=encoding,
                 timeout=timeout,
                 known_hosts_entry=known_hosts_entry,
                 cancel_event=cancel_event,
@@ -485,6 +549,7 @@ async def _run_package_script_async(
     become_username: str | None = None,
     become_password: str | None = None,
     script_content_override: str | None = None,
+    encoding: str = "utf-8",
 ) -> str:
     raise_if_cancelled()
     resolved_script = resolve_script_under_package(package_dir, script_file)
@@ -530,7 +595,11 @@ async def _run_package_script_async(
         key_passphrase=key_passphrase,
     )
 
-    async with asyncssh.connect(**connect_kwargs) as conn:
+    cache_key = (
+        id(_get_event_loop()), hostname, port, username, password,
+        private_key, key_passphrase,
+    )
+    async with _reusable_host_connection(cache_key, connect_kwargs) as conn:
         process_box: dict = {}
         watcher = asyncio.create_task(_watch_cancel(conn, cancel_event, process_box))
         try:
@@ -558,6 +627,7 @@ async def _run_package_script_async(
                 timeout=timeout,
                 stdin_data=stdin_data,
                 process_box=process_box,
+                encoding=encoding,
             )
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Job run cancelled")
@@ -567,6 +637,7 @@ async def _run_package_script_async(
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Job run cancelled") from exc
             raise
+            _host_connections.pop(cache_key, None)
         finally:
             watcher.cancel()
             try:
@@ -584,6 +655,7 @@ def run_package_script_over_ssh(
     package_dir: Path,
     script_file: str,
     timeout: int = 1800,
+    encoding: str = "utf-8",
     known_hosts_entry: str | None = None,
     cancel_event: threading.Event | None = None,
     key_passphrase: str | None = None,
@@ -628,5 +700,6 @@ def run_package_script_over_ssh(
                 become_username=become_username,
                 become_password=become_password,
                 script_content_override=script_content_override,
+                encoding=encoding,
             )
         )

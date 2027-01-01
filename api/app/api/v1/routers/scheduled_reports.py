@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import create_engine, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import sessionmaker
@@ -7,6 +7,8 @@ from app.core.auth import AuthUser, require_roles
 from app.core.blocking import run_blocking
 from app.core.config import settings
 from app.core.database import get_db
+from app.pagination import paginate_scalars, pagination_params
+from app.schemas.core import PaginatedResponse
 from app.core.secrets import encrypt_secret
 from app.models import Job, ScheduledReport, UserRole
 from app.schemas import (
@@ -81,19 +83,26 @@ def _deliver_with_sync_session(schedule_id: int, run_id: int | None) -> dict:
         return result
 
 
-@router.get("", response_model=list[ScheduledReportRead])
+@router.get("", response_model=PaginatedResponse[ScheduledReportRead])
 async def list_scheduled_reports(
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_roles(UserRole.ADMIN, UserRole.OPERATOR)),
-) -> list[ScheduledReportRead]:
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=200),
+) -> PaginatedResponse[ScheduledReportRead]:
     visible_jobs = apply_owner_scope(select(Job.id), Job.owner_sub, user)
     stmt = (
         select(ScheduledReport)
         .where(or_(ScheduledReport.job_id.is_(None), ScheduledReport.job_id.in_(visible_jobs)))
         .order_by(ScheduledReport.name)
     )
-    result = await db.execute(stmt)
-    return [_schedule_to_read(item) for item in result.scalars().all()]
+    rows, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
+    return PaginatedResponse(
+        items=[_schedule_to_read(item) for item in rows],
+        total=total,
+        offset=offset,
+        limit=limit,
+    )
 
 
 @router.post("", response_model=ScheduledReportRead, status_code=201)

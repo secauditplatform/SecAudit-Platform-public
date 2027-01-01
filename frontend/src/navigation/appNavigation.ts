@@ -17,7 +17,8 @@ export type NavRouteId =
   | "auditMap"
   | "aagConnection"
   | "aagExplain"
-  | "aagGenerate";
+  | "aagGenerate"
+  | "aagRemediation";
 
 export type NavGroupId = "overview" | "audit" | "infrastructure" | "reports" | "aag";
 
@@ -118,6 +119,7 @@ export const NAV_GROUPS: NavGroupConfig[] = [
       { id: "aagConnection", to: "/aag/connection", labelKey: "nav.aagConnection", adminOnly: true },
       { id: "aagExplain", to: "/aag/explain", labelKey: "nav.aagExplain" },
       { id: "aagGenerate", to: "/aag/generate", labelKey: "nav.aagGenerate", adminOnly: true },
+      { id: "aagRemediation", to: "/aag/remediation", labelKey: "nav.aagRemediation" },
     ],
   },
 ];

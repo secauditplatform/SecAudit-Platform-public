@@ -17,7 +17,6 @@ from app.models import (
     Job,
     JobRun,
     JobStatus,
-    Profile,
     ScriptKind,
 )
 from app.services.object_rbac import assert_job_run_access

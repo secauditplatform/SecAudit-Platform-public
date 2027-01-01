@@ -1,0 +1,1081 @@
+/* ---- Compliance ring (reports) ---- */
+
+.pf-compliance-ring {
+  display: flex;
+  align-items: center;
+  gap: 2rem;
+  padding: 0.5rem 0;
+}
+
+.pf-compliance-ring__chart {
+  position: relative;
+  width: 8rem;
+  height: 8rem;
+  flex-shrink: 0;
+}
+
+.pf-compliance-ring__chart svg {
+  transform: none;
+}
+
+.pf-insight-ring__chart {
+  position: relative;
+}
+
+.pf-insight-ring__center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+
+.pf-compliance-ring--compact .pf-compliance-ring__value,
+.pf-insight-ring--compact .pf-insight-ring__value {
+  font-size: 1.375rem;
+}
+
+.pf-compliance-ring__value {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.5rem;
+  font-weight: 300;
+}
+
+.pf-compliance-ring__legend {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.pf-compliance-ring__legend-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.875rem;
+}
+
+.pf-compliance-ring__dot {
+  width: 0.625rem;
+  height: 0.625rem;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pf-loading-text {
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+  padding: 1rem 0;
+}
+
+.pf-login-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1.25rem;
+  background:
+    radial-gradient(circle at top right, rgba(238, 0, 0, 0.08), transparent 42%),
+    linear-gradient(160deg, var(--pf-black-900) 0%, #1a1214 45%, var(--pf-black-1000) 100%);
+}
+
+.pf-login-shell {
+  width: 100%;
+  max-width: 26rem;
+  border: 1px solid var(--pf-black-800);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--panel-bg);
+  box-shadow:
+    0 24px 48px rgba(0, 0, 0, 0.28),
+    0 8px 16px rgba(0, 0, 0, 0.18);
+}
+
+.pf-login-shell--loading {
+  max-width: 24rem;
+}
+
+.pf-login-brand {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 1.5rem 1.75rem;
+  background: var(--brand-gradient);
+  border-bottom: none;
+  color: #fff;
+  position: relative;
+  isolation: isolate;
+}
+
+
+.pf-login-brand__title {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+}
+
+.pf-login-brand__subtitle {
+  margin: 0.25rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--pf-black-400);
+}
+
+.pf-login-body {
+  padding: 1.5rem 1.75rem 1.75rem;
+}
+
+.pf-login-body--centered {
+  display: grid;
+  justify-items: center;
+  gap: 0.875rem;
+  min-height: 8rem;
+}
+
+.pf-login-loading__text {
+  margin: 0;
+  font-size: 0.875rem;
+  color: var(--text-secondary);
+}
+
+.pf-login-intro {
+  margin: 0 0 1.25rem;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.pf-login-demo-notice {
+  margin: 0 0 1.125rem;
+  padding: 0.875rem 1rem;
+  border: 1px solid color-mix(in srgb, var(--accent, #c62828) 35%, transparent);
+  border-radius: var(--surface-radius);
+  background: color-mix(in srgb, var(--accent, #c62828) 8%, var(--surface, #fff));
+}
+
+.pf-login-demo-notice__title {
+  display: block;
+  margin: 0 0 0.35rem;
+  font-size: 0.8125rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent, #c62828);
+}
+
+.pf-login-demo-notice__text {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pf-login-demo-notice__text + .pf-login-demo-notice__text {
+  margin-top: 0.55rem;
+}
+
+.pf-login-demo-notice__link {
+  color: var(--accent, #c62828);
+  word-break: break-all;
+  text-decoration: underline;
+  text-underline-offset: 0.12em;
+}
+
+.pf-login-demo-notice__link:hover {
+  text-decoration-thickness: 2px;
+}
+
+.pf-login-demo-signin {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 2.75rem;
+  margin-top: 0.25rem;
+  padding: 0.7rem 1rem;
+  border: 1px solid var(--accent, #c62828);
+  border-radius: var(--surface-radius);
+  background: var(--accent, #c62828);
+  color: #fff;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pf-login-demo-signin:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.pf-login-demo-signin:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.pf-login-error {
+  margin: 0 0 0.75rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--accent, #c62828) 40%, transparent);
+  border-radius: var(--surface-radius);
+  background: color-mix(in srgb, var(--accent, #c62828) 8%, var(--surface, #fff));
+  color: var(--accent, #c62828);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.pf-login-methods {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.pf-login-method {
+  display: flex;
+  align-items: center;
+  gap: 0.875rem;
+  width: 100%;
+  min-height: 3.5rem;
+  padding: 0.875rem 1rem;
+  border-radius: var(--surface-radius);
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+  transition:
+    transform 0.15s ease,
+    box-shadow 0.15s ease,
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.pf-login-method--disabled,
+.pf-login-method:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  pointer-events: none;
+  filter: grayscale(0.35);
+}
+
+.pf-login-method--disabled:hover,
+.pf-login-method:disabled:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+.pf-login-method:focus-visible {
+  outline: 2px solid var(--pf-blue-400);
+  outline-offset: 2px;
+}
+
+.pf-login-method__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  flex-shrink: 0;
+  border-radius: var(--control-radius);
+}
+
+.pf-login-method__icon svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.pf-login-method__label {
+  flex: 1;
+  line-height: 1.35;
+}
+
+.pf-login-method__chevron {
+  width: 0.45rem;
+  height: 0.45rem;
+  flex-shrink: 0;
+  border-inline-end: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  opacity: 0.55;
+  margin-inline-end: 0.125rem;
+  transition: transform 0.15s ease, opacity 0.15s ease;
+}
+
+.pf-login-method:hover .pf-login-method__chevron {
+  opacity: 0.9;
+  transform: rotate(-45deg) translate(1px, 1px);
+}
+
+.pf-login-method--sso {
+  color: #fff;
+  background: var(--brand-gradient);
+  border-color: var(--pf-black-800);
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.pf-login-method--sso:hover {
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.pf-login-method--sso .pf-login-method__icon {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.pf-login-method--local {
+  color: var(--text-primary);
+  background: linear-gradient(180deg, var(--panel-bg) 0%, var(--surface-subtle) 100%);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-card);
+}
+
+.pf-login-method--local:hover {
+  border-color: var(--pf-blue-400);
+  box-shadow: 0 6px 18px rgba(6, 102, 204, 0.12);
+}
+
+.pf-login-method--local .pf-login-method__icon {
+  background: var(--panel-bg);
+  color: var(--pf-blue-400);
+  border: 1px solid var(--border-default);
+  box-shadow: 0 1px 2px rgba(3, 3, 3, 0.06);
+}
+
+.pf-login-methods__expand {
+  overflow: hidden;
+  animation: pf-login-expand 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pf-login-local {
+  position: relative;
+  padding: 1.125rem 1.125rem 1.25rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--surface-radius);
+  background: linear-gradient(
+    165deg,
+    color-mix(in srgb, var(--pf-blue-400) 5%, var(--panel-bg)) 0%,
+    var(--panel-bg) 38%,
+    var(--surface-subtle) 100%
+  );
+  box-shadow:
+    var(--shadow-card),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  text-align: start;
+}
+
+.pf-login-local::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  border-radius: var(--surface-radius) var(--surface-radius) 0 0;
+  background: var(--accent-divider-fade);
+  opacity: 0.72;
+}
+
+.pf-login-local__header {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.8125rem;
+  margin-bottom: 1.125rem;
+  padding-bottom: 0.9375rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--pf-black-200) 80%, transparent);
+}
+
+.pf-login-local__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.375rem;
+  height: 2.375rem;
+  flex-shrink: 0;
+  margin-top: 0.0625rem;
+  border-radius: calc(var(--control-radius) + 2px);
+  color: var(--pf-blue-400);
+  background: linear-gradient(180deg, var(--panel-bg) 0%, var(--surface-subtle) 100%);
+  border: 1px solid var(--border-default);
+  box-shadow:
+    0 1px 2px rgba(3, 3, 3, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.pf-login-local__badge svg {
+  width: 1.125rem;
+  height: 1.125rem;
+}
+
+.pf-login-local__heading {
+  display: grid;
+  gap: 0.1875rem;
+  min-width: 0;
+}
+
+.pf-login-local__title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.3;
+  letter-spacing: 0.01em;
+}
+
+.pf-login-local__hint {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.pf-login-local__form {
+  display: grid;
+  gap: 1rem;
+}
+
+.pf-login-local__fields {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--pf-black-150);
+  border-radius: calc(var(--surface-radius) - 2px);
+  background: rgba(255, 255, 255, 0.72);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.pf-login-control {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  gap: 0.75rem;
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--input-bg);
+  cursor: text;
+  transition:
+    border-color 0.18s ease,
+    box-shadow 0.18s ease,
+    transform 0.18s ease,
+    background 0.18s ease;
+  animation: pf-login-field-in 0.32s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pf-login-local__fields .pf-login-control:nth-child(1) {
+  animation-delay: 0.04s;
+}
+
+.pf-login-local__fields .pf-login-control:nth-child(2) {
+  animation-delay: 0.1s;
+}
+
+.pf-login-control::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 2px;
+  border-radius: var(--radius-md) 0 0 var(--radius-md);
+  background: linear-gradient(180deg, var(--pf-cyan-400), var(--pf-blue-400));
+  opacity: 0;
+  transform: scaleY(0.6);
+  transition:
+    opacity 0.18s ease,
+    transform 0.18s ease;
+}
+
+.pf-login-control:hover {
+  border-color: var(--pf-black-300);
+  background: var(--pf-black-50);
+}
+
+.pf-login-control:focus-within {
+  border-color: var(--pf-blue-400);
+  background: var(--input-bg);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  transform: translateY(-1px);
+}
+
+.pf-login-control:focus-within::before {
+  opacity: 1;
+  transform: scaleY(1);
+}
+
+.pf-login-control__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.125rem;
+  height: 2.125rem;
+  flex-shrink: 0;
+  align-self: center;
+  border-radius: 999px;
+  color: var(--pf-black-500);
+  background: var(--pf-black-100);
+  border: 1px solid var(--pf-black-150);
+  transition:
+    color 0.18s ease,
+    background 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+
+.pf-login-control__icon svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.pf-login-control:hover .pf-login-control__icon {
+  color: var(--pf-black-600);
+  background: var(--panel-bg);
+}
+
+.pf-login-control:focus-within .pf-login-control__icon {
+  color: var(--pf-blue-400);
+  background: rgba(6, 102, 204, 0.08);
+  border-color: rgba(6, 102, 204, 0.18);
+  box-shadow: 0 0 0 1px rgba(6, 102, 204, 0.08);
+}
+
+.pf-login-control__body {
+  display: grid;
+  gap: 0.1875rem;
+  flex: 1;
+  min-width: 0;
+  padding-block: 0.0625rem;
+}
+
+.pf-login-control__label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--pf-black-500);
+  line-height: 1.2;
+  transition: color 0.18s ease;
+}
+
+.pf-login-control:focus-within .pf-login-control__label {
+  color: var(--pf-blue-500);
+}
+
+.pf-login-control__input {
+  width: 100%;
+  min-height: 1.5rem;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.pf-login-control__input:focus {
+  outline: none;
+}
+
+.pf-login-control__input::placeholder {
+  color: var(--pf-black-400);
+  font-weight: 400;
+}
+
+.pf-login-control__input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.pf-login-control .pf-password-field {
+  width: 100%;
+}
+
+.pf-login-control .pf-password-field__input {
+  min-height: 1.5rem;
+  padding: 0 2.125rem 0 0;
+  border: none;
+  background: transparent;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.pf-login-control .pf-password-field__input::placeholder {
+  color: var(--pf-black-400);
+  font-weight: 400;
+}
+
+.pf-login-control .pf-password-field__input:focus {
+  box-shadow: none;
+}
+
+.pf-login-control .pf-password-field__toggle {
+  right: -0.1875rem;
+  width: 1.875rem;
+  height: 1.875rem;
+  border-radius: 999px;
+  color: var(--pf-black-500);
+  transition:
+    color 0.15s ease,
+    background 0.15s ease;
+}
+
+.pf-login-control .pf-password-field__toggle:hover {
+  color: var(--pf-blue-400);
+  background: var(--pf-black-100);
+}
+
+.pf-login-local__alert {
+  margin: 0;
+}
+
+.pf-login-local__actions {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.pf-login-local__submit {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.6875rem 1rem;
+  border: 1px solid var(--pf-black-800);
+  border-radius: var(--control-radius);
+  font: inherit;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #fff;
+  background: var(--brand-gradient);
+  cursor: pointer;
+  box-shadow:
+    0 4px 14px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition:
+    transform 0.15s ease,
+    box-shadow 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.pf-login-local__submit:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow:
+    0 8px 20px rgba(0, 0, 0, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.pf-login-local__submit:focus-visible {
+  outline: 2px solid var(--pf-blue-400);
+  outline-offset: 2px;
+}
+
+.pf-login-local__submit:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.pf-login-local__back {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.375rem 0.75rem;
+  border: none;
+  background: transparent;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.pf-login-local__back::before {
+  content: "";
+  width: 0.4rem;
+  height: 0.4rem;
+  border-inline-start: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  margin-inline-end: 0.125rem;
+}
+
+.pf-login-local__back:hover:not(:disabled) {
+  color: var(--pf-blue-400);
+}
+
+.pf-login-local__back:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pf-login-section {
+  text-align: center;
+}
+
+.pf-login-section + .pf-login-section {
+  margin-top: 1.25rem;
+}
+
+.pf-login-methods + .pf-login-section {
+  margin-top: 1rem;
+}
+
+.pf-login-section__title {
+  margin: 0 0 0.25rem;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  text-align: center;
+}
+
+.pf-login-section__hint {
+  margin: 0 0 0.875rem;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.pf-login-form {
+  display: grid;
+  gap: 1rem;
+}
+
+.pf-login-fields {
+  display: grid;
+  gap: 0.875rem;
+  padding: 1rem;
+  border: 1px solid var(--pf-black-200);
+  border-radius: 6px;
+  background: var(--pf-black-100);
+}
+
+.pf-login-field {
+  display: grid;
+  gap: 0.375rem;
+}
+
+.pf-login-field label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pf-login-input,
+.pf-login-form .pf-input,
+.pf-login-form .pf-password-field__input {
+  min-height: 2.625rem;
+  padding: 0.625rem 0.875rem;
+  border-radius: 4px;
+  border-color: var(--border-default);
+  background: var(--input-bg);
+}
+
+.pf-login-form .pf-password-field__input {
+  padding-inline-end: 2.75rem;
+}
+
+.pf-login-input:focus,
+.pf-login-form .pf-input:focus,
+.pf-login-form .pf-password-field__input:focus {
+  border-color: var(--pf-blue-400);
+  box-shadow: 0 0 0 3px rgba(6, 102, 204, 0.14);
+}
+
+.pf-login-form .pf-password-field__toggle {
+  right: 0.5rem;
+  width: 2rem;
+  height: 2rem;
+}
+
+.pf-login-form .pf-password-field__toggle:hover {
+  background: var(--pf-black-100);
+}
+
+.pf-login-alert {
+  margin: 0;
+}
+
+.pf-login-actions {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.pf-login-btn.pf-btn {
+  min-height: 2.75rem;
+  padding: 0.6875rem 1rem;
+  border-radius: 4px;
+  font-size: 0.9375rem;
+  letter-spacing: 0.01em;
+}
+
+.pf-login-section .pf-login-btn {
+  margin-top: 0.125rem;
+}
+
+.pf-login-section--expanded {
+  animation: pf-login-expand 0.18s ease-out;
+}
+
+.pf-login-back {
+  justify-content: center;
+  margin-top: 0.25rem;
+}
+
+@keyframes pf-login-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-0.5rem) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes pf-login-field-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.35rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pf-login-methods__expand,
+  .pf-login-local__fields .pf-login-control {
+    animation: none;
+  }
+
+  .pf-login-control:focus-within {
+    transform: none;
+  }
+}
+
+.pf-login-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1.25rem 0;
+  color: var(--pf-black-500);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.pf-login-divider::before,
+.pf-login-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--pf-black-300);
+}
+
+.pf-login-footer {
+  padding: 0.875rem 1.75rem;
+  border-top: 1px solid var(--pf-black-200);
+  background: var(--pf-black-100);
+  font-size: 0.75rem;
+  color: var(--pf-black-500);
+  text-align: center;
+}
+
+.pf-login-footer__stack {
+  display: grid;
+  gap: 0.35rem;
+  justify-items: center;
+}
+
+.pf-login-footer__license {
+  max-width: 28rem;
+  line-height: 1.4;
+  color: var(--pf-black-500);
+}
+
+.pf-login-footer__license a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 0.12em;
+}
+
+@media (max-width: 30rem) {
+  .pf-login-page {
+    padding: 1rem;
+    align-items: flex-start;
+    padding-top: 2rem;
+  }
+
+  .pf-login-brand,
+  .pf-login-body {
+    padding-inline-start: 1.25rem;
+    padding-inline-end: 1.25rem;
+  }
+
+  .pf-login-footer {
+    padding-inline-start: 1.25rem;
+    padding-inline-end: 1.25rem;
+  }
+}
+
+.pf-password-field {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+}
+
+.pf-file-input {
+  position: relative;
+  min-width: 0;
+}
+
+.pf-file-input__native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.pf-file-input__display {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  width: 100%;
+  min-height: calc(0.5625rem * 2 + 1.25rem);
+  padding: 0.3125rem 0.375rem 0.3125rem 0.75rem;
+  background: var(--input-bg);
+  border: 1px solid var(--pf-black-300);
+  border-radius: var(--control-radius);
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+
+.pf-file-input:focus-within .pf-file-input__display {
+  border-color: var(--pf-blue-400);
+  box-shadow: 0 0 0 3px rgba(6, 102, 204, 0.14);
+}
+
+.pf-file-input--disabled .pf-file-input__display {
+  opacity: 0.65;
+}
+
+.pf-file-input__name {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pf-file-input__name--empty {
+  color: var(--pf-black-500);
+}
+
+.pf-file-input__clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 1.5rem;
+  height: 1.5rem;
+  padding: 0;
+  border: none;
+  border-radius: var(--control-radius);
+  background: transparent;
+  color: var(--pf-black-600);
+  font-size: 1.125rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+
+.pf-file-input__clear:hover {
+  color: var(--text-primary);
+  background: var(--pf-black-100);
+}
+
+.pf-file-input__browse {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.pf-password-field--textarea {
+  flex-direction: column;
+}
+
+.pf-password-field__input {
+  flex: 1;
+  padding-inline-end: 2.75rem;
+}
+
+.pf-password-field--textarea .pf-password-field__input {
+  padding-inline-end: 0.625rem;
+}
+
+.pf-password-field__toggle {
+  position: absolute;
+  right: 0.375rem;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  background: transparent;
+  border: none;
+  border-radius: var(--control-radius);
+  color: var(--pf-black-600);
+  cursor: pointer;
+  padding: 0;
+  transition: color 0.12s, background 0.12s;
+}
+
+.pf-password-field__toggle svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.pf-password-field__toggle:hover {
+  color: var(--pf-blue-400);
+  background: var(--pf-black-100);
+}
+
+.pf-password-field--textarea .pf-password-field__toggle {
+  position: static;
+  transform: none;
+  align-self: flex-end;
+  margin-top: 0.25rem;
+}
+
+.pf-textarea--masked {
+  -webkit-text-security: disc;
+  text-security: disc;
+}
+

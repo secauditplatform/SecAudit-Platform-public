@@ -1,4 +1,5 @@
 import { Button } from "./ui/Button";
+import "./table-filters.css";
 import { useTranslation } from "../i18n/I18nProvider";
 import { OPS_LIST_INITIAL, OPS_LIST_MAX } from "../utils/opsListLimit";
 

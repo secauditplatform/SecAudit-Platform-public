@@ -1,5 +1,6 @@
 import pytest
 
+from secaudit_core.audit_flow_nmap import parse_nmap_service_xml
 from secaudit_core.inventory_scan import expand_scan_target, parse_nmap_discovery_xml, parse_nmap_port_scan_xml
 
 SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -15,6 +16,31 @@ SAMPLE_XML = """<?xml version="1.0" encoding="UTF-8"?>
   <runstats><finished time="1"/><hosts up="1" down="0" total="1"/></runstats>
 </nmaprun>
 """
+
+
+def test_parse_nmap_discovery_xml_keeps_ipv6():
+    xml = """<nmaprun>
+  <host>
+    <status state="up" reason="echo-reply"/>
+    <address addr="2001:db8::15" addrtype="ipv6"/>
+    <hostnames><hostname name="v6.example" type="PTR"/></hostnames>
+  </host>
+</nmaprun>"""
+    assert parse_nmap_discovery_xml(xml) == [{"ip": "2001:db8::15", "hostname": "v6.example"}]
+
+
+def test_parse_nmap_port_scan_xml_keeps_ipv6():
+    xml = """<nmaprun>
+  <host>
+    <status state="up"/>
+    <address addr="2001:db8::15" addrtype="ipv6"/>
+    <ports>
+      <port protocol="tcp" portid="22"><state state="open"/></port>
+    </ports>
+  </host>
+</nmaprun>"""
+    assert parse_nmap_port_scan_xml(xml)["2001:db8::15"]["open_ports"] == [22]
+    assert parse_nmap_service_xml(xml)["2001:db8::15"]["open_ports"] == [22]
 
 
 def test_parse_nmap_discovery_xml_basic():

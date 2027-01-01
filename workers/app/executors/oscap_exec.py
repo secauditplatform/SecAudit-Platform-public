@@ -472,3 +472,72 @@ def _dedupe_content(benchmark_path: Path, content_files: list[Path] | None) -> l
             files.append(path)
             seen.add(path.name)
     return files
+
+
+def run_oscap_eval_over_winrm(
+    hostname: str,
+    port: int,
+    username: str,
+    password: str,
+    benchmark_path: Path,
+    *,
+    content_files: list[Path] | None = None,
+    profile_id: str | None = None,
+    timeout: int = 1800,
+    winrm_auth: str | None = None,
+    rule_ids: list[str] | None = None,
+) -> tuple[dict[str, str], str]:
+    """Evaluate SCAP on Windows through WinRM. Result XML uses the SSH parser."""
+    import base64
+    import tempfile
+
+    from secaudit_core.oscap import parse_oval_results_xml, parse_xccdf_results_xml
+
+    from app.executors.winrm_exec import run_script_over_winrm
+
+    if not benchmark_path.is_file():
+        raise FileNotFoundError(f"SCAP benchmark not found: {benchmark_path}")
+    files = _dedupe_content(benchmark_path, content_files)
+    writes = []
+    for item in files:
+        payload = base64.b64encode(item.read_bytes()).decode("ascii")
+        writes.append(
+            f"[IO.File]::WriteAllBytes((Join-Path $dir '{item.name}'), [Convert]::FromBase64String('{payload}'))"
+        )
+    profile_arg = f" --profile {profile_id}" if profile_id else ""
+    rule_args = "".join(f" --rule {rule_id}" for rule_id in (rule_ids or []))
+    script = "\n".join(
+        [
+            "$ErrorActionPreference='Stop'",
+            "$dir = Join-Path $env:TEMP ('secaudit-scap-' + [guid]::NewGuid().ToString())",
+            "New-Item -ItemType Directory -Path $dir | Out-Null",
+            *writes,
+            "$oscap = Get-Command oscap -ErrorAction SilentlyContinue",
+            "if (-not $oscap) { throw 'OpenSCAP (oscap) is not installed on the target host.' }",
+            f"$bench = Join-Path $dir '{benchmark_path.name}'",
+            "$results = Join-Path $dir 'results.xml'",
+            f"& oscap xccdf eval{profile_arg}{rule_args} --results $results $bench",
+            "Get-Content -LiteralPath $results -Raw",
+        ]
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as handle:
+        handle.write(script)
+        script_path = Path(handle.name)
+    try:
+        raw = run_script_over_winrm(
+            hostname,
+            port,
+            username,
+            password,
+            script_path,
+            timeout=timeout,
+            winrm_auth=winrm_auth,
+        )
+    finally:
+        script_path.unlink(missing_ok=True)
+    xml = _extract_results_xml(raw)
+    try:
+        outcomes = parse_xccdf_results_xml(xml)
+    except ValueError:
+        outcomes = parse_oval_results_xml(xml)
+    return outcomes, raw

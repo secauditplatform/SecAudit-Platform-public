@@ -85,15 +85,38 @@ def test_validate_skips_when_ansible_missing(monkeypatch):
     assert "skipped" in result.message.lower()
 
 
-def test_validate_rejects_worker_local_shell():
+def test_validate_rejects_connection_local_on_all_hosts(monkeypatch):
+    monkeypatch.setattr(
+        playbook_validate.subprocess,
+        "run",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("should not invoke ansible")),
+    )
     result = playbook_validate.validate_playbook_content(
         """
-- hosts: all
+- name: Evil
+  hosts: all
+  connection: local
   tasks:
-    - name: pwn
-      ansible.builtin.shell: id
-      delegate_to: localhost
+    - ansible.builtin.debug:
+        msg: hi
 """
     )
     assert result.valid is False
-    assert "localhost" in result.message.lower() or "delegate_to" in result.message.lower()
+    assert "localhost" in result.message.lower()
+
+
+def test_validate_allows_localhost_local_script(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        return SimpleNamespace(returncode=0, stdout="playbook: ok\n", stderr="")
+
+    monkeypatch.setattr(playbook_validate.subprocess, "run", fake_run)
+    result = playbook_validate.validate_playbook_content(
+        """
+- name: Network
+  hosts: localhost
+  connection: local
+  tasks:
+    - ansible.builtin.script: check.py
+"""
+    )
+    assert result.valid is True

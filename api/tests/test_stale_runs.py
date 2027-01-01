@@ -67,12 +67,20 @@ def test_sweep_stale_runs_returns_both_kinds():
     remediation_run = RemediationRun(
         id=2, remediation_job_id=5, status=JobStatus.RUNNING, started_at=datetime.now(UTC)
     )
+    empty = MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[]))))
     db = MagicMock()
     db.execute.side_effect = [
         MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[job_run])))),
         MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[remediation_run])))),
-        MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))),
-        MagicMock(scalars=MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))),
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
+        empty,
     ]
     cutoff = datetime.now(UTC) - timedelta(minutes=1)
 
@@ -83,6 +91,11 @@ def test_sweep_stale_runs_returns_both_kinds():
         "remediation_runs": [2],
         "pending_job_runs": [],
         "pending_remediation_runs": [],
+        "inventory_scans": [],
+        "directory_syncs": [],
+        "inventory_source_syncs": [],
+        "audit_flow_runs": [],
+        "aag_artifacts": [],
     }
 
 

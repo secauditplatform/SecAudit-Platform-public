@@ -72,6 +72,27 @@ async def release_demo_session(session_id: str | None) -> None:
         logger.warning("Failed to release demo session %s", session_id, exc_info=True)
 
 
+async def rebind_demo_session(old_id: str | None, new_id: str | None, *, ttl_seconds: int | None = None) -> None:
+    if not old_id or not new_id or old_id == new_id or not settings.demo_mode:
+        return
+    ttl = _idle_ttl(ttl_seconds)
+    expires_at = int(time.time()) + ttl
+    try:
+        client = async_redis(settings.redis_url, settings=settings)
+        try:
+            await client.zrem(_SESSIONS_KEY, old_id)
+            await client.zadd(_SESSIONS_KEY, {new_id: expires_at})
+            await client.expire(_SESSIONS_KEY, ttl)
+        finally:
+            await client.aclose()
+    except Exception:
+        logger.warning("Failed to rebind demo session %s -> %s", old_id, new_id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Demo session registry unavailable",
+        ) from None
+
+
 async def touch_demo_session(session_id: str | None, *, ttl_seconds: int | None = None) -> None:
     """Extend an existing demo session TTL on activity, or reject if idle-expired."""
     if not session_id or not settings.demo_mode:

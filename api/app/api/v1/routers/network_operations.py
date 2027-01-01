@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +13,7 @@ from app.core.database import get_db
 from app.models import Job, JobScope, NetworkDeviceConfig, NetworkRemediationConfig, RemediationJob, RemediationRun, UserRole
 from app.schemas import NetworkDeviceConfigRead, NetworkRemediationConfigGenerate, NetworkRemediationConfigRead
 from app.services.object_rbac import assert_can_access, assert_job_access
+from app.services.audit_log import log_audit_event
 from app.core.config import settings
 from app.core.secrets import encrypt_secret
 from secaudit_core.enums import NetworkVendor
@@ -43,6 +44,7 @@ async def list_network_configs(
 @router.post("/jobs/{job_id}/configs/upload", response_model=NetworkDeviceConfigRead, status_code=201)
 async def upload_network_config(
     job_id: int,
+    request: Request,
     host_id: int | None = Form(default=None),
     vendor: NetworkVendor | None = Form(default=None),
     file: UploadFile = File(...),
@@ -75,6 +77,16 @@ async def upload_network_config(
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="network.config_upload",
+        resource_type="network_config",
+        resource_id=row.id,
+        resource_name=filename,
+        metadata={"job_id": job_id, "host_id": host_id, "vendor": resolved_vendor.value if resolved_vendor else None},
+    )
     return NetworkDeviceConfigRead.model_validate(row)
 
 
@@ -115,6 +127,7 @@ async def download_remediation_config(
 )
 async def generate_network_remediation_config(
     run_id: int,
+    request: Request,
     data: NetworkRemediationConfigGenerate,
     db: AsyncSession = Depends(get_db),
     user: AuthUser = Depends(require_remediation),
@@ -145,4 +158,14 @@ async def generate_network_remediation_config(
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    await log_audit_event(
+        db,
+        request,
+        user,
+        action="network.remediation_config_generate",
+        resource_type="network_remediation_config",
+        resource_id=row.id,
+        resource_name=filename,
+        metadata={"run_id": run_id, "host_id": data.host_id, "vendor": data.vendor.value if data.vendor else None},
+    )
     return NetworkRemediationConfigRead.model_validate(row)

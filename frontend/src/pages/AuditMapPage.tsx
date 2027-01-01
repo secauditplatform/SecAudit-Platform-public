@@ -1,4 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "../components/table-filters.css";
+import "./audit-map.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, type AuditMapNode, type AuditMapViewName } from "../api/client";
@@ -20,6 +22,8 @@ import { AuditMapDonutMap } from "./AuditMapDonutMap";
 import { AuditMapRadar } from "./AuditMapRadar";
 import { isRadarAggregate } from "./auditMapRadarLayout";
 import { existingAuditJob, readyAuditJob, readyAuditTemplate, reusableAuditJob } from "./auditMapRun";
+import { qk } from "../api/queryKeys";
+
 
 const UNASSIGNED = "__none__";
 const STATUS_ORDER = ["pass", "fail", "error", "unchecked"] as const;
@@ -165,13 +169,13 @@ export function AuditMapPage() {
   };
 
   const mapQuery = useQuery({
-    queryKey: ["audit-map", filters],
+    queryKey: qk.of("audit-map", filters),
     queryFn: () => api.auditMap(filters),
   });
 
   const runQuery = useQuery({
-    queryKey: ["audit-map-run", trackedRun?.runId],
-    queryFn: () => api.getJobRun(trackedRun!.runId),
+    queryKey: qk.of("audit-map-run", trackedRun?.runId),
+    queryFn: ({ signal }) => api.getJobRun(trackedRun!.runId, { signal }),
     enabled: trackedRun != null,
     refetchInterval: (query) => {
       const status = query.state.data?.status;
@@ -185,7 +189,7 @@ export function AuditMapPage() {
     if (next.status === "pending" || next.status === "running") return;
     if (refreshedRun.current === next.id) return;
     refreshedRun.current = next.id;
-    void queryClient.invalidateQueries({ queryKey: ["audit-map"] });
+    void queryClient.invalidateQueries({ queryKey: qk.of("audit-map") });
   }, [runQuery.data, trackedRun, queryClient]);
 
   const startAudit = useMutation({

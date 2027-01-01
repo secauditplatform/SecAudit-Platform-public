@@ -24,20 +24,24 @@ from app.models import (
     AagCallLog,
     AagProviderConfig,
     CheckResult,
+    CheckScript,
     Host,
     JobRun,
     JobStatus,
     Profile,
+    ScriptKind,
 )
 from app.pagination import paginate_scalars
 from app.schemas import AagExplainCandidate, AagPackageDraft, AagTaskCreate
 from app.services.audit_log import log_audit_event
 from app.services.dispatch import commit_and_try_dispatch, enqueue_run_dispatch
 from app.services.object_rbac import assert_job_run_access
-from app.services.profiles import ProfileService
+from app.services.profiles import MAX_SCRIPT_CONTENT_BYTES, ProfileService, record_script_versions
 from secaudit_core.aag_client import (
     MAX_FINDINGS,
     build_explain_fragment,
+    build_remediation_fragment,
+    finalize_remediation_script,
     group_explain_findings,
     citation_payload,
     generated_package_files,
@@ -49,9 +53,13 @@ from secaudit_core.aag_client import (
     write_generated_package,
 )
 from secaudit_core.enums import OutboxStatus
+from secaudit_core.package_paths import normalize_shell_script_bytes, normalize_text_newlines
 from secaudit_core.profile_packages import (
     discover_remediation_scripts,
+    execution_type_for_extension,
     load_profile_rules_metadata,
+    package_encoding_hint,
+    read_package_text_file,
     rule_identity_keys,
 )
 from secaudit_core.url_safety import UnsafeOutboundURLError, validate_outbound_webhook_url
@@ -202,7 +210,10 @@ async def retry_aag_task(
     artifact = await db.get(AagArtifact, artifact_id)
     if artifact is None or not await _artifact_visible(db, user, artifact):
         raise HTTPException(status_code=404, detail="Result not found")
-    if artifact.kind not in ("explain", "generate") or artifact.status not in ("failed", "cancelled"):
+    if artifact.kind not in ("explain", "generate", "remediation") or artifact.status not in (
+        "failed",
+        "cancelled",
+    ):
         raise HTTPException(status_code=409, detail="Only a failed or cancelled task can be run again")
     model_name = (row.model_name or "").strip()
     if not model_name:
@@ -217,6 +228,7 @@ async def retry_aag_task(
     artifact.target_host = urlparse(safe_url).hostname
     meta = dict(artifact.meta_json or {})
     meta.pop("files", None)
+    meta.pop("draft", None)
     meta.pop("validation_errors", None)
     artifact.meta_json = meta
     await db.flush()
@@ -480,13 +492,56 @@ async def list_aag_artifacts(
     offset: int,
     limit: int,
 ) -> tuple[list[AagArtifact], int]:
-    stmt = select(AagArtifact).where(AagArtifact.kind.in_(("explain", "generate")))
+    stmt = select(AagArtifact).where(AagArtifact.kind.in_(("explain", "generate", "remediation")))
     if kind:
         stmt = stmt.where(AagArtifact.kind == kind)
     stmt = stmt.order_by(AagArtifact.created_at.desc(), AagArtifact.id.desc())
     rows, total = await paginate_scalars(db, stmt, offset=offset, limit=limit)
     await release_deleted_profile_imports(db, rows)
+    await release_deleted_fix_variants(db, rows)
     return rows, total
+
+
+async def release_deleted_fix_variants(db: AsyncSession, rows: list[AagArtifact]) -> None:
+    """Drop the Accepted mark when the accepted script variant was deleted from the profile.
+
+    The draft then offers Accept again, so the fix can be saved as a new variant.
+    """
+    claimed = []
+    for row in rows:
+        meta = row.meta_json or {}
+        if row.kind == "remediation" and meta.get("accepted_by") and meta.get("accepted_script_file"):
+            claimed.append((row, meta))
+    if not claimed:
+        return
+    profile_ids = {
+        int((meta.get("remediation") or {}).get("profile_id") or 0)
+        for _, meta in claimed
+    }
+    profile_ids.discard(0)
+    files = {str(meta.get("accepted_script_file")) for _, meta in claimed}
+    found = set(
+        (
+            await db.execute(
+                select(CheckScript.profile_id, CheckScript.script_file).where(
+                    CheckScript.profile_id.in_(profile_ids),
+                    CheckScript.script_file.in_(files),
+                )
+            )
+        ).all()
+    )
+    changed = False
+    for row, meta in claimed:
+        profile_id = int((meta.get("remediation") or {}).get("profile_id") or 0)
+        if (profile_id, str(meta.get("accepted_script_file"))) in found:
+            continue
+        meta.pop("accepted_by", None)
+        meta.pop("accepted_script_file", None)
+        meta.pop("accepted_version_number", None)
+        row.meta_json = meta
+        changed = True
+    if changed:
+        await db.commit()
 
 
 async def release_deleted_profile_imports(db: AsyncSession, rows: list[AagArtifact]) -> None:
@@ -554,10 +609,10 @@ def _parameter_line(rule: dict) -> str:
     return "; ".join(parts)
 
 
-def _rule_index(package_path: str | None) -> tuple[dict[str, str], dict[str, str], set[str]]:
+def _rule_index(package_path: str | None) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     texts: dict[str, str] = {}
     titles: dict[str, str] = {}
-    scripts: set[str] = set()
+    scripts: dict[str, str] = {}
     if not package_path:
         return texts, titles, scripts
     directory = Path(package_path)
@@ -582,7 +637,7 @@ def _rule_index(package_path: str | None) -> tuple[dict[str, str], dict[str, str
     for script in discover_remediation_scripts(directory):
         name = str(script.get("name") or "").lower()
         if name:
-            scripts.add(name)
+            scripts[name] = str(script.get("script_file") or "")
     return texts, titles, scripts
 
 
@@ -591,7 +646,7 @@ def _finding_row(
     host: Host | None,
     rules: dict[str, str],
     titles: dict[str, str],
-    scripts: set[str],
+    scripts: dict[str, str],
 ) -> dict:
     status = _status_value(check.status)
     host_name = None
@@ -716,6 +771,103 @@ async def compose_screen_input(
         }
         citation = citation_payload(run_id=data.run_id, rule_tech_name=",".join(rules))
         return build_explain_fragment(grouped, run_id=data.run_id), citation, meta
+    if data.kind == "remediation":
+        if data.run_id is None or not data.check_ids:
+            raise HTTPException(status_code=422, detail="Select at least one failed check")
+        run = await _completed_run(db, user, data.run_id)
+        chosen = [item for item in run.check_results if item.id in set(data.check_ids)]
+        if not chosen or any(_status_value(item.status).lower() != "fail" for item in chosen):
+            raise HTTPException(status_code=422, detail="Select at least one failed check")
+        profile = None
+        if run.job is not None and run.job.profile_id is not None:
+            profile = await db.get(Profile, run.job.profile_id)
+        if profile is None or not (profile.package_path or "").strip():
+            raise HTTPException(status_code=422, detail="Profile has no remediation script for this rule")
+        package_dir = Path(profile.package_path)
+        rules, titles, scripts = _rule_index(profile.package_path)
+        # Drafts always patch the script a remediation job would run by default:
+        # the primary one. Accepted drafts add _v2 variants, so discovery alone
+        # would grow ambiguous once a profile holds more than one script.
+        script_file = (
+            await db.execute(
+                select(CheckScript.script_file)
+                .where(
+                    CheckScript.profile_id == profile.id,
+                    CheckScript.script_kind == ScriptKind.REMEDIATION,
+                )
+                .order_by(CheckScript.is_primary.desc(), CheckScript.name)
+            )
+        ).scalars().first()
+        if not script_file:
+            script_file = next(
+                (
+                    scripts[name]
+                    for name in scripts
+                    if (name and (chosen[0].rule_tech_name or "").lower() in name)
+                ),
+                None,
+            )
+        # Package script names follow the platform (nginx_remediation), not the rule id
+        # (RULE1); a package with one remediation script always means that one.
+        if not script_file and len(scripts) == 1:
+            script_file = next(iter(scripts.values()))
+        if not script_file:
+            raise HTTPException(status_code=422, detail="Profile has no remediation script for this rule")
+        script_path = (package_dir / script_file).resolve()
+        if package_dir not in script_path.parents or not script_path.is_file():
+            raise HTTPException(status_code=422, detail="Profile has no remediation script for this rule")
+        try:
+            script_text = read_package_text_file(
+                script_path, encoding_hint=package_encoding_hint(package_dir)
+            )
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Remediation script is unreadable: {exc}") from exc
+        if len(script_text.encode("utf-8")) > MAX_SCRIPT_CONTENT_BYTES:
+            raise HTTPException(status_code=422, detail="Remediation script is too large to draft against")
+        host_ids = {item.host_id for item in chosen if item.host_id is not None}
+        hosts: dict[int, Host] = {}
+        if host_ids:
+            result = await db.execute(select(Host).where(Host.id.in_(host_ids)))
+            hosts = {host.id: host for host in result.scalars().all()}
+        findings = [_finding_row(item, hosts.get(item.host_id), rules, titles, scripts) for item in chosen]
+        grouped = group_explain_findings(findings)[:MAX_FINDINGS]
+        kept_ids: list[int] = []
+        for item in grouped:
+            members = item.get("member_ids")
+            if isinstance(members, list):
+                kept_ids.extend(int(member) for member in members)
+            elif item.get("id") is not None:
+                kept_ids.append(int(item["id"]))
+        rule_names = sorted({str(item["rule_tech_name"]) for item in grouped if item["rule_tech_name"]})
+        meta = {
+            "check_ids": kept_ids,
+            "rules": rule_names,
+            "checks": [
+                {
+                    "rule": item["rule_tech_name"],
+                    "host": item["host_name"] or str(item["host_id"]),
+                    "status": item["status"],
+                    "title": item["rule_title"] or "",
+                }
+                for item in grouped
+            ],
+            "remediation": {
+                "profile_id": profile.id,
+                "script_name": script_file,
+                "script": script_text,
+                "rule": ",".join(rule_names),
+            },
+        }
+        return (
+            build_remediation_fragment(
+                grouped,
+                run_id=data.run_id,
+                script_name=script_file,
+                script=script_text,
+            ),
+            citation_payload(run_id=data.run_id, rule_tech_name=",".join(rule_names)),
+            meta,
+        )
     if data.kind == "generate":
         phrase = redact_fragment(data.prompt or "")
         profile_name = redact_fragment(data.profile_name or "").strip()[:128]
@@ -860,6 +1012,125 @@ async def accept_generated_profile(
     meta["accepted_by"] = user.username
     meta["imported_profile_name"] = name
     meta["validation_errors"] = []
+    artifact.meta_json = meta
+    await db.commit()
+    await db.refresh(artifact)
+    return artifact
+
+
+async def accept_remediation_draft(
+    db: AsyncSession,
+    artifact_id: int,
+    user: AuthUser,
+) -> AagArtifact:
+    """Save the accepted draft as a new remediation script variant plus a profile version.
+
+    The current script file is never overwritten: the draft lands in a sibling
+    ``<stem>_v2.<ext>`` file registered as a non-primary CheckScript, so switching
+    it to primary stays a separate human decision. The remediation job, host
+    application, and CheckResult rows are not touched.
+    """
+    artifact = await db.get(AagArtifact, artifact_id)
+    if artifact is None or artifact.kind != "remediation":
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    meta = dict(artifact.meta_json or {})
+    draft = meta.get("draft") if isinstance(meta.get("draft"), dict) else {}
+    rem = meta.get("remediation") if isinstance(meta.get("remediation"), dict) else {}
+    if not draft or not rem:
+        raise HTTPException(status_code=422, detail="Draft is not ready")
+    if meta.get("accepted_by"):
+        # Re-accept is allowed once the accepted variant was deleted from the profile.
+        accepted_file = str(meta.get("accepted_script_file") or "")
+        variant_gone = False
+        if accepted_file:
+            variant_gone = (
+                await db.execute(
+                    select(func.count()).select_from(CheckScript).where(
+                        CheckScript.profile_id == int(rem.get("profile_id") or 0),
+                        CheckScript.script_file == accepted_file,
+                    )
+                )
+            ).scalar_one() == 0
+        if not variant_gone:
+            raise HTTPException(status_code=409, detail="Draft already accepted")
+    profile = (
+        await db.execute(
+            select(Profile).options(selectinload(Profile.check_scripts)).where(Profile.id == int(rem.get("profile_id") or 0))
+        )
+    ).scalars().first()
+    if profile is None or not (profile.package_path or "").strip():
+        raise HTTPException(status_code=404, detail="Profile not found")
+    script_name = str(draft.get("script_name") or rem.get("script_name") or "")
+    package_dir = Path(profile.package_path)
+    script_path = (package_dir / script_name).resolve()
+    if not script_name or package_dir not in script_path.parents or not script_path.is_file():
+        raise HTTPException(status_code=409, detail="Remediation script changed since the draft")
+    try:
+        current = read_package_text_file(script_path, encoding_hint=package_encoding_hint(package_dir))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="Remediation script changed since the draft") from exc
+    patched, errors = finalize_remediation_script(draft, current)
+    if errors:
+        meta["validation_errors"] = errors
+        artifact.meta_json = meta
+        await db.commit()
+        raise HTTPException(status_code=409, detail="; ".join(errors))
+    content = normalize_text_newlines(patched)
+    if len(content.encode("utf-8")) > MAX_SCRIPT_CONTENT_BYTES:
+        raise HTTPException(status_code=422, detail="Script content exceeds maximum size")
+    if content.rstrip("\n") == current.rstrip("\n"):
+        raise HTTPException(status_code=422, detail="Draft does not change the script")
+    taken = {
+        path.name.lower()
+        for path in package_dir.iterdir()
+        if path.is_file()
+    } | {
+        row.script_file.lower()
+        for row in profile.check_scripts
+        if row.script_file
+    }
+    suffix = script_path.suffix or ".sh"
+    number = 2
+    while f"{script_path.stem}_v{number}{suffix}".lower() in taken:
+        number += 1
+    variant_file = f"{script_path.stem}_v{number}{suffix}"
+    rule = str(rem.get("rule") or "").strip()
+    try:
+        version = await ProfileService().create_profile_version(
+            db,
+            profile.id,
+            requirement_ids=None,
+            label=f"AAG fix: {rule}"[:128],
+            activate=False,
+            actor=user.username,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    payload = (
+        normalize_shell_script_bytes(content.encode("utf-8")) if suffix == ".sh" else content.encode("utf-8")
+    )
+    try:
+        (package_dir / variant_file).write_bytes(payload)
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"Script variant could not be written: {exc}") from exc
+    variant_script = CheckScript(
+        profile_id=profile.id,
+        name=Path(variant_file).stem,
+        execution_type=execution_type_for_extension(Path(variant_file)),
+        script_file=variant_file,
+        script_kind=ScriptKind.REMEDIATION,
+        description=f"AAG fix draft for {rule or script_path.stem}"[:200],
+        is_primary=False,
+    )
+    db.add(variant_script)
+    await db.flush()
+    await record_script_versions(db, profile, [variant_script], source="ai", actor=user.username)
+    meta["accepted_by"] = user.username
+    meta["accepted_version_number"] = version.get("number")
+    meta["accepted_script_file"] = variant_file
+    meta.pop("validation_errors", None)
     artifact.meta_json = meta
     await db.commit()
     await db.refresh(artifact)

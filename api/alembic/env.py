@@ -1,9 +1,10 @@
 import os
+import re
 import sys
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
 
 # Repo root packages/ on path for secaudit_core (local dev + Docker).
 _api_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -41,6 +42,19 @@ def _database_url() -> str:
         return f"postgresql://{user}:{password}@{host}:{port}/{db}"
 
 
+_LOCK_TIMEOUT = re.compile(r"^[0-9]+(ms|s|min)?$")
+
+
+def _apply_lock_timeout(connection) -> None:
+    timeout = os.environ.get("ALEMBIC_LOCK_TIMEOUT", "").strip()
+    if not timeout:
+        return
+    if not _LOCK_TIMEOUT.fullmatch(timeout):
+        raise ValueError("ALEMBIC_LOCK_TIMEOUT must look like 5s, 500ms, or 1min")
+    connection.execute(text(f"SET lock_timeout = '{timeout}'"))
+    connection.commit()
+
+
 def run_migrations_offline() -> None:
     url = _database_url()
     context.configure(
@@ -64,6 +78,7 @@ def run_migrations_online() -> None:
     )
 
     with connectable.connect() as connection:
+        _apply_lock_timeout(connection)
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():

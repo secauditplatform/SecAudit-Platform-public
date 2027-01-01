@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import "./table-filters.css";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, type Job, type JobRun, type RemediationRun } from "../api/client";
@@ -12,6 +13,8 @@ import { Pagination, usePagination } from "./ui/Pagination";
 import { SortableTh } from "./ui/SortableTh";
 import { Spinner } from "./ui/Spinner";
 import { checkStatusVariant } from "../utils/statusVariant";
+import { qk } from "../api/queryKeys";
+
 
 const RUN_STATUS_KEYS = ["completed", "running", "pending", "failed", "cancelled"] as const;
 const REPORTS_RUNS_LIMIT = 200;
@@ -86,11 +89,11 @@ export function ReportsRunsPanel({
   const [remediationStatus, setRemediationStatus] = useState("all");
   const [remediationJobFilter, setRemediationJobFilter] = useState("all");
 
-  const jobs = useQuery({ queryKey: ["jobs", "reports-all"], queryFn: fetchAllJobs });
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
-  const playbooks = useQuery({ queryKey: ["playbooks", "reports-all"], queryFn: () => api.playbooks() });
+  const jobs = useQuery({ queryKey: qk.of("jobs", "reports-all"), queryFn: fetchAllJobs });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
+  const playbooks = useQuery({ queryKey: qk.of("playbooks", "reports-all"), queryFn: () => api.playbooks() });
   const remediations = useQuery({
-    queryKey: ["remediations", "reports-all"],
+    queryKey: qk.of("remediations", "reports-all"),
     queryFn: async () => {
       const [standardJobs, networkJobs] = await Promise.all([
         api.remediations("standard"),
@@ -104,14 +107,14 @@ export function ReportsRunsPanel({
   });
 
   const jobRuns = useQuery({
-    queryKey: ["job-runs", "reports", REPORTS_RUNS_LIMIT],
-    queryFn: () => api.jobRuns({ offset: 0, limit: REPORTS_RUNS_LIMIT }),
+    queryKey: qk.of("job-runs", "reports", REPORTS_RUNS_LIMIT),
+    queryFn: ({ signal }) => api.jobRuns({ offset: 0, limit: REPORTS_RUNS_LIMIT, signal }),
     refetchInterval: 15000,
   });
 
   const remediationRuns = useQuery({
-    queryKey: ["remediation-runs", "reports", REPORTS_RUNS_LIMIT],
-    queryFn: () => api.remediationRuns({ offset: 0, limit: REPORTS_RUNS_LIMIT }),
+    queryKey: qk.of("remediation-runs", "reports", REPORTS_RUNS_LIMIT),
+    queryFn: ({ signal }) => api.remediationRuns({ offset: 0, limit: REPORTS_RUNS_LIMIT, signal }),
     refetchInterval: 15000,
     enabled: canAccessRemediation,
   });

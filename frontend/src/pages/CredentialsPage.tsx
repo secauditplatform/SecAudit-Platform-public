@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import "../components/table-filters.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type Credential } from "../api/client";
 import { OpsListExpandFooter } from "../components/OpsListExpandFooter";
@@ -12,6 +13,7 @@ import { Spinner } from "../components/ui/Spinner";
 import { useToast } from "../components/ui/Toast";
 import { useTranslation } from "../i18n/I18nProvider";
 import { sliceOpsList } from "../utils/opsListLimit";
+import { qk } from "../api/queryKeys";
 
 type CredentialForm = {
   name: string;
@@ -25,6 +27,7 @@ type CredentialForm = {
   become_username: string;
   become_password: string;
   snmp_priv_protocol: string;
+  winrm_auth: string;
   description: string;
 };
 
@@ -40,6 +43,7 @@ const emptyForm = (): CredentialForm => ({
   become_username: "",
   become_password: "",
   snmp_priv_protocol: "",
+  winrm_auth: "ntlm",
   description: "",
 });
 
@@ -78,7 +82,7 @@ export function CredentialsPage() {
     { value: "snmp_v3", label: t("credentials.typeSnmpV3") },
   ];
 
-  const credentials = useQuery({ queryKey: ["credentials"], queryFn: api.credentials });
+  const credentials = useQuery({ queryKey: qk.of("credentials"), queryFn: api.credentials });
   const [openProbeId, setOpenProbeId] = useState<number | null>(null);
   const [probeQuery, setProbeQuery] = useState("");
   const [probeQueryDebounced, setProbeQueryDebounced] = useState("");
@@ -87,7 +91,7 @@ export function CredentialsPage() {
     return () => window.clearTimeout(timer);
   }, [probeQuery]);
   const hosts = useQuery({
-    queryKey: ["hosts", "credentials-preflight", probeQueryDebounced],
+    queryKey: qk.of("hosts", "credentials-preflight", probeQueryDebounced),
     queryFn: () =>
       api.hosts({
         limit: 50,
@@ -102,7 +106,7 @@ export function CredentialsPage() {
   const createMutation = useMutation({
     mutationFn: api.createCredential,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("credentials") });
       setForm(emptyForm());
       toast.success(t("toast.credentialCreated"));
     },
@@ -137,7 +141,7 @@ export function CredentialsPage() {
       data: Parameters<typeof api.updateCredential>[1];
     }) => api.updateCredential(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["credentials"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("credentials") });
       setEditingId(null);
       setForm(emptyForm());
       toast.success(t("toast.credentialUpdated"));
@@ -148,8 +152,8 @@ export function CredentialsPage() {
   const deleteMutation = useMutation({
     mutationFn: api.deleteCredential,
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["credentials"] });
-      queryClient.invalidateQueries({ queryKey: ["hosts"] });
+      queryClient.invalidateQueries({ queryKey: qk.of("credentials") });
+      queryClient.invalidateQueries({ queryKey: qk.of("hosts") });
       if (editingId != null) {
         setEditingId(null);
         setForm(emptyForm());
@@ -173,6 +177,7 @@ export function CredentialsPage() {
       become_username: cred.become_username ?? "",
       become_password: "",
       snmp_priv_protocol: cred.snmp_priv_protocol ?? "",
+      winrm_auth: cred.winrm_auth ?? "ntlm",
       description: cred.description ?? "",
     });
     scrollToCredentialForm();
@@ -250,6 +255,21 @@ export function CredentialsPage() {
                 ))}
               </select>
             </div>
+            {form.credential_type === "winrm" ? (
+              <div className="pf-form__group">
+                <label htmlFor="cred-winrm-auth">{t("credentials.winrmAuth")}</label>
+                <select
+                  id="cred-winrm-auth"
+                  className="pf-select"
+                  value={form.winrm_auth}
+                  onChange={(e) => setForm({ ...form, winrm_auth: e.target.value })}
+                >
+                  <option value="ntlm">{t("credentials.winrmAuthNtlm")}</option>
+                  <option value="kerberos">{t("credentials.winrmAuthKerberos")}</option>
+                  <option value="credssp">{t("credentials.winrmAuthCredssp")}</option>
+                </select>
+              </div>
+            ) : null}
             {form.credential_type !== "snmp_v2c" ? (
               <div className="pf-form__group">
                 <label htmlFor="cred-user">{snmpV3 ? t("credentials.snmpUser") : t("credentials.user")}</label>
@@ -451,6 +471,7 @@ export function CredentialsPage() {
                         credential_type: form.credential_type,
                         username: form.username || undefined,
                         description: form.description || undefined,
+                        ...(form.credential_type === "winrm" ? { winrm_auth: form.winrm_auth } : {}),
                         ...(form.secret ? { secret: form.secret } : {}),
                         ...(form.key_passphrase ? { key_passphrase: form.key_passphrase } : {}),
                         ...(snmpV3
@@ -487,6 +508,7 @@ export function CredentialsPage() {
                     username: form.credential_type === "snmp_v2c" ? undefined : form.username,
                     secret: form.secret,
                     description: form.description,
+                    ...(form.credential_type === "winrm" ? { winrm_auth: form.winrm_auth } : {}),
                     ...(form.key_passphrase ? { key_passphrase: form.key_passphrase } : {}),
                     ...(snmpV3
                       ? {

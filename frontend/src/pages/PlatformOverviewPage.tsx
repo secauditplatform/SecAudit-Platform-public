@@ -1,4 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
+import "../components/table-filters.css";
+import "./platform-overview.css";
+import "./trends.css";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
@@ -12,6 +15,7 @@ import { Panel } from "../components/ui/Panel";
 import { Spinner } from "../components/ui/Spinner";
 import { useTranslation } from "../i18n/I18nProvider";
 import { useTrendsListLimit } from "../utils/trendsListLimit";
+import { qk } from "../api/queryKeys";
 
 const PLATFORM_PERIOD_OPTIONS = [7, 14, 30, 90] as const;
 type PlatformPeriodDays = (typeof PLATFORM_PERIOD_OPTIONS)[number];
@@ -147,14 +151,14 @@ export function PlatformOverviewPage() {
   const [byProfileListLimit, setByProfileListLimit] = useTrendsListLimit("byProfile");
   const [byHostListLimit, setByHostListLimit] = useTrendsListLimit("byHost");
 
-  const profiles = useQuery({ queryKey: ["profiles"], queryFn: () => api.profiles() });
-  const categories = useQuery({ queryKey: ["categories"], queryFn: api.categories });
-  const hostsSummary = useQuery({ queryKey: ["hosts-summary"], queryFn: api.hostsSummary });
-  const jobs = useQuery({ queryKey: ["jobs"], queryFn: () => api.jobs() });
-  const remediations = useQuery({ queryKey: ["remediations"], queryFn: () => api.remediations() });
+  const profiles = useQuery({ queryKey: qk.of("profiles"), queryFn: () => api.profiles() });
+  const categories = useQuery({ queryKey: qk.of("categories"), queryFn: api.categories });
+  const hostsSummary = useQuery({ queryKey: qk.of("hosts-summary"), queryFn: api.hostsSummary });
+  const jobs = useQuery({ queryKey: qk.of("jobs"), queryFn: () => api.jobs() });
+  const remediations = useQuery({ queryKey: qk.of("remediations"), queryFn: () => api.remediations() });
   const runs = useQuery({
-    queryKey: ["job-runs"],
-    queryFn: () => api.jobRuns({ limit: 50 }),
+    queryKey: qk.of("job-runs"),
+    queryFn: ({ signal }) => api.jobRuns({ limit: 50, signal }),
     refetchInterval: 15000,
   });
 
@@ -212,19 +216,19 @@ export function PlatformOverviewPage() {
   const scriptsLoading = profiles.isLoading;
 
   const trendsTimeline = useQuery({
-    queryKey: ["platform-overview-trends-timeline", platformTrendsDays],
+    queryKey: qk.of("platform-overview-trends-timeline", platformTrendsDays),
     queryFn: () => api.complianceTimeline({ days: platformTrendsDays, limit: 200 }),
   });
 
   const trendsByProfile = useQuery({
-    queryKey: ["platform-overview-trends-profile", platformTrendsDays],
+    queryKey: qk.of("platform-overview-trends-profile", platformTrendsDays),
     queryFn: () => api.complianceByProfile({ days: platformTrendsDays }),
   });
 
   const selectedHostRunId = completedRuns[0]?.id;
 
   const trendsByHost = useQuery({
-    queryKey: ["platform-overview-trends-host", selectedHostRunId],
+    queryKey: qk.of("platform-overview-trends-host", selectedHostRunId),
     queryFn: () => api.complianceByHost(selectedHostRunId!),
     enabled: selectedHostRunId != null,
   });
